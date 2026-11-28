@@ -12612,6 +12612,26 @@ fn weekly_goal_met(count: i64, raw_goal: i64) -> bool {
     count >= focusflow_core::stats::effective_goal(raw_goal)
 }
 
+/// 周报设备榜的归并：按 `DeviceStat::key`（硬件身份），**不是展示名**。
+///
+/// `merge_device_rows` 明确保留「两台设备可以起同一个别名，用户说了算」，所以展示名
+/// 不唯一：按名字归并会把两台并成一行、次数相加，而设备页上它们是两行 —— 同一份数据
+/// 在两处给出两种说法。跨天出现的同一台设备仍按同一个 key 相加。
+fn merge_week_devices(rows: Vec<(String, String, i64)>) -> Vec<(String, i64)> {
+    let mut by_key: HashMap<String, (String, i64)> = HashMap::new();
+    for (key, name, count) in rows {
+        match by_key.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().1 += count,
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((name, count));
+            }
+        }
+    }
+    let mut devices: Vec<(String, i64)> = by_key.into_values().collect();
+    devices.sort_by(|a, b| focusflow_core::format::cmp_rank_desc(&a.0, &a.1, &b.0, &b.1));
+    devices
+}
+
 fn generate_weekly_report() -> std::result::Result<std::path::PathBuf, String> {
     use chrono::{Duration, Local};
     use focusflow_core::db::queries;
@@ -12627,7 +12647,7 @@ fn generate_weekly_report() -> std::result::Result<std::path::PathBuf, String> {
     let mut by_day: Vec<(chrono::NaiveDate, i64)> = Vec::new();
     let mut keys: HashMap<String, i64> = HashMap::new();
     let mut apps: HashMap<String, i64> = HashMap::new();
-    let mut devices: HashMap<String, i64> = HashMap::new();
+    let mut device_rows: Vec<(String, String, i64)> = Vec::new();
     let mut gaps: Vec<String> = Vec::new();
     let mut total = 0i64;
 
@@ -12648,7 +12668,7 @@ fn generate_weekly_report() -> std::result::Result<std::path::PathBuf, String> {
         let dev = queries::device_totals_on(d);
         gaps.extend(dev.unreadable);
         for dstat in dev.devices {
-            *devices.entry(dstat.name).or_insert(0) += dstat.count;
+            device_rows.push((dstat.key, dstat.name, dstat.count));
         }
     }
     gaps.sort();
@@ -12660,8 +12680,7 @@ fn generate_weekly_report() -> std::result::Result<std::path::PathBuf, String> {
     let mut apps: Vec<(String, i64)> = apps.into_iter().collect();
     apps.sort_by(|a, b| focusflow_core::format::cmp_rank_desc(&a.0, &a.1, &b.0, &b.1));
     apps.truncate(10);
-    let mut devices: Vec<(String, i64)> = devices.into_iter().collect();
-    devices.sort_by(|a, b| focusflow_core::format::cmp_rank_desc(&a.0, &a.1, &b.0, &b.1));
+    let mut devices = merge_week_devices(device_rows);
     // 「设备输入合计」那一句念的是**整份**设备榜，不是排完序切下来那 10 行 ——
     // 所以求和必须排在 `truncate` 之前。顺序换过来的症状是那句安静地少报：
     // 一周里只用过十几次的设备被排到 10 名开外，报告照出、行数照少、没有一处对不上。
@@ -12836,6 +12855,13 @@ fn export_html_text(s: &Snapshot) -> String {
         ));
     }
     out.push_str("</table>\n");
+    if s.rank_kinds > s.rank.len() {
+        out.push_str(&format!(
+            "<p>键名太多，只列了前 {} 个（共 {} 个）。</p>\n",
+            s.rank.len(),
+            s.rank_kinds
+        ));
+    }
 
     out.push_str("<h2>应用排行</h2><table><tr><th>排名</th><th>应用</th><th>时长</th></tr>");
     for (i, (k, v)) in s.apps.iter().enumerate() {
@@ -12939,6 +12965,8 @@ fn export_json_text(s: &Snapshot) -> String {
         // ⇒ 拿 JSON 重算占比的人除出来的一定与同一次点击导出的 CSV 不一样：同一个问题、
         // 两个答案，而两份文件并排放着看不出谁对。
         "rank_total": s.rank_share_base(),
+        // 榜只列前 100 行：不交种数，读 JSON 的人会把"前 100 名"当成全部键名。
+        "rank_kinds": s.rank_kinds,
         "app_total": s.app_total,
         // `apps` 只列前 100 个：不交这个数，读 JSON 的人会把"前 100 名"当成"全部应用"。
         "app_rows_total": s.app_rows_total,
@@ -12970,6 +12998,10 @@ fn export_csv_text(s: &Snapshot) -> String {
     out.push_str(&format!("今日次数,{}\r\n", s.today));
     out.push_str(&format!("周期总计,{}\r\n", s.period_total));
     out.push_str(&format!("日均,{}\r\n", s.avg));
+    // 两张榜都只列前 100 行：完整种数跟着文件走，否则"前 100"看起来就是"全部"。
+    // 与 JSON 的 `rank_kinds` / `app_rows_total` 是同一对读数。
+    out.push_str(&format!("键名种数,{}\r\n", s.rank_kinds));
+    out.push_str(&format!("应用个数,{}\r\n", s.app_rows_total));
 
     out.push_str("\r\n[键鼠排行]\r\n排名,键名,次数,占比\r\n");
     for (i, (k, v)) in s.rank.iter().enumerate() {
@@ -19732,6 +19764,26 @@ mod weekly_report_tests {
         }
     }
 
+    /// 周报设备榜按**身份键**归并，不按展示名：两台不同设备可以起同一个别名
+    /// （`merge_device_rows` 明确保留"用户说了算"），按名字并会把它们合成一行、
+    /// 次数相加 —— 而设备页上它们是两行。
+    #[test]
+    fn two_devices_sharing_an_alias_stay_two_rows_in_the_weekly_board() {
+        let rows = vec![
+            ("hid#vid_a&pid_1#x".to_string(), "鼠标".to_string(), 5),
+            ("hid#vid_b&pid_2#y".to_string(), "鼠标".to_string(), 3),
+            ("hid#vid_a&pid_1#x".to_string(), "鼠标".to_string(), 2),
+        ];
+        let got = merge_week_devices(rows);
+        assert_eq!(got.len(), 2, "共用一个别名的两台设备仍是两行: {got:?}");
+        assert_eq!(
+            got[0],
+            ("鼠标".to_string(), 7),
+            "同一台设备跨天出现的次数要合并"
+        );
+        assert_eq!(got[1], ("鼠标".to_string(), 3));
+    }
+
     /// 接线腿：「设备输入合计」那一句必须求和**在截断之前**。
     ///
     /// 换到之后求和的症状不是红、是那句安静地少报：一周里只用过十几次的设备被排到 10 名
@@ -21937,6 +21989,39 @@ mod share_base_tests {
             "同一行、两份文件：JSON 重算得 {from_json}，CSV 那一行却是「{csv_row}」"
         );
         assert!(wrong.is_empty(), "JSON 分母判据红:\n{}", wrong.join("\n"));
+    }
+
+    /// 两张榜都只列前 100 行：三份导出都要带"一共多少个"，否则读文件的人
+    /// 会把"前 100"当成全部。面板那句「共 N 个键位」读的就是同一个 `rank_kinds`。
+    #[test]
+    fn the_exports_carry_the_full_counts_for_truncated_boards() {
+        let mut s = snap();
+        s.rank = (0..data::RANK_DISPLAY_MAX)
+            .map(|i| (format!("k{i}"), 1i64))
+            .collect();
+        s.rank_kinds = data::RANK_DISPLAY_MAX + 37;
+        s.apps = (0..100).map(|i| (format!("a{i}"), 1i64)).collect();
+        s.app_rows_total = 137;
+
+        let csv = export_csv_text(&s);
+        assert!(csv.contains("键名种数,137"), "CSV 要交代键名总数: {csv}");
+        assert!(csv.contains("应用个数,137"), "CSV 要交代应用总数: {csv}");
+
+        let html = export_html_text(&s);
+        assert_eq!(
+            html.matches("只列了前 100 个（共 137 个）").count(),
+            2,
+            "键名与应用两张榜都要说清被截断: {html}"
+        );
+
+        let doc: serde_json::Value =
+            serde_json::from_str(&export_json_text(&s)).expect("JSON 该是个能解析的对象");
+        assert_eq!(doc["rank_kinds"].as_i64(), Some(137));
+        assert_eq!(
+            doc["rank"].as_array().map(|a| a.len()),
+            Some(100),
+            "夹具前提：榜本身只有 100 行"
+        );
     }
 }
 

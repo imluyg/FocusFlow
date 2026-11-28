@@ -2063,6 +2063,43 @@ fn baseline_predates_expected_shrink(backup: &Path) -> bool {
 /// 没必要占用备份轮转名额（可用 `[database] backup_disabled_plugins = true` 强制全量）。
 /// 注意这一条**只适用于附属库**：插件的 `state/` 不按停用跳过，理由见
 /// [`plugin_state_backup_files`]（两类数据的语义不同）。
+/// 目录迭代里"条目读不出来"的计数与第一个原因；成功条目按原序交回。
+///
+/// `read_dir` 本身失败只挡住开头，**枚举到一半**的条目错误才是隐蔽的那一半：
+/// `.flatten()` 把它们静默吃掉，那个文件既不进备份也不进导入清单，而回执照样念「完成」。
+/// 备份发现（本文件的附属库/插件状态）与旧目录导入（`migration::list_*`）共用这一把尺子。
+pub(crate) fn collect_dir_entries<T>(
+    entries: impl Iterator<Item = std::io::Result<T>>,
+) -> (Vec<T>, usize, Option<String>) {
+    let mut out = Vec::new();
+    let mut unreadable = 0usize;
+    let mut first_err: Option<String> = None;
+    for entry in entries {
+        match entry {
+            Ok(v) => out.push(v),
+            Err(e) => {
+                unreadable += 1;
+                if first_err.is_none() {
+                    first_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+    (out, unreadable, first_err)
+}
+
+/// 把一次"有 N 个条目列不出来"说到日志上：清单仍是可用的那一部分，但这一轮不完整。
+fn report_entry_gaps(what: &str, dir: &std::path::Path, unreadable: usize, first: Option<String>) {
+    if unreadable == 0 {
+        return;
+    }
+    tracing::error!(
+        "{what}有 {unreadable} 个条目列不出来（{}；第一个原因：{}）—— 这些没进本次备份",
+        dir.display(),
+        first.unwrap_or_else(|| "(没带上原因)".to_string())
+    );
+}
+
 fn auxiliary_db_paths() -> Vec<(String, String, std::path::PathBuf)> {
     let dir = paths::data_dir();
     let entries = match std::fs::read_dir(&dir) {
@@ -2077,8 +2114,10 @@ fn auxiliary_db_paths() -> Vec<(String, String, std::path::PathBuf)> {
             return Vec::new();
         }
     };
+    let (entries, unreadable, first_err) = collect_dir_entries(entries);
+    report_entry_gaps("附属库发现", &dir, unreadable, first_err);
     let mut out: Vec<(String, String, std::path::PathBuf)> = entries
-        .flatten()
+        .into_iter()
         .filter_map(|entry| {
             let path = entry.path();
             let name = aux_db_name(&path)?;
@@ -2158,8 +2197,10 @@ fn plugin_state_backup_files() -> Vec<(String, String, std::path::PathBuf)> {
             return Vec::new();
         }
     };
+    let (entries, unreadable, first_err) = collect_dir_entries(entries);
+    report_entry_gaps("插件状态目录", &root, unreadable, first_err);
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
         let dir = entry.path();
         if !dir.is_dir() {
             continue;
@@ -2178,7 +2219,14 @@ fn plugin_state_backup_files() -> Vec<(String, String, std::path::PathBuf)> {
                 continue;
             }
         };
-        for file in files.flatten() {
+        let (files, unreadable, first_err) = collect_dir_entries(files);
+        report_entry_gaps(
+            &format!("插件 {stem} 的状态目录"),
+            &dir,
+            unreadable,
+            first_err,
+        );
+        for file in files {
             let path = file.path();
             if !path.is_file() || path.extension().map(|e| e != "json").unwrap_or(true) {
                 continue;
@@ -3861,7 +3909,15 @@ fn daily_inconsistency(conn: &Connection) -> Inconsistency {
           WHERE h.s != d.count",
     ) {
         Ok(mut s) => match s.query_map([], |r| r.get::<_, i64>(0)) {
-            Ok(rows) => rows.flatten().collect(),
+            // 逐行解码失败不许 `flatten()` 丢掉：那几天不进清单、probe_errors 仍是空，
+            // 体检就把"读坏了几天"报成健康 —— 与上面 `probe_errors` 那段说的同一族。
+            Ok(rows) => match rows.collect::<Result<Vec<_>, _>>() {
+                Ok(days) => days,
+                Err(e) => {
+                    probe_errors.push(format!("Σhourly vs daily 逐行读失败: {e}"));
+                    Vec::new()
+                }
+            },
             Err(e) => {
                 probe_errors.push(format!("Σhourly vs daily 逐行读失败: {e}"));
                 Vec::new()
@@ -3895,7 +3951,9 @@ fn scale_hourly_to_total(conn: &Connection, day_key: i64, target_total: i64) -> 
             s.query_map([day_key], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             })
-            .map(|rows| rows.flatten().collect())
+            // 逐行解码失败必须让这一步失败；`flatten()` 会把它丢掉，剩下的行照样算出一个
+            // 比例、写回一半新一半旧的数，而上层报「重算成功」。
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
         })
         .map_err(|e| format!("读出这一天的 hourly 分布失败: {e}"))?;
     let cur_total: i64 = hours.iter().map(|(_, c)| c).sum();
@@ -4210,6 +4268,45 @@ mod tests {
         }
     }
 
+    /// 枚举到一半的条目错误必须计数并点名，成功条目按原序留下。
+    #[test]
+    fn directory_entry_errors_are_counted_not_swallowed() {
+        let boom = || std::io::Error::other("枚举中断");
+        let script: Vec<std::io::Result<&str>> = vec![Ok("a"), Err(boom()), Ok("b"), Err(boom())];
+        let (kept, unreadable, why) = collect_dir_entries(script.into_iter());
+        assert_eq!(kept, vec!["a", "b"], "成功的条目一条都不许丢，顺序照旧");
+        assert_eq!(unreadable, 2);
+        assert_eq!(why.as_deref(), Some("枚举中断"));
+
+        let (kept, unreadable, why) = collect_dir_entries(vec![Ok(1)].into_iter());
+        assert_eq!(
+            (kept, unreadable, why),
+            (vec![1], 0, None),
+            "没问题时不多话"
+        );
+    }
+
+    /// 备份发现的两处列目录都走同一把计错尺子：枚举中途出错不许让一份附属库或插件状态
+    /// 静默漏出备份，而回执照样说「备份完成」。旧写法是 `entries.flatten()`。
+    #[test]
+    fn both_backup_scanners_route_through_the_entry_error_counter() {
+        let src = include_str!("maintenance.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+        for name in ["fn auxiliary_db_paths(", "fn plugin_state_backup_files("] {
+            let at = prod.find(name).unwrap_or_else(|| panic!("{name} 不见了"));
+            let rest = &prod[at..];
+            let body = &rest[..rest.find("\n}\n").expect("函数体切不出来")];
+            assert!(
+                !body.contains(".flatten()"),
+                "{name} 又用 flatten 吞掉枚举到一半的条目错误了"
+            );
+            assert!(
+                body.contains("collect_dir_entries("),
+                "{name} 没走 collect_dir_entries：条目错误会被静默当成「没有这份」"
+            );
+        }
+    }
+
     /// 接线腿：清 sidecar 的那条路也要用同一把"读不到大小 ≠ 空"的尺子。    ///
     /// 它每次备份前都跑；若在这里另抄一份 `unwrap_or(true)`，上一轮 finalize 刚
     /// 保守留下的非空 WAL，下一轮就会被这次清扫按"空"删掉。
@@ -4389,6 +4486,32 @@ mod tests {
         let err = scale_hourly_to_total(&conn, 2, 1)
             .expect_err("UPDATE 全被挡下时必须交回错误 —— 旧写法返回 ()，上层照样打「重算 N 天」");
         assert!(err.contains("写不进"), "要说清是哪一小时的写不进去: {err}");
+    }
+
+    /// 分布里有一行读不出来时整步必须失败：旧 `flatten()` 会把它丢掉、拿幸存行算出一个
+    /// 比例，然后报「重算成功」，而那一行既没缩放、Σhourly 也仍对不上。
+    #[test]
+    fn an_undecodable_hourly_row_fails_the_rescale_instead_of_being_dropped() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE hourly_counts (date_key, hour, count);
+             INSERT INTO hourly_counts VALUES (7, 1, 4);
+             INSERT INTO hourly_counts VALUES (7, '坏', 4);",
+        )
+        .unwrap();
+        let got = scale_hourly_to_total(&conn, 7, 4);
+        assert!(
+            got.is_err(),
+            "有一行读不出来必须报错，不能拿幸存那几行算完: {got:?}"
+        );
+        let total: i64 = conn
+            .query_row(
+                "SELECT SUM(count) FROM hourly_counts WHERE date_key = 7",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 8, "失败时不许写进任何一半");
     }
 
     #[test]
@@ -8024,6 +8147,31 @@ mod tests {
             2,
             "两条探测都读不出来时要有两条话: {:?}",
             worse.probe_errors
+        );
+    }
+
+    /// 逐行解码失败也属于"体检没做成"：原先 `rows.flatten()` 把坏行丢掉，
+    /// 那几天不进清单、`probe_errors` 还是空 —— 自愈于是把坏库报成健康。
+    #[test]
+    fn a_mismatch_row_that_cannot_be_decoded_is_a_failed_probe_not_health() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE daily_counts (date_key, count);
+             CREATE TABLE key_counts (date_key, key_name, count);
+             CREATE TABLE hourly_counts (date_key, hour, count);
+             INSERT INTO daily_counts VALUES ('不是数字', 5);
+             INSERT INTO key_counts VALUES ('不是数字', 'A', 5);
+             INSERT INTO hourly_counts VALUES ('不是数字', 3, 1);",
+        )
+        .unwrap();
+        let d = daily_inconsistency(&conn);
+        assert!(
+            d.hourly_mismatch_days.is_empty(),
+            "解码失败时不该交出一份天数清单"
+        );
+        assert!(
+            !d.probe_errors.is_empty(),
+            "逐行读不出来必须记一条探测错误，不能当成健康（旧 flatten 会静默丢掉）"
         );
     }
 

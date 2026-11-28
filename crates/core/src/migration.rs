@@ -55,14 +55,22 @@ fn list_aux_dbs(dir: &Path) -> (Vec<String>, Option<String>) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), None),
         Err(e) => return (Vec::new(), Some(format!("{}: {e}", dir.display()))),
     };
+    let (entries, unreadable, first_err) = crate::db::maintenance::collect_dir_entries(entries);
     let mut out: Vec<String> = entries
-        .flatten()
+        .into_iter()
         .filter(|e| crate::db::maintenance::aux_db_name(&e.path()).is_some())
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
         .collect();
     // 顺序稳定：回执与日志要能对拍，别让目录返回顺序决定导入顺序
     out.sort();
-    (out, None)
+    let why = (unreadable > 0).then(|| {
+        format!(
+            "{} 里有 {unreadable} 个条目列不出来（第一个原因：{}）",
+            dir.display(),
+            first_err.unwrap_or_else(|| "(没带上原因)".to_string())
+        )
+    });
+    (out, why)
 }
 
 /// 从旧数据目录导入全部数据到当前数据目录。
@@ -225,21 +233,10 @@ fn list_year_dbs(dir: &Path) -> (Vec<i32>, Option<String>) {
             return (years, Some(format!("{} 列不出来（{e}）", dir.display())));
         }
     };
-    let mut unreadable = 0usize;
-    let mut first_err: Option<String> = None;
+    let (entries, unreadable, first_err) = crate::db::maintenance::collect_dir_entries(entries);
     for entry in entries {
-        match entry {
-            Ok(entry) => {
-                if let Some(y) = paths::is_year_db_file(&entry.path()) {
-                    years.push(y);
-                }
-            }
-            Err(e) => {
-                unreadable += 1;
-                if first_err.is_none() {
-                    first_err = Some(e.to_string());
-                }
-            }
+        if let Some(y) = paths::is_year_db_file(&entry.path()) {
+            years.push(y);
         }
     }
     years.sort_unstable();
@@ -2189,5 +2186,24 @@ mod tests {
             "空目录不该被说成读不动，实得 {:?}",
             ok.errors
         );
+    }
+
+    /// 两处「列旧目录」都走同一把计错尺子，不许退回 `.flatten()` 静默吞条目错误。
+    #[test]
+    fn both_legacy_dir_listers_route_through_the_entry_error_counter() {
+        let src = include_str!("migration.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+        for name in ["fn list_year_dbs(", "fn list_aux_dbs("] {
+            let at = prod.find(name).unwrap_or_else(|| panic!("{name} 不见了"));
+            let body = &prod[at..][..prod[at..].find("\n}\n").expect("函数体切不出来") + 3];
+            assert!(
+                !body.contains(".flatten()"),
+                "{name} 又用 flatten 吞掉枚举到一半的条目错误了"
+            );
+            assert!(
+                body.contains("collect_dir_entries("),
+                "{name} 没走 collect_dir_entries：条目错误会被静默当成「没有这个文件」"
+            );
+        }
     }
 }

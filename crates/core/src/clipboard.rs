@@ -867,11 +867,15 @@ pub fn ingest_files(
     })
 }
 
+/// 列表顺序：固定项优先，然后按复制时间新→旧；同一毫秒再按 id 新→旧。
+///
+/// 少了最后那一半，并列的两笔谁在前由查询实现决定 —— `latest_text` 与裁剪在边界上
+/// 会各挑一条，同一份历史两次读到的"最新"可能不是同一条。
 pub fn list_recent(limit: i64) -> Result<Vec<ClipItem>, String> {
     let conn = open().map_err(|e| format!("打开剪贴板库失败：{e}"))?;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {ITEM_COLS} FROM clipboard_items ORDER BY pinned DESC, copied_at DESC LIMIT ?1"
+            "SELECT {ITEM_COLS} FROM clipboard_items ORDER BY pinned DESC, copied_at DESC, id DESC LIMIT ?1"
         ))
         .map_err(|e| format!("查剪贴板历史失败：{e}"))?;
     let rows = stmt
@@ -988,7 +992,7 @@ pub fn search(query: &str, limit: i64) -> Result<Vec<ClipItem>, String> {
         return list_recent(limit);
     }
     let sql = format!(
-        "SELECT {ITEM_COLS} FROM clipboard_items WHERE {} ORDER BY pinned DESC, copied_at DESC LIMIT ?",
+        "SELECT {ITEM_COLS} FROM clipboard_items WHERE {} ORDER BY pinned DESC, copied_at DESC, id DESC LIMIT ?",
         conds.join(" AND ")
     );
     let conn = open().map_err(|e| format!("打开剪贴板库失败：{e}"))?;
@@ -1051,7 +1055,7 @@ pub fn latest_text(max_bytes: usize) -> Result<Option<String>, String> {
     let row: Option<String> = conn
         .query_row(
             "SELECT content FROM clipboard_items
-             WHERE kind='text' ORDER BY copied_at DESC LIMIT 1",
+             WHERE kind='text' ORDER BY copied_at DESC, id DESC LIMIT 1",
             [],
             |r| r.get(0),
         )
@@ -1203,7 +1207,7 @@ fn trim(conn: &rusqlite::Connection) -> Result<(), String> {
     let cfg = capture_config();
     let rows: Vec<TrimRow> = {
         let mut stmt = conn
-            .prepare("SELECT id, byte_len, pinned, copied_at FROM clipboard_items ORDER BY copied_at DESC")
+            .prepare("SELECT id, byte_len, pinned, copied_at FROM clipboard_items ORDER BY copied_at DESC, id DESC")
             .map_err(|e| format!("读剪贴板裁剪清单失败：{e}"))?;
         let mapped = stmt
             .query_map([], |r| {
@@ -1515,8 +1519,14 @@ fn is_url_stop(c: char) -> bool {
 /// 只改一个词里的 URL：没带追踪参数就原样返回 `None`。
 fn strip_tracking_in_word(word: &str) -> Option<String> {
     let q = word.find('?')?;
-    // '#' 在 '?' 前面是 fragment，不参与查询串切分。
-    let hash = word.find('#').filter(|h| *h > q).unwrap_or(word.len());
+    // `#` 之前的那一段才是 HTTP 查询串。`#` 出现在 `?` 前面时，这个问号已经在
+    // fragment 里（哈希路由 `#/route?utm_source=…` 就是这种形状），拆掉的会是页面
+    // 自己的路由参数而不是追踪参数 —— 原样返回，不许改。
+    let hash = match word.find('#') {
+        Some(h) if h < q => return None,
+        Some(h) => h,
+        None => word.len(),
+    };
     let base = &word[..q];
     let query = &word[q + 1..hash];
     let frag = &word[hash..];
@@ -3317,6 +3327,15 @@ mod tests {
             "https://e.com/p",
             "键名大小写不敏感"
         );
+        // `#` 在 `?` 前面：这个问号属于 fragment（哈希路由的查询段），不是 HTTP
+        // 查询串。当成查询拆掉，剪贴板里的链接就会丢掉页面自己的路由参数。
+        assert_eq!(
+            Transform::StripTracking
+                .apply("https://e.com/#/route?utm_source=x&a=1")
+                .unwrap(),
+            "https://e.com/#/route?utm_source=x&a=1",
+            "哈希路由里的问号不是查询串，原样保留"
+        );
     }
 
     #[test]
@@ -3686,6 +3705,33 @@ mod tests {
             ingest(&text, "", now_ms()).unwrap(),
             IngestOutcome::Skipped(SkipReason::TooLarge),
             "超上限整条跳过，不截断保存"
+        );
+    }
+
+    /// 同一毫秒复制的两笔要按 id 兜底成"后入库的在前"。
+    ///
+    /// `copied_at` 只有毫秒精度，程序化连续写两次剪贴板能撞进同一毫秒；没有 id 兜底时
+    /// 并列先后由查询实现决定，插件问「最近一条文本」可能拿到较早那条，裁剪在预算边界
+    /// 上也可能先保住旧的。
+    #[test]
+    fn items_copied_in_the_same_millisecond_keep_the_later_one_first() {
+        let _lock = crate::paths::test_app_dir_lock();
+        let _dir = crate::paths::test_app_dir("clip_tie_order");
+        init_db().unwrap();
+        // 用当下时刻：裁剪按 30 天保留，写一个固定旧时刻会让两条都被裁掉。
+        let t = now_ms();
+        ingest("same-ms-older", "fixture", t).unwrap();
+        ingest("same-ms-newer", "fixture", t).unwrap();
+        let items = list_recent(10).unwrap();
+        assert_eq!(
+            items[0].content, "same-ms-newer",
+            "同一毫秒：后入库的排前面"
+        );
+        assert_eq!(items[1].content, "same-ms-older");
+        assert_eq!(
+            latest_text(1024).unwrap().as_deref(),
+            Some("same-ms-newer"),
+            "同一毫秒里插件该拿到后入库那条，而不是由实现挑"
         );
     }
 

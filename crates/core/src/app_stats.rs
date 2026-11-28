@@ -79,7 +79,10 @@ pub(crate) fn parse_exclude(raw: &str) -> (Vec<String>, Vec<String>) {
         if item.is_empty() {
             continue;
         }
-        let lower = item.to_ascii_lowercase();
+        // Unicode 小写，不是 `to_ascii_lowercase`：Windows 文件名允许非 ASCII（中文 /
+        // 西里尔…），只折 ASCII 会让「СПРАВКА.EXE」与清单里的「справка.exe」永远不相等 ——
+        // 隐私保险丝看着配好了、实际一条都不拦。
+        let lower = item.to_lowercase();
         if lower.contains('.') {
             names.push(lower);
         } else {
@@ -95,7 +98,8 @@ pub(crate) fn parse_exclude(raw: &str) -> (Vec<String>, Vec<String>) {
 /// 「不记录」只覆盖归属这一半：键鼠计数不吃这道闸，边界写在模块头第 3 条。
 /// 把它念成"这个进程的活动一条都不落库"会说反 —— 而这是用户拿来当隐私保险丝用的开关。
 pub(crate) fn is_recordable(name: &str, exclude: &[String]) -> bool {
-    !exclude.contains(&name.to_ascii_lowercase())
+    // 与 `parse_exclude` 同一把尺子（Unicode 小写）：两边各用一种折叠就等于不匹配。
+    !exclude.contains(&name.to_lowercase())
 }
 
 /// 窗口所属进程的 exe 文件名（不读窗口标题，也不读前台窗口）。
@@ -511,6 +515,17 @@ mod tests {
         assert!(!is_recordable("KeePassXC.exe", &exclude));
         assert!(!is_recordable("KEEPASSXC.EXE", &exclude));
         assert!(!is_recordable("taskmgr.exe", &exclude));
+
+        // 非 ASCII 文件名（Windows 允许中文/西里尔字母的 exe 名）：只折 ASCII 的话
+        // 这两条永远匹配不上，隐私保险丝静默失效。
+        let unicode = parse_exclude("СПРАВКА.EXE, 微信.EXE").0;
+        assert_eq!(
+            unicode,
+            vec!["справка.exe".to_string(), "微信.exe".to_string()]
+        );
+        assert!(!is_recordable("СПРАВКА.EXE", &unicode));
+        assert!(!is_recordable("微信.EXE", &unicode));
+        assert!(is_recordable("其他.EXE", &unicode));
     }
 
     /// exclude 清单的解析口径：逗号分隔、去空白、统一小写、忽略空项。

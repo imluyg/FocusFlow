@@ -11,6 +11,17 @@ pub fn classify_key(key_name: &str) -> &'static str {
     if key_name.starts_with("鼠标") {
         return "鼠标点击";
     }
+    // 小键盘：`listener` / `device_stats` 把小键盘各键叫「数字键盘0」「数字键盘回车」…
+    // 数字与主键区一样归「数字键」、回车与主「回车」一样归「编辑键」；不认的话
+    // 整块小键盘会落进「其他」，而主键区那几颗同义键却在各自分组里。
+    if let Some(rest) = key_name.strip_prefix("数字键盘") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+            return "数字键";
+        }
+        if rest == "回车" {
+            return "编辑键";
+        }
+    }
     if matches!(
         key_name,
         "Shift"
@@ -335,6 +346,10 @@ mod tests {
         assert_eq!(classify_key("左Ctrl"), "修饰键");
         assert_eq!(classify_key("A"), "字母键");
         assert_eq!(classify_key("7"), "数字键");
+        // 小键盘与主键区同义键必须同组：数字归数字键、回车归编辑键。
+        assert_eq!(classify_key("数字键盘7"), "数字键");
+        assert_eq!(classify_key("数字键盘回车"), "编辑键");
+        assert_eq!(classify_key("数字键盘."), "其他");
         assert_eq!(classify_key("空格"), "编辑键");
         assert_eq!(classify_key("未知键"), "其他");
     }
@@ -405,6 +420,8 @@ mod tests {
             "F12",
             "左Shift",
             "↑",
+            "数字键盘7",
+            "数字键盘回车",
             "鼠标左键",
             "滚轮下",
             "奇怪名字",
