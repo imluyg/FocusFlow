@@ -4160,9 +4160,12 @@ impl App {
                         // 拷贝前那批增量没等到 ⇒ 这句"备份完成"必须带那半句（屏上唯一的读者）
                         let missed = out.missed_batch();
                         match out {
-                            BackupOutcome::Done { count, failed, .. } => {
-                                backup_status_line(count, &failed, missed)
-                            }
+                            BackupOutcome::Done {
+                                count,
+                                failed,
+                                listing_gaps,
+                                ..
+                            } => backup_status_line(count, &failed, &listing_gaps, missed),
                             BackupOutcome::Failed { reason } => format!("备份失败：{reason}"),
                             BackupOutcome::NothingToDo => {
                                 "没有可备份的库（还没有数据）".to_string()
@@ -14460,11 +14463,20 @@ fn capture_refusal(vk: u32) -> Option<&'static str> {
 /// 日志里带 `key = 原串` 这段 ASCII，验收脚本据此核对"配置写的"和"注册的"是不是同一个。
 /// 设置页那颗「立即备份」交回状态行的那一句话。**纯函数**：屏上这句由两份独立的事实拼成
 /// （哪些库没兜住 / 拷贝前那批增量落没落成），两半各有一条腿盯着，写在 match 分支里就测不到。
-fn backup_status_line(count: usize, failed: &[String], missed_batch: bool) -> String {
-    let head = if failed.is_empty() {
+fn backup_status_line(
+    count: usize,
+    failed: &[String],
+    listing_gaps: &[String],
+    missed_batch: bool,
+) -> String {
+    // 条目列不出来时连名字都没有，进不了 `failed` —— 只报库名会让「目录没看全」
+    // 在屏上整条消失，而回执照样念「备份完成」。
+    let mut holes: Vec<String> = failed.to_vec();
+    holes.extend(listing_gaps.iter().cloned());
+    let head = if holes.is_empty() {
         format!("备份完成：{count} 份")
     } else {
-        format!("备份部分失败：{count} 份，没兜住 {}", failed.join("、"))
+        format!("备份部分失败：{count} 份，没兜住 {}", holes.join("、"))
     };
     if missed_batch {
         format!(
@@ -18970,27 +18982,38 @@ mod hotkey_tests {
     /// 一个字都不许多说、只少一批＝带上那半句、既有库没兜住又少一批＝两样都在（不许后者顶掉前者）。
     #[test]
     fn the_backup_line_says_both_what_missed_and_what_is_short() {
-        let clean = backup_status_line(5, &[], false);
+        let clean = backup_status_line(5, &[], &[], false);
         assert_eq!(
             clean, "备份完成：5 份",
             "两份都干净时一个字都不许多说：{clean}"
         );
-        let short = backup_status_line(5, &[], true);
+        let short = backup_status_line(5, &[], &[], true);
         assert!(
             short.contains("5 份") && short.contains("最近几秒"),
             "少了最近一批要当场说出来：{short}"
         );
-        let holes = backup_status_line(1, &["focusflow_2025.db".to_string()], true);
+        let holes = backup_status_line(1, &["focusflow_2025.db".to_string()], &[], true);
         assert!(
             holes.contains("focusflow_2025.db") && holes.contains("最近几秒"),
             "两样毛病都要在屏上，不是后者盖掉前者：{holes}"
         );
-        let partial = backup_status_line(1, &["device_stats".to_string()], false);
+        let partial = backup_status_line(1, &["device_stats".to_string()], &[], false);
         assert!(
             partial.contains("部分失败")
                 && partial.contains("device_stats")
                 && !partial.contains("最近几秒"),
             "没兜住的库要说，而这批没少就不许瞎说少了最近几秒：{partial}"
+        );
+        // 库全兜住了、只有目录条目列不出来：照样不许念「备份完成」
+        let gapped = backup_status_line(
+            3,
+            &[],
+            &["附属库发现：有 1 个条目列不出来".to_string()],
+            false,
+        );
+        assert!(
+            gapped.contains("部分失败") && gapped.contains("条目列不出来"),
+            "目录没看全也是没兜住，必须在屏上点名：{gapped}"
         );
     }
 

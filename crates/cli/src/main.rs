@@ -1447,6 +1447,7 @@ fn backup_outcome(outcome: &db::maintenance::BackupOutcome) -> (String, i32) {
             first,
             count,
             failed,
+            listing_gaps,
             ..
         } => {
             let line = format!("{}（共 {count} 份）", first.display());
@@ -1457,13 +1458,20 @@ fn backup_outcome(outcome: &db::maintenance::BackupOutcome) -> (String, i32) {
             } else {
                 String::new()
             };
+            // 条目连名字都没有、进不了 `failed`，但同样是"没看全"：只报库名会让
+            // 「目录里有东西列不出来」整条消失在这句里。
+            let mut holes: Vec<String> = Vec::new();
+            if !failed.is_empty() {
+                holes.push(format!("这些库没能产出通过校验的备份: {failed:?}"));
+            }
+            if !listing_gaps.is_empty() {
+                holes.push(format!("目录里有条目列不出来: {listing_gaps:?}"));
+            }
             if outcome.is_complete() {
                 (format!("备份完成: {line}{tail}"), 0)
             } else {
                 (
-                    format!(
-                        "备份不完整: 这些库没能产出通过校验的备份: {failed:?}（{line}仍然有效）{tail}"
-                    ),
+                    format!("备份不完整: {}（{line}仍然有效）{tail}", holes.join("；")),
                     1,
                 )
             }
@@ -2378,6 +2386,7 @@ mod tests {
             first: std::path::PathBuf::from("backup/focusflow_2026_20261019.db"),
             count,
             failed,
+            listing_gaps: Vec::new(),
             batch: focusflow_core::db::writer::BatchFlush::Landed,
         };
 
@@ -2390,6 +2399,21 @@ mod tests {
         assert!(
             line.contains("focusflow_2025.db") && line.contains("共 1 份"),
             "要点名失败的库、也说清已经拿到几份：{line}"
+        );
+
+        // 库都备份到了，但目录里有条目列不出来：仍是"没看全"，不许退 0 说完成
+        let gapped = B::Done {
+            first: std::path::PathBuf::from("backup/focusflow_2026_20261019.db"),
+            count: 3,
+            failed: vec![],
+            listing_gaps: vec!["附属库发现：数据目录里有 1 个条目列不出来".to_string()],
+            batch: focusflow_core::db::writer::BatchFlush::Landed,
+        };
+        let (gap_line, gap_code) = backup_outcome(&gapped);
+        assert_eq!(gap_code, 1, "有目录条目列不出来时不能退 0");
+        assert!(
+            !gap_line.contains("备份完成") && gap_line.contains("条目列不出来"),
+            "要把「没看全」原样说进不完整那一句：{gap_line}"
         );
 
         let (ok_line, ok_code) = backup_outcome(&done(vec![], 3));
@@ -2406,6 +2430,7 @@ mod tests {
             first: std::path::PathBuf::from("backup/focusflow_2026_20261019.db"),
             count: 3,
             failed: vec![],
+            listing_gaps: Vec::new(),
             batch: focusflow_core::db::writer::BatchFlush::Missed,
         };
         let (short_line, short_code) = backup_outcome(&short());

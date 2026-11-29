@@ -1966,13 +1966,25 @@ fn snapshot_before_destructive(op: &str) -> Option<String> {
 /// 而这句话会不会说出口全部经过这里，把它钉住就挡住了那个误读本身。
 fn snapshot_note(op: &str, outcome: &BackupOutcome) -> Option<String> {
     match outcome {
-        BackupOutcome::Done { count, failed, .. } => {
-            let mut note = if failed.is_empty() {
+        BackupOutcome::Done {
+            count,
+            failed,
+            listing_gaps,
+            ..
+        } => {
+            let mut holes: Vec<String> = Vec::new();
+            if !failed.is_empty() {
+                holes.push(format!("这些库没备份出去: {failed:?}"));
+            }
+            if !listing_gaps.is_empty() {
+                holes.push(format!("有目录条目列不出来: {listing_gaps:?}"));
+            }
+            let mut note = if holes.is_empty() {
                 None
             } else {
                 Some(format!(
-                    "{op}: 执行前快照只兜住了 {count} 份，这些库没备份出去: {failed:?} —— \
-                     接下来在这几个库上做的删除没有退路"
+                    "{op}: 执行前快照只兜住了 {count} 份，{} —— 接下来那些没兜住的删除没有退路",
+                    holes.join("；")
                 ))
             };
             // 全兜住了也可能仍是"少了最近几秒的那一份"：拷贝前那批增量没等到（见 `batch`）。
@@ -2088,34 +2100,46 @@ pub(crate) fn collect_dir_entries<T>(
     (out, unreadable, first_err)
 }
 
-/// 把一次"有 N 个条目列不出来"说到日志上：清单仍是可用的那一部分，但这一轮不完整。
-fn report_entry_gaps(what: &str, dir: &std::path::Path, unreadable: usize, first: Option<String>) {
+/// 把一次"有 N 个条目列不出来"记进日志，并交回同一句话给备份回执。
+///
+/// 只写日志不够：`--backup` 挂在计划任务上，收 stdout 的那一份记录是唯一读者，
+/// 而"少了一个条目"会让回执照样念「完成」。交回的那句由 `BackupOutcome::Done`
+/// 带出去，`is_complete()` 也据此为假。
+fn report_entry_gaps(
+    what: &str,
+    dir: &std::path::Path,
+    unreadable: usize,
+    first: Option<String>,
+) -> Option<String> {
     if unreadable == 0 {
-        return;
+        return None;
     }
-    tracing::error!(
-        "{what}有 {unreadable} 个条目列不出来（{}；第一个原因：{}）—— 这些没进本次备份",
+    let note = format!(
+        "{what}：{} 里有 {unreadable} 个条目列不出来（第一个原因：{}）—— 这些没进本次备份",
         dir.display(),
         first.unwrap_or_else(|| "(没带上原因)".to_string())
     );
+    tracing::error!("{note}");
+    Some(note)
 }
 
-fn auxiliary_db_paths() -> Vec<(String, String, std::path::PathBuf)> {
+fn auxiliary_db_paths() -> (Vec<(String, String, std::path::PathBuf)>, Option<String>) {
     let dir = paths::data_dir();
     let entries = match std::fs::read_dir(&dir) {
         Ok(it) => it,
         // 数据目录读不出来 ⇒ 一份附属库都没发现。这不能悄悄过去：本轮"备份成功"
         // 而附属库全没进包，正是这一族最难查的形状（与本文件那句"目录读不出来不交空清单"同源）。
         Err(e) => {
-            tracing::error!(
-                "附属库发现跳过：数据目录读不出来（{}）: {e} —— 本轮没有附属库进备份",
+            let note = format!(
+                "附属库发现：数据目录读不出来（{}）: {e} —— 本轮没有附属库进备份",
                 dir.display()
             );
-            return Vec::new();
+            tracing::error!("{note}");
+            return (Vec::new(), Some(note));
         }
     };
     let (entries, unreadable, first_err) = collect_dir_entries(entries);
-    report_entry_gaps("附属库发现", &dir, unreadable, first_err);
+    let listing_gap = report_entry_gaps("附属库发现", &dir, unreadable, first_err);
     let mut out: Vec<(String, String, std::path::PathBuf)> = entries
         .into_iter()
         .filter_map(|entry| {
@@ -2126,7 +2150,7 @@ fn auxiliary_db_paths() -> Vec<(String, String, std::path::PathBuf)> {
         .collect();
     // 顺序按库名稳定：轮转与日志都要能对拍，别让目录返回顺序决定备份顺序
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    (out, listing_gap)
 }
 
 /// `focusflow_<名字>.db` 里那个"名字"；不是这个形状（含年度库）交 `None`。
@@ -2184,21 +2208,24 @@ fn should_backup_aux(db_name: &str, disabled: &[String], force: bool) -> bool {
 ///
 /// 目录读不出来时交回空清单**并 error 一句**：这一格的缺失不影响主库备份成败，
 /// 但不能没声音（与别名快照那一族同一口径）。
-fn plugin_state_backup_files() -> Vec<(String, String, std::path::PathBuf)> {
+fn plugin_state_backup_files() -> (Vec<(String, String, std::path::PathBuf)>, Vec<String>) {
     let root = paths::plugins_state_dir();
     let entries = match std::fs::read_dir(&root) {
         Ok(it) => it,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
         Err(e) => {
-            tracing::error!(
-                "插件运行时的数据没进本次备份：状态目录读不出来（{}）: {e}",
+            let note = format!(
+                "插件状态目录：读不出来（{}）: {e} —— 插件的运行时数据没进本次备份",
                 root.display()
             );
-            return Vec::new();
+            tracing::error!("{note}");
+            return (Vec::new(), vec![note]);
         }
     };
     let (entries, unreadable, first_err) = collect_dir_entries(entries);
-    report_entry_gaps("插件状态目录", &root, unreadable, first_err);
+    let mut gaps: Vec<String> = report_entry_gaps("插件状态目录", &root, unreadable, first_err)
+        .into_iter()
+        .collect();
     let mut out = Vec::new();
     for entry in entries {
         let dir = entry.path();
@@ -2212,20 +2239,24 @@ fn plugin_state_backup_files() -> Vec<(String, String, std::path::PathBuf)> {
         let files = match std::fs::read_dir(&dir) {
             Ok(it) => it,
             Err(e) => {
-                tracing::error!(
-                    "插件 {stem} 的状态目录读不出来（{}）: {e} —— 这一份没进本次备份",
+                let note = format!(
+                    "插件 {stem} 的状态目录：读不出来（{}）: {e} —— 这一份没进本次备份",
                     dir.display()
                 );
+                tracing::error!("{note}");
+                gaps.push(note);
                 continue;
             }
         };
         let (files, unreadable, first_err) = collect_dir_entries(files);
-        report_entry_gaps(
+        if let Some(note) = report_entry_gaps(
             &format!("插件 {stem} 的状态目录"),
             &dir,
             unreadable,
             first_err,
-        );
+        ) {
+            gaps.push(note);
+        }
         for file in files {
             let path = file.path();
             if !path.is_file() || path.extension().map(|e| e != "json").unwrap_or(true) {
@@ -2240,7 +2271,7 @@ fn plugin_state_backup_files() -> Vec<(String, String, std::path::PathBuf)> {
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    out
+    (out, gaps)
 }
 
 /// 备份串行化锁。
@@ -2276,6 +2307,10 @@ pub enum BackupOutcome {
         count: usize,
         /// 这一轮**没**产出通过校验的备份的库（年度库/附属库名）。空 = 全都备份到了。
         failed: Vec<String>,
+        /// 目录里列不出来的条目（数据目录 / 插件状态目录）。它们连名字都没有，进不了
+        /// `failed`，但同样意味着这一轮可能少备份了文件 —— 回执与 `is_complete()`
+        /// 都必须看它，否则"备份完成"又在替一次没看全的扫描说话。
+        listing_gaps: Vec<String>,
         /// 开始拷贝之前，内存里那一批增量落没落成（见 `writer::BatchFlush`）。
         ///
         /// 少了这一栏，`Missed` 那一档在调用方眼里与 `Landed` 完全一样：屏上念「备份完成：5 份」，
@@ -2321,7 +2356,11 @@ impl BackupOutcome {
     /// 而"结局被读成什么"这一步全部走这个函数，把它钉住就够挡住那个误读。
     pub fn is_complete(&self) -> bool {
         match self {
-            BackupOutcome::Done { failed, .. } => failed.is_empty(),
+            BackupOutcome::Done {
+                failed,
+                listing_gaps,
+                ..
+            } => failed.is_empty() && listing_gaps.is_empty(),
             // `NothingToDo` 也算"兜住了"：目录里本来就没有库，破坏性操作没有要保护的东西
             BackupOutcome::NothingToDo => true,
             BackupOutcome::Failed { .. } => false,
@@ -2389,6 +2428,9 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
     let mut suspicious_detail: Option<String> = None;
     let mut backed_up: Vec<std::path::PathBuf> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    // 目录里"列不出来"的条目：它们连名字都没有，进不了 `failed`，但同样让这一轮
+    // 不完整。只写日志的话 `--backup` 仍会念「完成」—— 这份清单会随 `Done` 带出去。
+    let mut listing_gaps: Vec<String> = Vec::new();
     let years = match queries::try_available_years() {
         Ok(y) => y,
         Err(e) => {
@@ -2541,7 +2583,9 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
     let config = crate::config::instance();
     let disabled = disabled_plugin_stems(config);
     let force_aux = config.get_bool("database", "backup_disabled_plugins", false);
-    for (name, stem, src) in auxiliary_db_paths() {
+    let (aux_paths, aux_gap) = auxiliary_db_paths();
+    listing_gaps.extend(aux_gap);
+    for (name, stem, src) in aux_paths {
         if !src.exists() {
             continue;
         }
@@ -2583,7 +2627,7 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
     // 插件运行时数据（`data/plugins/state/**`）跟着这一轮一起快照与轮转（方案 3.8）。
     // 失败**并入 `failed`**：这一份与附属库同样是"用户的东西"，没进包却说"本轮全部成功"
     // 就是那句假公告。
-    backup_plugin_state_snapshots(&timestamp, &mut failed, &mut backed_up);
+    backup_plugin_state_snapshots(&timestamp, &mut failed, &mut backed_up, &mut listing_gaps);
     // 设备别名表跟着这一轮一起快照与轮转：它既不在年度库也不在附属库里，
     // 而失败不并入 `failed` —— 库已经备份好了，把"别名文件此刻读不出来"报成
     // 整轮备份失败会让设置页与破坏性快照一起发出假警报（该函数内部只记 error）。
@@ -2603,8 +2647,8 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
             );
             write_suspect_note(&timestamp, &detail);
             rotate_backups(policy, true);
-        } else if failed.is_empty() {
-            // 本轮全部通过校验 —— 上一轮那条异常说明到此为止（见 clear_suspect_notes）
+        } else if failed.is_empty() && listing_gaps.is_empty() {
+            // 本轮全部通过校验、目录也读得全 —— 上一轮那条异常说明到此为止（见 `clear_suspect_notes`）
             clear_suspect_notes();
             rotate_backups(policy, false);
         } else {
@@ -2614,13 +2658,14 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
             // 轮转仍走非冻结那一路，与修前完全一致 —— 改成冻结是一条保留策略，
             // 见 `BackupOutcome::Done` 上那段。
             tracing::warn!(
-                "本轮有 {} 个库没产出通过校验的备份，上一轮的异常说明先留着",
-                failed.len()
+                "本轮有 {} 个库没产出通过校验的备份、{} 处目录条目列不出来，上一轮的异常说明先留着",
+                failed.len(),
+                listing_gaps.len()
             );
             rotate_backups(policy, false);
         }
         let count = backed_up.len();
-        if failed.is_empty() {
+        if failed.is_empty() && listing_gaps.is_empty() {
             tracing::info!(
                 "已备份 {} 个数据库到 {}",
                 count,
@@ -2628,7 +2673,7 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
             );
         } else {
             tracing::error!(
-                "本轮只备份出 {} 个数据库到 {}，这些没成: {failed:?} ——\
+                "本轮只备份出 {} 个数据库到 {}，这些没成: {failed:?}；列不出来的目录条目: {listing_gaps:?} ——\
                  这一轮说「备份完成」是假的，破坏性操作别把它当兜底",
                 count,
                 paths::backup_dir().display()
@@ -2638,11 +2683,14 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
             first: backed_up.remove(0),
             count,
             failed,
+            listing_gaps,
             batch,
         }
-    } else if !failed.is_empty() {
+    } else if !failed.is_empty() || !listing_gaps.is_empty() {
         BackupOutcome::Failed {
-            reason: format!("这些库没能产出通过校验的备份: {failed:?}"),
+            reason: format!(
+                "这些库没能产出通过校验的备份: {failed:?}；列不出来的目录条目: {listing_gaps:?}"
+            ),
         }
     } else {
         BackupOutcome::NothingToDo
@@ -2659,13 +2707,23 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
 /// 这次要不要再留、以及旧的要不要删，空表在那两处都长成"backup/ 里一份都没有"
 /// （见 [`prev_alias_snapshot`]）。
 fn alias_backups() -> Result<Vec<std::path::PathBuf>, String> {
-    let entries = match std::fs::read_dir(paths::backup_dir()) {
+    let dir = paths::backup_dir();
+    let entries = match std::fs::read_dir(&dir) {
         Ok(it) => it,
-        Err(e) => return Err(format!("{}: {e}", paths::backup_dir().display())),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
-    let mut files: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
+    // 枚举到一半的条目错误同样"问不出"，不许折成"这份快照不存在"：
+    // 那会让 `prev_alias_snapshot` 把"比不了"当成"还没有上一份"，静默多留一份。
+    let (paths, unreadable, first_err) = collect_dir_entries(entries.map(|e| e.map(|e| e.path())));
+    if unreadable > 0 {
+        return Err(format!(
+            "{} 里有 {unreadable} 个条目列不出来（第一个原因：{}）",
+            dir.display(),
+            first_err.unwrap_or_else(|| "(没带上原因)".to_string())
+        ));
+    }
+    let mut files: Vec<std::path::PathBuf> = paths
+        .into_iter()
         .filter(|p| {
             p.file_name()
                 .map(|n| {
@@ -2826,8 +2884,11 @@ fn backup_plugin_state_snapshots(
     timestamp: &str,
     failed: &mut Vec<String>,
     backed_up: &mut Vec<std::path::PathBuf>,
+    listing_gaps: &mut Vec<String>,
 ) {
-    for (stem, field, src) in plugin_state_backup_files() {
+    let (files, gaps) = plugin_state_backup_files();
+    listing_gaps.extend(gaps);
+    for (stem, field, src) in files {
         let bytes = match std::fs::read(&src) {
             Ok(b) => b,
             Err(e) => {
@@ -3171,9 +3232,18 @@ fn newest_backup_of_group(group: &str) -> Result<Option<std::path::PathBuf>, Str
         Ok(entries) => entries,
         Err(e) => return Err(format!("备份目录读不出来（{}）: {e}", dir.display())),
     };
-    let mut files: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
+    // 枚举中途出错时这份名单不完整，`Ok(None)` 会被读成"这一组还没有备份"：
+    // 与 `Err` 分开正是本函数存在的理由，条目错误也必须走 `Err` 那一支。
+    let (paths, unreadable, first_err) = collect_dir_entries(entries.map(|e| e.map(|e| e.path())));
+    if unreadable > 0 {
+        return Err(format!(
+            "备份目录 {} 里有 {unreadable} 个条目列不出来（第一个原因：{}）",
+            dir.display(),
+            first_err.unwrap_or_else(|| "(没带上原因)".to_string())
+        ));
+    }
+    let mut files: Vec<std::path::PathBuf> = paths
+        .into_iter()
         .filter(|p| {
             p.file_name()
                 .map(|n| {
@@ -6646,10 +6716,12 @@ mod tests {
         ] {
             std::fs::write(data.join(name), b"x").unwrap();
         }
-        let found: Vec<String> = auxiliary_db_paths()
-            .into_iter()
-            .map(|(n, _, _)| n)
-            .collect();
+        let (aux_paths, listing_gap) = auxiliary_db_paths();
+        assert!(
+            listing_gap.is_none(),
+            "目录读得全时不该报条目缺读: {listing_gap:?}"
+        );
+        let found: Vec<String> = aux_paths.into_iter().map(|(n, _, _)| n).collect();
         assert_eq!(
             found,
             vec![
@@ -6736,8 +6808,10 @@ mod tests {
         let disabled = vec!["off_plugin".to_string()];
         let mut failed: Vec<String> = Vec::new();
         let mut backed: Vec<std::path::PathBuf> = Vec::new();
-        backup_plugin_state_snapshots("20261103_101112123", &mut failed, &mut backed);
+        let mut gaps: Vec<String> = Vec::new();
+        backup_plugin_state_snapshots("20261103_101112123", &mut failed, &mut backed, &mut gaps);
         assert!(failed.is_empty(), "这一轮不该有失败: {failed:?}");
+        assert!(gaps.is_empty(), "目录读得全时不该报条目缺读: {gaps:?}");
         assert_eq!(backed.len(), 2, "两份状态都该进包: {backed:?}");
         for (stem, field) in [("off_plugin", "state"), ("on_plugin", "state")] {
             let dst = crate::paths::backup_dir().join(format!(
@@ -6777,7 +6851,8 @@ mod tests {
         )
         .unwrap();
 
-        let found = plugin_state_backup_files();
+        let (found, gaps) = plugin_state_backup_files();
+        assert!(gaps.is_empty(), "目录读得全时不该报条目缺读: {gaps:?}");
         assert_eq!(found.len(), 1, "只该发现那一份状态: {found:?}");
         // 程序目录那一侧 = `app_dir/plugins/**`（内置脚本住在里面）。数据那一侧在
         // `app_dir/data/plugins/**`（默认位置下也嵌在同一个 app_dir 里），所以要比的是
@@ -6792,7 +6867,8 @@ mod tests {
 
         let mut failed = Vec::new();
         let mut backed = Vec::new();
-        backup_plugin_state_snapshots("20261103_101112124", &mut failed, &mut backed);
+        let mut gaps = Vec::new();
+        backup_plugin_state_snapshots("20261103_101112124", &mut failed, &mut backed, &mut gaps);
         let leftovers: Vec<String> = std::fs::read_dir(crate::paths::backup_dir())
             .unwrap()
             .flatten()
@@ -7123,12 +7199,22 @@ mod tests {
             first: first.clone(),
             count: 5,
             failed: Vec::new(),
+            listing_gaps: Vec::new(),
             batch: crate::db::writer::BatchFlush::Landed,
         };
         let partial = BackupOutcome::Done {
-            first,
+            first: first.clone(),
             count: 1,
             failed: vec!["2026 年库".to_string(), "device_stats".to_string()],
+            listing_gaps: Vec::new(),
+            batch: crate::db::writer::BatchFlush::Landed,
+        };
+        // 没有"库"失败，但目录里有条目列不出来：同样不许念完成
+        let gapped = BackupOutcome::Done {
+            first,
+            count: 5,
+            failed: Vec::new(),
+            listing_gaps: vec!["附属库发现：数据目录里有 1 个条目列不出来".to_string()],
             batch: crate::db::writer::BatchFlush::Landed,
         };
         assert!(all_landed.is_complete(), "全部备份到了就该判成兜住了");
@@ -7136,6 +7222,11 @@ mod tests {
             !partial.is_complete(),
             "只出 1 份、另有 2 个库失败的一轮不能判成兜住了 —— 它原先与上面那一组\
              在调用方眼里是同一个结局（都只看 count > 0）"
+        );
+        assert!(
+            !gapped.is_complete(),
+            "五个库都备份到了、但目录里有条目列不出来，仍是「没看全」——\
+             回执不许据此念「完成」（条目没有名字，进不了 `failed`）"
         );
         assert!(
             partial.first_path().is_some(),
@@ -7163,6 +7254,7 @@ mod tests {
             first: std::path::PathBuf::from("backup/a.db"),
             count: 1,
             failed: vec!["focusflow_2025.db".to_string()],
+            listing_gaps: Vec::new(),
             batch: crate::db::writer::BatchFlush::Landed,
         };
         let note = snapshot_note("reset_all_data", &holes).expect("只兜住一部分必须说一句");
@@ -7176,8 +7268,23 @@ mod tests {
             first: std::path::PathBuf::from("backup/a.db"),
             count: 3,
             failed: vec![],
+            listing_gaps: Vec::new(),
             batch: crate::db::writer::BatchFlush::Landed,
         };
+        // 失败清单是空的，但目录没看全：破坏性操作照样要看到一句
+        let gapped = BackupOutcome::Done {
+            first: std::path::PathBuf::from("backup/a.db"),
+            count: 3,
+            failed: vec![],
+            listing_gaps: vec!["插件状态目录：有 1 个条目列不出来".to_string()],
+            batch: crate::db::writer::BatchFlush::Landed,
+        };
+        let gap_note = snapshot_note("reset_all_data", &gapped)
+            .expect("有目录条目列不出来时，快照不算兜全，必须说一句");
+        assert!(
+            gap_note.contains("条目列不出来") && gap_note.contains("没有退路"),
+            "要把「没看全」与没有退路一起说出来: {gap_note}"
+        );
         assert_eq!(
             snapshot_note("reset_all_data", &full),
             None,
@@ -7189,6 +7296,7 @@ mod tests {
             first: std::path::PathBuf::from("backup/a.db"),
             count: 3,
             failed: vec![],
+            listing_gaps: Vec::new(),
             batch: crate::db::writer::BatchFlush::Missed,
         };
         let short_note = snapshot_note("reset_all_data", &full_but_short)
@@ -7201,6 +7309,7 @@ mod tests {
             first: std::path::PathBuf::from("backup/a.db"),
             count: 1,
             failed: vec!["focusflow_2025.db".to_string()],
+            listing_gaps: Vec::new(),
             batch: crate::db::writer::BatchFlush::Missed,
         };
         let both = snapshot_note("reset_all_data", &holes_and_short)
