@@ -727,7 +727,15 @@ pub fn migrate_v2() {
     let mut years: Vec<i32> = Vec::new();
     match std::fs::read_dir(&dir) {
         Ok(entries) => {
-            for entry in entries.flatten() {
+            let (entries, unreadable, first_err) = collect_dir_entries(entries);
+            warn_unreadable_entries(
+                "旧数据迁移",
+                &dir,
+                unreadable,
+                first_err,
+                "这些文件这一轮不聚合 key_log，下次启动再试",
+            );
+            for entry in entries {
                 if let Some(y) = paths::is_year_db_file(&entry.path()) {
                     years.push(y);
                 }
@@ -1788,8 +1796,16 @@ pub fn sweep_stale_sidecars() -> usize {
             return 0;
         }
     };
+    let (entries, unreadable, first_err) = collect_dir_entries(entries);
+    warn_unreadable_entries(
+        "备份清扫",
+        &dir,
+        unreadable,
+        first_err,
+        "这些条目没被检查，遗留的 -wal/-shm 这一轮不删",
+    );
     let mut removed = 0;
-    for entry in entries.flatten() {
+    for entry in entries {
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.starts_with("focusflow_") {
             continue;
@@ -1844,7 +1860,15 @@ pub fn migrate_all_year_device_keys() {
             return;
         }
     };
-    for entry in entries.flatten() {
+    let (entries, unreadable, first_err) = collect_dir_entries(entries);
+    warn_unreadable_entries(
+        "设备归组键迁移",
+        &dir,
+        unreadable,
+        first_err,
+        "这些文件这一轮不迁，跨年视图里可能仍是两行，下次启动再试",
+    );
+    for entry in entries {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -2098,6 +2122,27 @@ pub(crate) fn collect_dir_entries<T>(
         }
     }
     (out, unreadable, first_err)
+}
+
+/// 启动自愈/轮转那边的一句话：条目列不出来时点名目录、条数与后果，别静默跳过。
+///
+/// 与 [`report_entry_gaps`] 的区别只在去向：那边要交回给备份回执，这里只留日志
+/// （这一轮没做成的事下次启动/下一轮再试，但"为什么没做"必须能查到）。
+fn warn_unreadable_entries(
+    what: &str,
+    dir: &std::path::Path,
+    unreadable: usize,
+    first: Option<String>,
+    consequence: &str,
+) {
+    if unreadable == 0 {
+        return;
+    }
+    tracing::warn!(
+        "{what}：{} 里有 {unreadable} 个条目列不出来（第一个原因：{}）—— {consequence}",
+        dir.display(),
+        first.unwrap_or_else(|| "(没带上原因)".to_string())
+    );
 }
 
 /// 把一次"有 N 个条目列不出来"记进日志，并交回同一句话给备份回执。
@@ -2952,9 +2997,17 @@ fn rotate_state_backups(keep: usize, freeze: bool) {
             return;
         }
     };
+    let (entries, unreadable, first_err) = collect_dir_entries(entries);
+    warn_unreadable_entries(
+        "插件状态快照轮转",
+        &paths::backup_dir(),
+        unreadable,
+        first_err,
+        "这些快照这一轮不参与轮转，旧的那几份可能多留一轮",
+    );
     let mut groups: std::collections::HashMap<String, Vec<std::path::PathBuf>> =
         std::collections::HashMap::new();
-    for entry in entries.flatten() {
+    for entry in entries {
         let path = entry.path();
         let Some(group) = state_backup_group(&path) else {
             continue;
@@ -3461,7 +3514,16 @@ fn rotate_backups(policy: RetentionPolicy, freeze: bool) {
             return;
         }
     };
-    for entry in entries.flatten() {
+    let dir = paths::backup_dir();
+    let (entries, unreadable, first_err) = collect_dir_entries(entries);
+    warn_unreadable_entries(
+        "备份轮转",
+        &dir,
+        unreadable,
+        first_err,
+        "这些备份这一轮不参与轮转，旧的那几份可能多留一轮",
+    );
+    for entry in entries {
         let name = entry.file_name().to_string_lossy().to_string();
         // focusflow_2026_20260723_075125.db / focusflow_accounting_20260723_075125.db
         if let Some(stem) = name
@@ -3579,7 +3641,15 @@ fn finish_all_pending_archive_batches() {
             return;
         }
     };
-    for entry in entries.flatten() {
+    let (entries, unreadable, first_err) = collect_dir_entries(entries);
+    warn_unreadable_entries(
+        "未完成的归档批次",
+        &dir,
+        unreadable,
+        first_err,
+        "这些文件这一轮没法收尾，未完成的归档批次仍留在源库里，下次启动再试",
+    );
+    for entry in entries {
         let Some(year) = paths::is_year_db_file(&entry.path()) else {
             continue;
         };
@@ -4373,6 +4443,40 @@ mod tests {
             assert!(
                 body.contains("collect_dir_entries("),
                 "{name} 没走 collect_dir_entries：条目错误会被静默当成「没有这份」"
+            );
+        }
+    }
+
+    /// 启动自愈与轮转那几处列目录同样要计错：一条枚举失败只是"这一轮少做一件事"，
+    /// 但一句话都不留，下一场只能看到"旧数据没聚合""归档没收尾""备份越积越多"这些
+    /// 没有前因的症状。旧写法都是 `entries.flatten()`。
+    #[test]
+    fn startup_and_rotation_scans_count_entry_errors() {
+        let src = include_str!("maintenance.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+        for name in [
+            "pub fn migrate_v2(",
+            "pub fn sweep_stale_sidecars(",
+            "pub fn migrate_all_year_device_keys(",
+            "fn finish_all_pending_archive_batches(",
+            "fn rotate_state_backups(",
+            "fn rotate_backups(",
+        ] {
+            let at = prod.find(name).unwrap_or_else(|| panic!("{name} 不见了"));
+            let rest = &prod[at..];
+            let body = &rest[..rest.find("\n}\n").expect("函数体切不出来")];
+            let code = body
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !code.contains(".flatten()"),
+                "{name} 又用 flatten 吞掉枚举到一半的条目错误了"
+            );
+            assert!(
+                code.contains("collect_dir_entries("),
+                "{name} 没走 collect_dir_entries：条目错误会被静默跳过"
             );
         }
     }
