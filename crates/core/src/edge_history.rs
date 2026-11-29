@@ -178,6 +178,9 @@ struct SweepReport {
     stuck: Vec<String>,
     /// 目录本身读不出来的原因；`None` = 读到了
     unreadable: Option<String>,
+    /// 枚举到一半列不出来的条目：连名字都没有，进不了 `stuck`，但里面可能就有
+    /// 一份明文浏览记录副本 —— 这一轮没检查到，必须说出来。
+    entry_gaps: Vec<String>,
 }
 
 /// 删除目录里老于 `max_age` 的 Edge 副本（含 `-wal`/`-shm`）。
@@ -196,8 +199,16 @@ fn sweep_stale_temp_copies_in(dir: &std::path::Path, max_age: std::time::Duratio
             return report;
         }
     };
+    let (entries, unreadable, first_err) = crate::db::maintenance::collect_dir_entries(entries);
+    if unreadable > 0 {
+        report.entry_gaps.push(format!(
+            "系统临时目录 {} 里有 {unreadable} 个条目列不出来（第一个原因：{}）",
+            dir.display(),
+            first_err.unwrap_or_else(|| "(没带上原因)".to_string())
+        ));
+    }
     let now = std::time::SystemTime::now();
-    for entry in entries.flatten() {
+    for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with(TEMP_COPY_PREFIX) || !name.contains(".db") {
             continue;
@@ -245,6 +256,11 @@ fn cleanup_stale_copies_once() {
             tracing::warn!(
                 "系统临时目录读不出来（{reason}）：上一次异常退出留下的 Edge 历史副本（明文浏览记录）\
                  可能还在那里，这次一份都没清动"
+            );
+        }
+        for gap in &report.entry_gaps {
+            tracing::warn!(
+                "{gap} —— 这些条目没被检查，里面若有 Edge 历史副本（明文浏览记录）这一轮没清动"
             );
         }
         if !report.stuck.is_empty() {
@@ -921,13 +937,27 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
     let mut stmt = conn
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1")
         .map_err(|e| format!("检查 {name} 表失败: {e}"))?;
-    let found = stmt
+    let rows = stmt
         .query_map([name], |r| r.get::<_, i64>(0))
-        .map_err(|e| format!("读取表清单失败: {e}"))?
-        .flatten()
-        .next()
-        .is_some();
-    Ok(found)
+        .map_err(|e| format!("读取表清单失败: {e}"))?;
+    table_presence_from_rows(rows)
+}
+
+/// `sqlite_master` 那一问的取行裁决：**读过但没有这一行**才是 `false`。
+///
+/// 旧写法 `.flatten().next().is_some()` 把"第一行读不出来"（坏页、库结构对不上）
+/// 折成"没有这张表"——注释写着 `Err` 才是读不动，实际却安静地走了 `Ok(false)`。
+/// 后果在 `saved_rows_since` 那一路是每天都重新补档（界面看着"一直在刷新"），
+/// 在计数那一路是把缓存劫持成"从没刷过"。
+fn table_presence_from_rows<R>(mut rows: R) -> Result<bool, String>
+where
+    R: Iterator<Item = rusqlite::Result<i64>>,
+{
+    match rows.next() {
+        Some(Ok(_)) => Ok(true),
+        Some(Err(e)) => Err(format!("读取表清单失败: {e}")),
+        None => Ok(false),
+    }
 }
 
 fn history_table_exists(conn: &Connection) -> Result<bool, String> {
@@ -1540,6 +1570,28 @@ mod tests {
         assert_eq!(saved(d2), Some(42));
     }
 
+    /// `sqlite_master` 的取行：读过但没有那一行才是「没这张表」；行读不出来是另一个答案。
+    ///
+    /// 旧写法 `.flatten().next().is_some()` 把坏行折成 `false`，与函数自己的文档
+    /// （`Err` = 这份库读不动）相反：补档判据会因此把每一天都当成"库里没有"，
+    /// 界面看着一直在刷新，而日志里一个字都没有。
+    #[test]
+    fn an_undecodable_table_list_row_is_not_absence() {
+        let hit: Vec<rusqlite::Result<i64>> = vec![Ok(1)];
+        assert!(table_presence_from_rows(hit.into_iter()).unwrap());
+
+        let empty: Vec<rusqlite::Result<i64>> = Vec::new();
+        assert!(
+            !table_presence_from_rows(empty.into_iter()).unwrap(),
+            "读过、没有这一行 ⇒ 才是「没这张表」"
+        );
+
+        let bad: Vec<rusqlite::Result<i64>> = vec![Err(rusqlite::Error::InvalidQuery)];
+        let why = table_presence_from_rows(bad.into_iter())
+            .expect_err("坏行必须交 Err，不能折成「没有表」");
+        assert!(why.contains("读取表清单失败"), "{why}");
+    }
+
     /// 崩溃/被杀留在 `%TEMP%` 的副本是**明文浏览记录**，必须能被扫掉；
     /// 但正在使用的副本只有几秒大，绝不能被误删。
     #[test]
@@ -1579,8 +1631,10 @@ mod tests {
         let removed = sweep_stale_temp_copies_in(&dir, STALE_TEMP_COPY_AGE);
         assert_eq!(removed.removed, 2, "只该删掉那两份超龄的 Edge 副本");
         assert!(
-            removed.stuck.is_empty() && removed.unreadable.is_none(),
-            "这条走的是最顺的那一支，另外两种结局不该同时出现: {removed:?}"
+            removed.stuck.is_empty()
+                && removed.unreadable.is_none()
+                && removed.entry_gaps.is_empty(),
+            "这条走的是最顺的那一支，另外几种结局不该同时出现: {removed:?}"
         );
         assert!(
             !stale_db.exists() && !stale_wal.exists(),
