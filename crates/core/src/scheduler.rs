@@ -105,7 +105,7 @@ pub fn init_db() -> anyhow::Result<()> {
         let mut stmt = conn
             .prepare("SELECT id, target_path, args, schedule_time FROM scheduled_tasks")
             .map_err(|e| anyhow::anyhow!("读取待规范化的定时任务失败: {e}"))?;
-        let rows = stmt
+        let mapped = stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -114,10 +114,32 @@ pub fn init_db() -> anyhow::Result<()> {
                     r.get::<_, String>(3)?,
                 ))
             })
-            .map_err(|e| anyhow::anyhow!("读取待规范化的定时任务失败: {e}"))?
-            .flatten()
-            .collect();
-        rows
+            .map_err(|e| anyhow::anyhow!("读取待规范化的定时任务失败: {e}"))?;
+        // 整行读不出来的那几条不许被 `flatten()` 静默跳过：它们正是"历史脏行"里
+        // 最坏的一档（旧库的列可空、结构对不上），跳过就等于永远治不好，而执行期
+        // 那边仍在按原串判，最后只看到"这条任务再也不执行"。
+        let mut kept = Vec::new();
+        let mut dropped = 0usize;
+        let mut first_err: Option<String> = None;
+        for row in mapped {
+            match row {
+                Ok(v) => kept.push(v),
+                Err(e) => {
+                    dropped += 1;
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        if dropped > 0 {
+            tracing::error!(
+                "定时任务空白规范化：有 {dropped} 行读不出来（第一个原因：{}）—— \
+                 这些任务这一轮没被规范化，行为仍是原样",
+                first_err.unwrap_or_else(|| "(没带上原因)".to_string())
+            );
+        }
+        kept
     };
     let mut healed = 0usize;
     for (id, target, args, time) in rows {
@@ -2944,6 +2966,52 @@ mod tests {
             "规范化空白不算改了调度时刻，防同日重跑的锚要留着"
         );
         approved_launch_target(&t.target_path, &t.args).expect("治好之后这条启得动");
+    }
+
+    /// 读不出来的一行要**点名**，但不许连累其他脏行：旧库的列可空/结构对不上时，
+    /// `flatten()` 会把它静默跳过 —— 那一条永远治不好，执行期仍按原串判，
+    /// 用户只看到"这条任务再也不执行"，日志里没有前因。
+    #[test]
+    fn an_undecodable_legacy_row_is_named_instead_of_being_skipped() {
+        let _g = isolate_app_dir("sched_trim_badrow");
+        {
+            let conn = open().unwrap();
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS scheduled_tasks;
+                 CREATE TABLE scheduled_tasks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT NOT NULL,
+                     target_path TEXT,
+                     args TEXT,
+                     schedule_type TEXT NOT NULL DEFAULT 'daily',
+                     schedule_time TEXT,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     last_run TEXT,
+                     created_at TEXT NOT NULL,
+                     last_error TEXT
+                 );
+                 INSERT INTO scheduled_tasks
+                     (id, name, target_path, args, schedule_type, schedule_time, enabled, created_at)
+                 VALUES (7401, '坏的', 'C:\\Windows\\notepad.exe', '', 'daily', NULL, 1,
+                         '2026-01-01 00:00:00');
+                 INSERT INTO scheduled_tasks
+                     (id, name, target_path, args, schedule_type, schedule_time, enabled, created_at)
+                 VALUES (7402, '脏的', ' C:\\Windows\\notepad.exe ', '', 'daily', ' 09:00 ', 1,
+                         '2026-01-01 00:00:00');",
+            )
+            .unwrap();
+        }
+        let (result, logs) = crate::logger::capture_logs(init_db);
+        result.expect("坏行只点名，别把整次初始化拖失败：好行还要治");
+        assert!(
+            logs.iter().any(|l| l.contains("1 行读不出来")),
+            "读不出来的那一行必须点名: {logs:?}"
+        );
+        let t = get_all_tasks()
+            .into_iter()
+            .find(|x| x.id == 7402)
+            .expect("能读出来的那条脏行还在");
+        assert_eq!(t.schedule_time, "09:00", "好行照常规范化");
     }
 
     /// 只是把手上的脏空格规范化掉，不算"换了目标"，不许顺手重新校验。
