@@ -136,7 +136,59 @@ pub fn invalidate_years_cache() {
 /// 归档/清理留下的空壳都会在这里被滤掉，否则调用方（统计聚合、备份、VACUUM）
 /// 每年都要为它们白跑一轮。打不开的文件保守地当作有数据。
 pub fn available_years() -> Vec<i32> {
-    try_available_years().unwrap_or_default()
+    try_available_years().unwrap_or_else(|e| {
+        // 这份名单的失败在屏上长得像"这台机器没有历史"，日志是唯一还能出声的地方
+        // （同族：`read_dir` 失败曾被折成空表，破坏性命令因此一行没删却说清空了）。
+        // 只喊第一次：界面按秒调它，而条目错误可能持续整场；刷屏会让真正的线索更难找。
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("年度库名单读不出来（本轮按空处理，同类失败不再逐拍重复）: {e}");
+        });
+        Vec::new()
+    })
+}
+
+/// 目录条目 → 年度库文件名里的年份；**任何一条列不出来都让整份名单失败**。
+///
+/// 旧写法是 `for entry in entries.flatten()`：枚举到一半出错的条目被静默跳过。
+/// 后果不是"少提示一句"——`try_available_years()` 是备份、清理、压缩、重置这些
+/// 破坏性/兜底路径的唯一名单来源，少一年就等于那一年的库既不备份也不被清理，
+/// 而回执照样念「完成」。同族在 `migration::list_*` 与备份发现里已经收口，
+/// 这一处是当时漏下的名单本身。
+///
+/// 传 `dir` 只为把那句话点名到目录；条目按路径收（不是 `DirEntry`），
+/// 这样"枚举出错"能被脚本化的迭代器直接钉住。
+fn collect_year_db_names(
+    dir: &std::path::Path,
+    entries: impl Iterator<Item = std::io::Result<std::path::PathBuf>>,
+) -> anyhow::Result<Vec<i32>> {
+    let mut years: Vec<i32> = Vec::new();
+    let mut unreadable = 0usize;
+    let mut first_err: Option<String> = None;
+    for entry in entries {
+        match entry {
+            Ok(path) => {
+                if let Some(year) = paths::is_year_db_file(&path) {
+                    years.push(year);
+                }
+            }
+            Err(e) => {
+                unreadable += 1;
+                if first_err.is_none() {
+                    first_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+    if unreadable > 0 {
+        anyhow::bail!(
+            "数据目录 {} 里有 {unreadable} 个条目列不出来（第一个原因：{}），\
+             年度库名单不完整 —— 这一轮不据此下任何结论",
+            dir.display(),
+            first_err.unwrap_or_else(|| "(没带上原因)".to_string())
+        );
+    }
+    Ok(years)
 }
 
 /// 同 [`available_years`]（同一份缓存与口径），但把"数据目录读不出来"与
@@ -157,15 +209,10 @@ pub fn try_available_years() -> anyhow::Result<Vec<i32>> {
             }
         }
     }
-    let mut years: Vec<i32> = Vec::new();
     let dir = paths::data_dir();
     let entries = std::fs::read_dir(&dir)
         .map_err(|e| anyhow::anyhow!("读取数据目录 {} 失败: {e}", dir.display()))?;
-    for entry in entries.flatten() {
-        if let Some(year) = paths::is_year_db_file(&entry.path()) {
-            years.push(year);
-        }
-    }
+    let mut years = collect_year_db_names(&dir, entries.map(|entry| entry.map(|e| e.path())))?;
     // 只保留真的有聚合行的年份。空壳年度库会永久出现在这个列表里，于是每轮刷新
     // 都要为它各开一次连接、把 6-8 趟聚合查询各跑一遍，备份与 VACUUM 也各挨一次
     // —— 而它一行数据都没有。`cleanup_old_data` 正是这种空壳的来源（按日期删空
@@ -2906,6 +2953,39 @@ mod tests {
         assert!(
             available_years().contains(&2033),
             "损坏的年度库应按「有数据」保守处理"
+        );
+    }
+
+    /// 数据目录枚举到一半出错时，名单必须整份失败而不是少一年。
+    ///
+    /// 旧写法 `entries.flatten()` 把那一项静默跳过：`try_available_years()` 是备份、
+    /// 清理、压缩、重置的唯一名单来源，少一年就有一年的库既不备份也不被处理，
+    /// 而回执照样念「完成」。这条用例用脚本化的条目迭代器直接钉住"出错即失败"。
+    #[test]
+    fn a_half_readable_data_dir_fails_the_year_listing_instead_of_dropping_a_year() {
+        let dir = std::path::Path::new(r"E:\data");
+        let script = vec![
+            Ok(std::path::PathBuf::from(r"E:\data\focusflow_2026.db")),
+            Ok(std::path::PathBuf::from(r"E:\data\notes.txt")),
+            Err(std::io::Error::other("枚举中断")),
+            Ok(std::path::PathBuf::from(r"E:\data\focusflow_2025.db")),
+        ];
+        let why = collect_year_db_names(dir, script.into_iter())
+            .expect_err("有条目列不出来时，整份年度库名单不许交出来");
+        let why = why.to_string();
+        assert!(why.contains("1 个条目列不出来"), "{why}");
+        assert!(why.contains("枚举中断"), "{why}");
+        assert!(why.contains(&dir.display().to_string()), "{why}");
+
+        // 对照：读得全时只认 `focusflow_<1000..=9999>.db`，别的名字不进名单
+        let clean = vec![
+            Ok(std::path::PathBuf::from(r"E:\data\focusflow_2026.db")),
+            Ok(std::path::PathBuf::from(r"E:\data\focusflow_0000.db")),
+            Ok(std::path::PathBuf::from(r"E:\data\focusflow_2026.db-wal")),
+        ];
+        assert_eq!(
+            collect_year_db_names(dir, clean.into_iter()).unwrap(),
+            vec![2026]
         );
     }
 
