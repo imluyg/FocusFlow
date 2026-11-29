@@ -757,15 +757,18 @@ fn blocked_by_a_file(dir: &Path) -> bool {
 /// stem 仍然是文件名 —— 加载时才去包里取脚本（见 `package::read_script`）。
 fn list_plugin_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(entries) => entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e == "lua" || e.eq_ignore_ascii_case("zip"))
-            })
-            .collect(),
+        Ok(entries) => {
+            let paths = entries.map(|entry| entry.map(|e| e.path()));
+            match plugin_files_from_paths(paths) {
+                Ok(files) => files,
+                Err(why) => {
+                    return Err(format!(
+                        "插件目录（{}）：{why} —— 这不是「没有插件」，也不能据此判某个插件被删",
+                        dir.display()
+                    ))
+                }
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !blocked_by_a_file(dir) => {
             return Ok(Vec::new())
         }
@@ -778,6 +781,32 @@ fn list_plugin_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     };
     files.sort();
     Ok(files)
+}
+
+/// 目录条目 → 插件源文件清单。**任何一条列不出来都让整份清单失败**。
+///
+/// 旧写法 `entries.flatten()` 把枚举错误静默跳过：清单少一项，管理器就会把那个
+/// 插件判成「文件已删除」而卸载它，插件页也只是少一行 —— 与上面 `list_plugin_files`
+/// 文档里"读不出来 ≠ 没有插件"同一条后果。做成收路径的纯函数，好让脚本化迭代器
+/// 直接钉住那一支。
+fn plugin_files_from_paths(
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+) -> Result<Vec<PathBuf>, String> {
+    let (paths, unreadable, first_err) = crate::db::maintenance::collect_dir_entries(entries);
+    if unreadable > 0 {
+        return Err(format!(
+            "枚举目录时 {unreadable} 个条目列不出来（第一个原因：{}）",
+            first_err.unwrap_or_else(|| "(没带上原因)".to_string())
+        ));
+    }
+    Ok(paths
+        .into_iter()
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "lua" || e.eq_ignore_ascii_case("zip"))
+        })
+        .collect())
 }
 
 /// 这一处目录里 `stem` 的源文件：单文件 `.lua` 排在包 `.zip` 之前。
@@ -5070,6 +5099,34 @@ end
             row.error
         );
         assert!(row.loaded, "重载成功后跑的就是新那份");
+    }
+
+    /// 枚举到一半的条目错误也要让整份插件清单失败：少一项就会被当成"这个插件被删了"。
+    #[test]
+    fn an_entry_error_fails_the_whole_plugin_file_list() {
+        let script: Vec<std::io::Result<PathBuf>> = vec![
+            Ok(PathBuf::from(r"E:\plugins\a.lua")),
+            Ok(PathBuf::from(r"E:\plugins\notes.txt")),
+            Err(std::io::Error::other("枚举中断")),
+        ];
+        let why = plugin_files_from_paths(script.into_iter())
+            .expect_err("有条目列不出来时，整份清单不许交出来");
+        assert!(why.contains("1 个条目列不出来"), "{why}");
+        assert!(why.contains("枚举中断"), "{why}");
+
+        let clean: Vec<std::io::Result<PathBuf>> = vec![
+            Ok(PathBuf::from(r"E:\plugins\a.lua")),
+            Ok(PathBuf::from(r"E:\plugins\b.zip")),
+            Ok(PathBuf::from(r"E:\plugins\notes.txt")),
+        ];
+        let got = plugin_files_from_paths(clean.into_iter()).unwrap();
+        assert_eq!(
+            got.iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["a.lua", "b.zip"],
+            "读得全时只收 .lua/.zip: {got:?}"
+        );
     }
 
     /// 插件目录"这一轮读不动"与"一个插件都没有"必须是两种结局。
