@@ -261,6 +261,17 @@ impl BackBuffer {
 }
 
 /// 一次截图的全部状态（同一时刻只允许一个覆盖层，所以是一个静态量）。
+/// 上一次已经落成的那张图（按 PNG 内容识别），供 Enter 重试时复用。
+///
+/// "落盘成、剪贴板没成"时覆盖层故意留着让人再按一次；旧实现那一按会把同一张图
+/// 再写一个 `_2` 文件 —— 剪贴板被别的程序占着时，重试几次就在 screenshots/ 里
+/// 留下几张一模一样的截图。哈希不同（改了标注/选区）才写新的。
+struct SavedRetry {
+    png_hash: String,
+    name: String,
+    abs: std::path::PathBuf,
+}
+
 pub struct SnipState {
     /// 覆盖层在不在：`start` 用它挡住"热键连按"，`WM_DESTROY` 负责复位。
     active: bool,
@@ -314,6 +325,8 @@ pub struct SnipState {
     owner: isize,
     /// 出图没成时写在屏上的那句原因（覆盖层为此**不退**，Enter 再试、Esc 放弃）。
     notice: Option<String>,
+    /// 上一张已经落盘的图（同一场里按 PNG 内容复用，见 [`SavedRetry`]）。
+    saved_retry: Option<SavedRetry>,
     /// 冻结时把悬浮窗藏了：退出时要按原样还回去。
     pill_was: bool,
     /// 自退时限的两把表：`started_at` 只对绝对上限，`last_input` 只对闲置闸。
@@ -367,6 +380,7 @@ const fn default_state() -> SnipState {
         overlay: 0,
         owner: 0,
         notice: None,
+        saved_retry: None,
         pill_was: false,
         started_at: None,
         last_input: None,
@@ -1978,19 +1992,48 @@ fn commit_into(dir: &std::path::Path, clipboard: bool, pin: bool) -> Verdict {
     };
 
     // 落成的文件名要带给状态读数那句，所以先把它接住；绝对路径另外接一份给 CF_HDROP
+    let png_hash = focusflow_core::clipboard::sha256_hex(&png);
+    // 「落盘成、剪贴板没成」时覆盖层留着让人再按一次；同一张图再按不该在
+    // screenshots/ 里多写一张。按 PNG 内容认：改了标注/选区哈希就变，照常写新的。
+    let reusable = SNIP.lock().ok().and_then(|s| {
+        s.saved_retry
+            .as_ref()
+            .filter(|r| r.png_hash == png_hash && r.abs.is_file())
+            .map(|r| (r.name.clone(), r.abs.clone()))
+    });
     let mut saved: Option<String> = None;
     let mut saved_abs: Option<std::path::PathBuf> = None;
-    let save = match write_png_named(dir, &png, w, h) {
-        Ok(path) => {
-            tracing_note(&format!("截图已保存：{} ({w}x{h})", path.display()));
-            saved = path.file_name().map(|n| n.to_string_lossy().to_string());
-            saved_abs = Some(path);
+    let save = match reusable {
+        Some((name, abs)) => {
+            tracing_note(&format!(
+                "截图沿用已存的同一张图：{}（这一按只重试剪贴板）",
+                abs.display()
+            ));
+            saved = Some(name);
+            saved_abs = Some(abs);
             Ok(())
         }
-        Err(e) => {
-            tracing_note(&format!("截图写盘失败：{e}"));
-            Err(e)
-        }
+        None => match write_png_named(dir, &png, w, h) {
+            Ok(path) => {
+                tracing_note(&format!("截图已保存：{} ({w}x{h})", path.display()));
+                if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                    saved = Some(name.clone());
+                    if let Ok(mut st) = SNIP.lock() {
+                        st.saved_retry = Some(SavedRetry {
+                            png_hash,
+                            name,
+                            abs: path.clone(),
+                        });
+                    }
+                }
+                saved_abs = Some(path);
+                Ok(())
+            }
+            Err(e) => {
+                tracing_note(&format!("截图写盘失败：{e}"));
+                Err(e)
+            }
+        },
     };
     let clip = if !clipboard {
         Ok(())
@@ -3642,6 +3685,7 @@ pub fn start(owner: HWND, annotate: bool) {
                     s.overlay = ov.0 as isize;
                     s.owner = owner.0 as isize;
                     s.text_edit = 0;
+                    s.saved_retry = None;
                     s.base = base;
                     s.dim = dim;
                     // 已经提前还回去的那一场不必再由退出路径还第二次。
@@ -7588,6 +7632,41 @@ mod tests {
 
     fn packed_point(x: i32, y: i32) -> LPARAM {
         LPARAM((((y as isize) & 0xFFFF) << 16) | ((x as isize) & 0xFFFF))
+    }
+
+    /// 同一张图重试出图不该再落一张：剪贴板失败后按 Enter 是重试剪贴板，不是再截一次。
+    ///
+    /// 旧实现每次 `commit_into` 都 `write_png_named`，同秒连按靠 `_2` 后缀区分 ⇒
+    /// 剪贴板被别的程序占着时，重试几次就在 screenshots/ 里留下几张一模一样的图。
+    #[test]
+    fn retrying_the_same_screenshot_does_not_write_a_second_file() {
+        let _serial = crate::probe_guard();
+        let _reset = SnipStateReset;
+        let dir = std::env::temp_dir().join(format!("ff_snip_retry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut s = SNIP.lock().unwrap();
+            s.base = vec![7u8; 16 * 16 * 4];
+            s.base_w = 16;
+            s.base_h = 16;
+            s.sel = (0, 0, 16, 16);
+            s.marks.clear();
+            s.owner = 0;
+        }
+
+        let first = commit_into(&dir, false, false);
+        assert!(matches!(first, Verdict::Done), "{first:?}");
+        let second = commit_into(&dir, false, false);
+        assert!(matches!(second, Verdict::Done), "{second:?}");
+        let pngs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "png"))
+            .collect();
+        assert_eq!(pngs.len(), 1, "同一张图重试不该再落一张: {pngs:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 标注阶段点选区外：单击不清标注；拖够距离才换选区并清标注。
