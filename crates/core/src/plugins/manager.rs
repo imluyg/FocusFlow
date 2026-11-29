@@ -3105,8 +3105,18 @@ fn scan_plugin_mtimes(
         Ok(entries) => entries,
         Err(e) => return Err(e.to_string()),
     };
+    // 枚举到一半的条目错误同样算"这一问没答上来"：漏掉的那个名字会与基线做差，
+    // 被判成"文件已删除"而卸载插件 —— 正是上面文档里那条不许发生的形状。
+    let (entries, unreadable, first_err) = crate::db::maintenance::collect_dir_entries(entries);
+    if unreadable > 0 {
+        return Err(format!(
+            "{} 里有 {unreadable} 个条目列不出来（第一个原因：{}）",
+            dir.display(),
+            first_err.unwrap_or_else(|| "(没带上原因)".to_string())
+        ));
+    }
     let mut seen: HashMap<String, Option<SystemTime>> = HashMap::new();
-    for entry in entries.flatten() {
+    for entry in entries {
         let p = entry.path();
         if !p
             .extension()
@@ -3121,8 +3131,16 @@ fn scan_plugin_mtimes(
         if name.is_empty() {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&p) else {
-            continue;
+        let meta = match std::fs::metadata(&p) {
+            Ok(m) => m,
+            Err(_) => {
+                // 这一条的状态问不出来 ≠ 它被删了。漏进 `seen` 的名字会与基线做差、
+                // 被判成删除而卸载插件；沿用上一轮指纹（没有基线就记 `None`，
+                // 顶多触发一次重载，不会卸载）。
+                let prev = last.get(name).copied().unwrap_or(None);
+                seen.insert(name.to_string(), prev);
+                continue;
+            }
         };
         if meta.len() == 0 {
             // 0 字节 = 还没写完的那一瞬间：沿用上一轮指纹（没有就不记），
@@ -4714,6 +4732,44 @@ end
         assert!(
             hot_reload_round(&dir, &mut last, &mut primed).0.is_empty(),
             "下一轮成功读取不能把每个文件都当成新变更（旧实现在这里全员重载）"
+        );
+    }
+
+    /// 单个文件的元数据读不出来（杀软/同步盘握着、权限瞬时变化）≠ 文件被删。
+    ///
+    /// 漏进 `seen` 的名字会与基线做差，被判成删除而**卸载插件** —— 与上面那条
+    /// "目录读不出来"同一个后果，只是范围变成一条。这里用独占句柄真实挡住
+    /// `metadata`（Windows 上 `share_mode(0)`），确认基线里那条还在、不发请求。
+    #[test]
+    #[cfg(windows)]
+    fn a_plugin_whose_metadata_cannot_be_read_is_not_reported_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = paths::test_app_dir_lock();
+        let tmp = paths::test_app_dir("hr_meta_denied");
+        let dir = tmp.path().join("plugins");
+        let p = write_lua(&dir, "a", "PLUGIN_NAME = \"甲\"\n");
+        let mut last = HashMap::new();
+        let mut primed = false;
+        assert!(hot_reload_round(&dir, &mut last, &mut primed).0.is_empty());
+        assert!(last.contains_key("a"), "首轮只建基线");
+
+        let blocker = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&p)
+            .expect("夹具：独占句柄要能开起来");
+        let (reqs, why) = hot_reload_round(&dir, &mut last, &mut primed);
+        assert!(
+            reqs.is_empty(),
+            "元数据读不出来不是删除，不许发卸载请求: {reqs:?}（why={why:?}）"
+        );
+        assert!(last.contains_key("a"), "基线里不许少掉这一条");
+        drop(blocker);
+
+        let (after, _) = hot_reload_round(&dir, &mut last, &mut primed);
+        assert!(
+            after.is_empty(),
+            "句柄放开之后也不许突然补一个变更: {after:?}"
         );
     }
 
