@@ -166,7 +166,7 @@ function _build_widgets()
         { type = "keyvalue", key = "状态", value = st },
         { type = "keyvalue", key = "倒计时", value = _fmt(remaining) },
         { type = "keyvalue", key = "本阶段键鼠", value = tostring(key_count) },
-        { type = "keyvalue", key = "今日完成", value = tostring(summary_count) .. " 个" },
+        { type = "keyvalue", key = "今日完成（按开始日）", value = tostring(summary_count) .. " 个" },
         { type = "keyvalue", key = "今日键鼠", value = tostring(summary_keys) },
         { type = "separator" },
         -- 一排按钮放同一个 `row` 里（宿主的 row 是横排）：写成五个独立控件就是五行。
