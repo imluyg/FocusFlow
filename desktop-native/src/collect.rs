@@ -201,15 +201,14 @@ pub fn today_total() -> Option<i64> {
 /// 所以只许在后台线程上调（`main.rs` 的 `data-op` 那一支就是为此存在的），
 /// 不许从窗口过程里调 —— 那会把整扇主窗冻在那 3 秒里，而且屏上看不出为什么。
 pub fn reanchor_today_after_external_write() -> bool {
-    slot()
+    // 锁只用来拿写线程的 Arc；`recompute_today_totals` 会走 `flush_confirmed`（最多等 3 秒），
+    // 不能握着这把锁等 —— UI 每 100ms 的 `is_listening()/is_paused()` 也要拿它，
+    // 握着就是整扇主窗冻在那 3 秒里。
+    let writer = slot()
         .lock()
         .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .and_then(|r| r.db.writer())
-                .map(|w| w.recompute_today_totals())
-        })
-        .unwrap_or(false)
+        .and_then(|g| g.as_ref().and_then(|r| r.db.writer().cloned()));
+    writer.map(|w| w.recompute_today_totals()).unwrap_or(false)
 }
 
 /// `FOCUSFLOW_LOG_KEYS=1`：把每个按键写一行日志。
@@ -603,5 +602,27 @@ mod tests {
         );
         // 同一条链上的读数也必须是 `None`：那正是 `data.rs` 退回 `get_today_count` 的条件
         assert_eq!(today_total(), None, "采集没起来时「今日」没有权威值");
+    }
+
+    /// 锁只用来拿写线程句柄，`recompute_today_totals` 必须在放锁之后调 ——
+    /// 后者会走 flush 最多等 3 秒，而 UI 每 100ms 也在拿这把锁。
+    #[test]
+    fn reanchoring_does_not_hold_the_runtime_lock_across_the_flush() {
+        let src = include_str!("collect.rs").replace("\r\n", "\n");
+        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
+        let prod = &src[..cut];
+        let at = prod
+            .find("pub fn reanchor_today_after_external_write")
+            .expect("重锚函数不见了");
+        let rest = &prod[at..];
+        let end = rest.find("\n}\n").map(|n| n + 3).unwrap_or(rest.len());
+        let body = &rest[..end];
+        let cloned = body
+            .find("writer().cloned()")
+            .expect("锁内要先克隆出写线程句柄，再放锁");
+        let flush = body
+            .find(".map(|w| w.recompute_today_totals())")
+            .expect("重锚那一步不见了");
+        assert!(cloned < flush, "先克隆、后放锁，再调用会等 flush 的重锚");
     }
 }
