@@ -1021,6 +1021,8 @@ struct App {
     /// 这里按内容哈希压一个 1 秒窗：同内容不重复投，过后再复制同一段仍然算新事件。
     /// 只存哈希，不存明文。
     clip_event_last: Option<(String, std::time::Instant)>,
+    /// 入库前压掉重复发布用的「上一次交进 core 的内容键 + 时刻」。
+    clip_ingest_last: Option<(String, std::time::Instant)>,
     /// 只为持有监听线程：`Drop` 时 `PostMessage(WM_CLOSE)` 并 join，进程退出前把隐藏窗口收掉。
     #[allow(dead_code)]
     clip_watcher: Option<focusflow_core::clipboard::Watcher>,
@@ -1839,6 +1841,7 @@ impl App {
                 clip_rx,
                 clip_watcher,
                 clip_event_last: None,
+                clip_ingest_last: None,
                 mica,
                 glass: false,
                 resizing: false,
@@ -4866,6 +4869,16 @@ impl App {
                             continue;
                         }
                         use focusflow_core::clipboard::{Captured, IngestOutcome};
+                        // 剪贴板服务会把一次复制重复发布（实测 3 次）。core 的 `ingest`
+                        // 契约仍是"每次调用算一次"（集成测试钉着），所以在这一层按内容 +
+                        // 1 秒窗口压掉重复发布：同一次手势只交进去一次，次数台账才对得上。
+                        let now = std::time::Instant::now();
+                        if let Some(key) = capture_republish_key(&c) {
+                            if clip_event_is_duplicate(self.clip_ingest_last.as_ref(), &key, now) {
+                                continue;
+                            }
+                            self.clip_ingest_last = Some((key, now));
+                        }
                         let outcome = c.ingest();
                         let log_line = match &c {
                             Captured::Text { text, .. } => {
@@ -14177,6 +14190,18 @@ fn clip_event_is_duplicate(
     })
 }
 
+/// 入库去重键：文本/图片按内容哈希，文件清单按路径序列哈希。
+fn capture_republish_key(c: &focusflow_core::clipboard::Captured) -> Option<String> {
+    use focusflow_core::clipboard::Captured;
+    match c {
+        Captured::Text { text, .. } => Some(focusflow_core::clipboard::sha256_hex(text.as_bytes())),
+        Captured::Image { stored, .. } => Some(stored.hash.clone()),
+        Captured::Files { paths, .. } => Some(focusflow_core::clipboard::sha256_hex(
+            paths.join("\u{1f}").as_bytes(),
+        )),
+    }
+}
+
 fn clipboard_pause_label(until_ms: i64) -> Option<String> {
     if until_ms <= 0 {
         return None;
@@ -21417,6 +21442,24 @@ mod tray_menu_tests {
             "不同内容永远算新事件"
         );
         assert!(!super::clip_event_is_duplicate(None, "h", t0));
+    }
+
+    /// 同一次复制的重复发布要共用一把入库去重键；不同内容不能撞键。
+    #[test]
+    fn republished_captures_share_an_ingest_key() {
+        let make = |text: &str| focusflow_core::clipboard::Captured::Text {
+            text: text.to_string(),
+            source_app: "paint.exe".to_string(),
+            copied_at_ms: 1,
+            capture_order: 1,
+            capture_start: 1,
+            clipboard_sequence: 1,
+        };
+        let a = super::capture_republish_key(&make("same"));
+        let b = super::capture_republish_key(&make("same"));
+        let c = super::capture_republish_key(&make("other"));
+        assert_eq!(a, b, "同内容的重复发布必须共用一把键");
+        assert_ne!(a, c, "不同内容不能撞键");
     }
 
     #[test]

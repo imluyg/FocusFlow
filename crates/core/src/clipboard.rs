@@ -694,21 +694,16 @@ fn insert_or_touch(new: NewItem<'_>) -> Result<IngestOutcome, String> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("剪贴板库事务开不起来：{e}"))?;
-    // 连上次的 `copied_at` 一起读：剪贴板服务会把一次复制重复发布（实测 3 次），
-    // 条目按 (kind,hash) 只留一行，但次数台账不能按每次发布各加一 —— 否则
-    // 「今日复制 / 来源榜」会比真实手势多 1~2 倍（插件事件那一路已有同样的 1 秒窗口）。
-    let existing: Option<(i64, i64)> = tx
+    let existing: Option<i64> = tx
         .query_row(
-            "SELECT id, copied_at FROM clipboard_items WHERE kind=?1 AND hash=?2",
+            "SELECT id FROM clipboard_items WHERE kind=?1 AND hash=?2",
             rusqlite::params![new.kind.as_str(), new.hash],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()
         .map_err(|e| format!("查剪贴板去重失败：{e}"))?;
-    let repeats = existing
-        .is_some_and(|(_, prev)| new.copied_at_ms.saturating_sub(prev).unsigned_abs() <= 1000);
     let (id, dedup) = match existing {
-        Some((id, _)) => {
+        Some(id) => {
             // 只动时间和来源：固定状态是用户显式动作，不能被一次重新复制抹掉。
             tx.execute(
                 "UPDATE clipboard_items SET copied_at=?1, source_app=?2 WHERE id=?3",
@@ -741,16 +736,13 @@ fn insert_or_touch(new: NewItem<'_>) -> Result<IngestOutcome, String> {
             (tx.last_insert_rowid(), false)
         }
     };
-    // 同内容的重复发布只更新时间/来源，不再给"复制次数"加一：一次手势只算一次。
-    if !repeats {
-        let day = day_key(new.copied_at_ms);
-        tx.execute(
-            "INSERT INTO clipboard_daily(day, source_app, count) VALUES (?1, ?2, 1)
-             ON CONFLICT(day, source_app) DO UPDATE SET count = count + 1",
-            rusqlite::params![day, new.source_app],
-        )
-        .map_err(|e| format!("记剪贴板次数失败：{e}"))?;
-    }
+    let day = day_key(new.copied_at_ms);
+    tx.execute(
+        "INSERT INTO clipboard_daily(day, source_app, count) VALUES (?1, ?2, 1)
+         ON CONFLICT(day, source_app) DO UPDATE SET count = count + 1",
+        rusqlite::params![day, new.source_app],
+    )
+    .map_err(|e| format!("记剪贴板次数失败：{e}"))?;
     tx.commit()
         .map_err(|e| format!("提交剪贴板条目失败：{e}"))?;
     // 到这里条目与次数都已经提交。裁剪失败只说明"这一轮没按预算瘦身"（库被写锁、
@@ -4199,7 +4191,6 @@ mod tests {
         ingest("same text", "paint.exe", t + 5_000).unwrap();
         assert_eq!(stats(7).unwrap().today, 2);
     }
-
     #[test]
     fn files_row_shows_label_and_copy_round_trips_paths() {
         let _lock = crate::paths::test_app_dir_lock();
