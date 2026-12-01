@@ -1839,6 +1839,100 @@ pub fn sweep_stale_sidecars() -> usize {
     removed
 }
 
+/// 导入/换目录留下的整库副本（`<库名>.import-backup-*` / `.pre-switch-*`）原先只增不减：
+/// 它们不以 `.db` 结尾，既不进轮转也不进任何清扫。这里按「库名 + 标记」分组保留最近
+/// `keep` 份，其余连 `-wal/-shm` 一起删。
+///
+/// 返回 `(删除份数, 保留份数, 保留字节数)`；数据目录读不出来时交 `None` ——
+/// 这一轮不删任何东西，也不把"没看过"念成"没有"。
+pub fn prune_side_archives(keep: usize) -> Option<(usize, usize, u64)> {
+    let keep = keep.max(1);
+    let dir = paths::data_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some((0, 0, 0)),
+        Err(e) => {
+            tracing::warn!(
+                "留档副本清理没开始：读不出数据目录（{}）：{e} —— 这一轮一个都不删，下次再试",
+                dir.display()
+            );
+            return None;
+        }
+    };
+    let (entries, unreadable, first_err) = collect_dir_entries(entries);
+    warn_unreadable_entries(
+        "留档副本清理",
+        &dir,
+        unreadable,
+        first_err,
+        "这些条目这一轮不检查，下次再试",
+    );
+    let mut groups: std::collections::BTreeMap<
+        (String, String),
+        Vec<(String, std::path::PathBuf)>,
+    > = std::collections::BTreeMap::new();
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some((base, marker, stamp)) = split_side_archive(&name) else {
+            continue;
+        };
+        groups
+            .entry((base.to_string(), marker.to_string()))
+            .or_default()
+            .push((stamp.to_string(), entry.path()));
+    }
+    let mut removed = 0usize;
+    let mut kept = 0usize;
+    let mut bytes = 0u64;
+    for (_, mut items) in groups {
+        // 时间戳格式是 `%Y%m%d_%H%M%S%3f`：字典序就是时间序，新的在前。
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        for (index, (_, path)) in items.into_iter().enumerate() {
+            if index < keep {
+                kept += 1;
+                bytes =
+                    bytes.saturating_add(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    removed += 1;
+                    for suffix in ["-wal", "-shm"] {
+                        let _ =
+                            std::fs::remove_file(crate::data_location::with_suffix(&path, suffix));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("旧留档副本删不掉（{}）：{e}", path.display()),
+            }
+        }
+    }
+    if removed > 0 || kept > 0 {
+        tracing::info!(
+            "数据目录留档副本：清理 {removed} 份，保留最近 {keep} 份（共 {kept} 份 / {:.1} MB）",
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+    Some((removed, kept, bytes))
+}
+
+/// `<库名>.<标记><时间戳>`；只认 `.db` 前缀与纯数字/下划线时间戳，别误删用户文件。
+fn split_side_archive(name: &str) -> Option<(&str, &str, &str)> {
+    for marker in [".import-backup-", ".pre-switch-"] {
+        if let Some(at) = name.rfind(marker) {
+            let base = &name[..at];
+            let stamp = &name[at + marker.len()..];
+            if base.ends_with(".db")
+                && !stamp.is_empty()
+                && stamp.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+            {
+                return Some((base, marker, stamp));
+            }
+        }
+    }
+    None
+}
+
 /// 把**每个年度库**的设备归组键迁到硬件身份段（B14-2）。
 ///
 /// `ensure_schema` 只在库被打开写入时跑：当前年度库启动必开，历史年度库通常
@@ -2168,6 +2262,12 @@ fn report_entry_gaps(
     Some(note)
 }
 
+/// 附属库在发现名单里、逐份备份时却不在原位：名单来自目录枚举，进不了名单的才叫
+/// "插件没建过库"，所以这一档不是正常态。
+fn aux_missing_note(name: &str) -> String {
+    format!("{name} 附属库（发现后文件消失，本轮没有备份）")
+}
+
 fn auxiliary_db_paths() -> (Vec<(String, String, std::path::PathBuf)>, Option<String>) {
     let dir = paths::data_dir();
     let entries = match std::fs::read_dir(&dir) {
@@ -2495,7 +2595,7 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
             // 同步盘/杀软把它搬走、移动盘休眠），原先的写法只是一个 `continue` ⇒
             // `failed` 是空的 ⇒ `is_complete()` 说干净 ⇒ CLI 退 0 打「备份完成」，
             // 而那一整年的数据这一轮一个字都没进备份。
-            // 附属库那一支的 `!src.exists()` 是正常态（插件没建过库），不并入这条判据。
+            // 附属库那一支同样要点名失败：它的名单也来自目录枚举，没建过库的根本不在名单里。
             tracing::error!(
                 "年度库被列进备份名单却不在原位，这一年本轮没有备份: {year}（{}）",
                 src.display()
@@ -2632,6 +2732,11 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
     listing_gaps.extend(aux_gap);
     for (name, stem, src) in aux_paths {
         if !src.exists() {
+            // 名单来自目录枚举：进不了名单的才叫"没建过库"。列出来之后消失，这一轮
+            // 就真的没备份到它，回执不能念「完成」。
+            let note = aux_missing_note(&name);
+            tracing::error!("{note}（{}）", src.display());
+            failed.push(note);
             continue;
         }
         if !should_backup_aux(&stem, &disabled, force_aux) {
@@ -8941,5 +9046,71 @@ mod tests {
         let r = MaintenanceReport::default();
         let line = cleanup_line(30, &r);
         assert!(line.contains("30 天前"), "{line}");
+    }
+
+    /// 导入/换目录留下的整库副本按组保留最近三份；旧的连 sidecar 一起删，
+    /// 不匹配标记的文件（`.db` 主库、非库名）一律不动。
+    #[test]
+    fn side_archives_are_pruned_to_the_newest_three_per_group() {
+        let _lock = crate::paths::test_app_dir_lock();
+        let _dir = crate::paths::test_app_dir("archive_prune");
+        let data = crate::paths::data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        let write = |name: &str| {
+            let p = data.join(name);
+            std::fs::write(&p, b"db").unwrap();
+            p
+        };
+        let mut import: Vec<std::path::PathBuf> = (1..=5)
+            .map(|i| {
+                write(&format!(
+                    "focusflow_accounting.db.import-backup-20260101_00000000{i}"
+                ))
+            })
+            .collect();
+        let oldest_wal = data.join(format!("{}-wal", import[0].to_string_lossy()));
+        std::fs::write(&oldest_wal, b"wal").unwrap();
+        import.sort();
+        let pre = write("focusflow_2025.db.pre-switch-20260101_000000001");
+        write("focusflow_2025.db.pre-switch-20260101_000000002");
+        let decoy = write("notes.import-backup-20260101_000000000");
+        let current = write("focusflow_accounting.db");
+
+        let (removed, kept, bytes) = prune_side_archives(3).expect("数据目录读得出来");
+        assert_eq!(removed, 2, "每组只该删超出三份的那两份");
+        assert_eq!(kept, 5, "3 份导入留档 + 2 份换目录留档");
+        assert!(bytes > 0);
+        assert!(!import[0].exists(), "最旧的一份该删");
+        assert!(!oldest_wal.exists(), "删主档时 sidecar 也要带走");
+        assert!(import[4].exists(), "最新的一份必须保留");
+        assert!(pre.exists(), "不足三份的组一份都不删");
+        assert!(decoy.exists(), "不是库名 + 标记的文件不许动");
+        assert!(current.exists(), "现行库不许动");
+    }
+
+    /// 附属库进了备份名单、逐份备份时却消失：这一档要进 failed，不能折成"没有"。
+    #[test]
+    fn a_vanished_aux_db_is_named_as_a_failure() {
+        let note = aux_missing_note("pomodoro");
+        assert!(
+            note.contains("pomodoro") && note.contains("发现后文件消失"),
+            "要点名是哪份库、以及为什么没备份: {note}"
+        );
+    }
+
+    /// 接线腿：aux 循环里的 `!src.exists()` 必须走 `failed.push(note)`，不许 `continue` 折空。
+    #[test]
+    fn the_aux_backup_branch_pushes_a_failure_instead_of_folding_it_away() {
+        let src = include_str!("maintenance.rs").replace("\r\n", "\n");
+        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
+        let prod = &src[..cut];
+        let at = prod
+            .find("for (name, stem, src) in aux_paths")
+            .expect("附属库备份循环不见了");
+        let window: String = prod[at..].chars().take(320).collect();
+        assert!(
+            window.contains("aux_missing_note") && window.contains("failed.push(note)"),
+            "附属库消失又被折成静默 continue 了: {window}"
+        );
     }
 }
