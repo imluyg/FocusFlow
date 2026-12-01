@@ -230,6 +230,28 @@ pub const MAX_SUPPORTED_PLUGIN_API: u32 = 3;
 /// 以及要给得出路（先停用别的常驻插件）。
 pub const MAX_ALWAYS_PLUGINS: usize = 8;
 
+/// `PLUGIN_MIN_APP` 门槛：当前版本是否满足要求。`None` = 这个值读不懂（按不限处理，
+/// 由调用方出声）。
+fn min_app_satisfied(required: &str, current: &str) -> Option<bool> {
+    Some(parse_version_triplet(required)? <= parse_version_triplet(current)?)
+}
+
+/// 三段数字版本（`1` / `1.2` / `1.2.3`）；多一段或含非数字都算读不懂。
+fn parse_version_triplet(raw: &str) -> Option<(u32, u32, u32)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut parts = raw.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map_or(Some(0), |p| p.parse().ok())?;
+    let patch = parts.next().map_or(Some(0), |p| p.parse().ok())?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
 /// 这一条实际按哪一档活着。
 ///
 /// 内置模块**由位置强制**常驻，用户装的认自己写的 `PLUGIN_LIFECYCLE`。两条都不看脚本里
@@ -1676,6 +1698,25 @@ impl PluginManager {
                 "{} 需要更新版本的 FocusFlow：它声明要 API {}，而这一版只到 API {}",
                 scanned.name, scanned.api, MAX_SUPPORTED_PLUGIN_API
             ));
+        }
+        // `PLUGIN_MIN_APP`：作者声明的最低程序版本。与 API 门槛同一位置 —— 在执行脚本
+        // 之前拒绝，插件页那一行才会说清"需要哪个版本、当前是哪个"。
+        let min_app = scanned.min_app.trim();
+        if !min_app.is_empty() {
+            match min_app_satisfied(min_app, paths::product_version()) {
+                Some(false) => {
+                    return Err(format!(
+                        "{} 需要程序版本 {min_app}（当前 {}）：先升级 FocusFlow 再启用这一份",
+                        scanned.name,
+                        paths::product_version()
+                    ));
+                }
+                Some(true) => {}
+                None => tracing::warn!(
+                    "插件 {} 的 PLUGIN_MIN_APP={min_app:?} 读不懂（要 1 或 1.2 或 1.2.3），按不限处理",
+                    scanned.name
+                ),
+            }
         }
         let meta = self.read_meta(path)?;
         // 展示名（PLUGIN_NAME）是插件表的键。两个文件声明同一个名字时，原先是
@@ -4056,6 +4097,38 @@ function get_view() return {{ title = "{name}", widgets = {{ {{type="label", tex
             "删掉的插件又被旧目录搬回来了：用户没有别的办法删它"
         );
         assert!(legacy.join("gone.lua").is_file(), "旧目录原件仍是回滚退路");
+    }
+
+    /// 版本门槛只按三段数字比；读不懂的值按不限处理，多一段也算读不懂。
+    #[test]
+    fn min_app_compares_three_numeric_components() {
+        assert_eq!(super::min_app_satisfied("0.6.3", "0.6.3"), Some(true));
+        assert_eq!(super::min_app_satisfied("0.6", "0.6.0"), Some(true));
+        assert_eq!(super::min_app_satisfied("0.6.4", "0.6.3"), Some(false));
+        assert_eq!(super::min_app_satisfied("1.6.0", "0.6.3"), Some(false));
+        assert_eq!(super::min_app_satisfied("1.x", "0.6.3"), None);
+        assert_eq!(super::min_app_satisfied("1.2.3.4", "0.6.3"), None);
+        assert_eq!(super::min_app_satisfied("", "0.6.3"), None);
+    }
+
+    /// 要求比当前程序更高的插件在**执行脚本之前**被拒，实例表里不会出现它。
+    #[test]
+    fn a_plugin_requiring_a_newer_program_is_refused_before_running() {
+        let _lock = paths::test_app_dir_lock();
+        let tmp = paths::test_app_dir("min_app_gate");
+        let script = "PLUGIN_NAME = \"too_new\"\nPLUGIN_MIN_APP = \"99.0.0\"\n\
+                      function init() end\n\
+                      function get_view() return { widgets = {} } end\n";
+        let path = write_lua(&paths::plugins_user_dir(), "too_new", script);
+        let mut pm = manager_in(tmp.path());
+        let err = pm
+            .load_plugin(&path, PluginSource::User)
+            .expect_err("程序版本不够的插件必须被拒");
+        assert!(
+            err.contains("需要程序版本 99.0.0") && err.contains("当前"),
+            "拒绝原因要写清需要哪个版本、当前是哪个: {err}"
+        );
+        assert!(pm.get_plugin("too_new").is_none(), "被拒的插件不该留下实例");
     }
 
     /// 展示名固定、只换 `get_view` 标题的插件：条目在表里的键不变，

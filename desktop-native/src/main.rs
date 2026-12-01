@@ -17421,6 +17421,8 @@ fn tray_icon_image() -> std::result::Result<Icon, String> {
 }
 
 fn main() -> windows::core::Result<()> {
+    // 插件看到的「程序版本」是 native 的产品版本，不是 core 包自己的版本号。
+    focusflow_core::paths::set_product_version(env!("CARGO_PKG_VERSION"));
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }

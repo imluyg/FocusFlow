@@ -774,7 +774,7 @@ pub fn register_host_api(
     let info_fn = lua.create_function(|_, ()| {
         Ok(format!(
             "FocusFlow {} · {}",
-            crate::paths::APP_VERSION,
+            crate::paths::product_version(),
             crate::paths::app_dir().display()
         ))
     })?;

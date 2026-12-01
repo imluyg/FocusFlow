@@ -28,6 +28,21 @@ pub const APP_DESCRIPTION: &str = "FocusFlow - 效率与专注力分析工具";
 /// 版本号：从 Cargo 包版本自动生成（focusflow-core 使用 workspace 版本）。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 产品版本：桌面端启动时把 native 的包版本注入进来，插件看到的 `app_info`
+/// 与 `PLUGIN_MIN_APP` 判定都读这一个。没注入时退回 core 的编译版本（测试/CLI）。
+static PRODUCT_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+/// 注入产品版本（只认第一次；native 在 `main` 最前面调用）。
+#[doc(hidden)]
+pub fn set_product_version(version: &'static str) {
+    let _ = PRODUCT_VERSION.set(version);
+}
+
+/// 插件可见的产品版本。
+pub fn product_version() -> &'static str {
+    PRODUCT_VERSION.get().copied().unwrap_or(APP_VERSION)
+}
+
 /// 进程级 app_dir 覆盖（测试/部署指定数据目录用）。
 ///
 /// 优先级：`set_app_dir` 显式设置 > 环境变量 `FOCUSFLOW_APP_DIR` > 当前工作目录。
