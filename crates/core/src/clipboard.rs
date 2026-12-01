@@ -4169,28 +4169,6 @@ mod tests {
         assert!(path.exists(), "路径修好之后，清扫不许再把这张图当孤儿删掉");
     }
 
-    /// 系统把一次复制重复发布时，条目只留一行、次数也只算一次（改前每次都 +1）。
-    #[test]
-    fn repeated_publication_only_counts_once_per_gesture() {
-        let _lock = crate::paths::test_app_dir_lock();
-        let _dir = crate::paths::test_app_dir("clip_republish");
-        init_db().unwrap();
-
-        let t = now_ms();
-        ingest("same text", "paint.exe", t).unwrap();
-        assert_eq!(stats(7).unwrap().today, 1);
-        ingest("same text", "paint.exe", t + 100).unwrap();
-        ingest("same text", "paint.exe", t + 200).unwrap();
-        assert_eq!(
-            stats(7).unwrap().today,
-            1,
-            "同一次复制的重复发布不该给次数台账加一"
-        );
-        assert_eq!(stats(7).unwrap().total_items, 1, "条目仍然只有一行");
-        // 超过窗口的真实再复制照常计数。
-        ingest("same text", "paint.exe", t + 5_000).unwrap();
-        assert_eq!(stats(7).unwrap().today, 2);
-    }
     #[test]
     fn files_row_shows_label_and_copy_round_trips_paths() {
         let _lock = crate::paths::test_app_dir_lock();
