@@ -332,6 +332,24 @@ pub fn init_db() -> anyhow::Result<()> {
     )?;
     ensure_item_columns(&conn)?;
     ensure_kind_hash_index(&conn)?;
+    // 数据目录换过（设置页「更改数据文件夹」或整个便携目录被搬走）时，行里存的绝对路径
+    // 仍指向旧根，而图片已随 data/ 整棵复制到新根。先按行内 hash 把陈旧路径改回当前目录，
+    // 再清扫 —— 顺序反了会把新根下这些文件当孤儿删掉。
+    match repair_stale_image_paths(&conn) {
+        Ok(n) if n > 0 => {
+            tracing::info!(
+                "剪贴板图片路径已按当前数据目录改写 {n} 处（数据目录换过或程序目录被搬走）"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            // 与清扫同一条口径：读不出来/改不动就不清理。半截改写后照常清扫会误删。
+            tracing::warn!(
+                "剪贴板图片路径修不回来（{e}）：这一轮跳过孤儿图片清理，宁可不删也不误删"
+            );
+            return Ok(());
+        }
+    }
     sweep_orphan_images(&conn);
     Ok(())
 }
@@ -676,16 +694,21 @@ fn insert_or_touch(new: NewItem<'_>) -> Result<IngestOutcome, String> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("剪贴板库事务开不起来：{e}"))?;
-    let existing: Option<i64> = tx
+    // 连上次的 `copied_at` 一起读：剪贴板服务会把一次复制重复发布（实测 3 次），
+    // 条目按 (kind,hash) 只留一行，但次数台账不能按每次发布各加一 —— 否则
+    // 「今日复制 / 来源榜」会比真实手势多 1~2 倍（插件事件那一路已有同样的 1 秒窗口）。
+    let existing: Option<(i64, i64)> = tx
         .query_row(
-            "SELECT id FROM clipboard_items WHERE kind=?1 AND hash=?2",
+            "SELECT id, copied_at FROM clipboard_items WHERE kind=?1 AND hash=?2",
             rusqlite::params![new.kind.as_str(), new.hash],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(|e| format!("查剪贴板去重失败：{e}"))?;
+    let repeats = existing
+        .is_some_and(|(_, prev)| new.copied_at_ms.saturating_sub(prev).unsigned_abs() <= 1000);
     let (id, dedup) = match existing {
-        Some(id) => {
+        Some((id, _)) => {
             // 只动时间和来源：固定状态是用户显式动作，不能被一次重新复制抹掉。
             tx.execute(
                 "UPDATE clipboard_items SET copied_at=?1, source_app=?2 WHERE id=?3",
@@ -718,13 +741,16 @@ fn insert_or_touch(new: NewItem<'_>) -> Result<IngestOutcome, String> {
             (tx.last_insert_rowid(), false)
         }
     };
-    let day = day_key(new.copied_at_ms);
-    tx.execute(
-        "INSERT INTO clipboard_daily(day, source_app, count) VALUES (?1, ?2, 1)
-         ON CONFLICT(day, source_app) DO UPDATE SET count = count + 1",
-        rusqlite::params![day, new.source_app],
-    )
-    .map_err(|e| format!("记剪贴板次数失败：{e}"))?;
+    // 同内容的重复发布只更新时间/来源，不再给"复制次数"加一：一次手势只算一次。
+    if !repeats {
+        let day = day_key(new.copied_at_ms);
+        tx.execute(
+            "INSERT INTO clipboard_daily(day, source_app, count) VALUES (?1, ?2, 1)
+             ON CONFLICT(day, source_app) DO UPDATE SET count = count + 1",
+            rusqlite::params![day, new.source_app],
+        )
+        .map_err(|e| format!("记剪贴板次数失败：{e}"))?;
+    }
     tx.commit()
         .map_err(|e| format!("提交剪贴板条目失败：{e}"))?;
     // 到这里条目与次数都已经提交。裁剪失败只说明"这一轮没按预算瘦身"（库被写锁、
@@ -2200,6 +2226,66 @@ fn delete_rows_cleaning_files(conn: &rusqlite::Connection, ids: &[i64]) -> Resul
         .map_err(|e| format!("提交剪贴板删除失败：{e}"))?;
     unlink_unreferenced(conn, &paths);
     Ok(n)
+}
+
+/// 把指向旧数据根的图片/缩略图路径改回当前目录（按行内 `hash` 认文件，不猜）。
+///
+/// 触发面不止"设置页换数据文件夹"：默认数据根就是程序目录，整个便携目录被搬走也会让
+/// 绝对路径全部失效。图片文件名是内容哈希（`{hash}.png`），所以当前目录里能找到同名
+/// 文件就一定是同一张；找不到的不动，交给清扫按原规则判断。`file_paths` 是用户自己的
+/// 文件，绝不改写。
+fn repair_stale_image_paths(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    let images = images_dir();
+    let thumbs = thumbs_dir();
+    let tx = conn.unchecked_transaction()?;
+    let mut rows: Vec<(i64, String, String, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, hash, image_path, thumb_path FROM clipboard_items \
+             WHERE image_path<>'' OR thumb_path<>''",
+        )?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    let mut fixed = 0usize;
+    for (id, hash, image_path, thumb_path) in rows {
+        if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let file = format!("{hash}.png");
+        if let Some(next) = stale_path_replacement(&image_path, &images, &file) {
+            tx.execute(
+                "UPDATE clipboard_items SET image_path=?1 WHERE id=?2",
+                rusqlite::params![next, id],
+            )?;
+            fixed += 1;
+        }
+        if let Some(next) = stale_path_replacement(&thumb_path, &thumbs, &file) {
+            tx.execute(
+                "UPDATE clipboard_items SET thumb_path=?1 WHERE id=?2",
+                rusqlite::params![next, id],
+            )?;
+            fixed += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(fixed)
+}
+
+/// 陈旧路径的替换值：已经在当前目录下的不动；当前目录里没有对应文件的也不动。
+fn stale_path_replacement(stored: &str, dir: &std::path::Path, file: &str) -> Option<String> {
+    if stored.is_empty() {
+        return None;
+    }
+    if std::path::Path::new(stored).parent() == Some(dir) {
+        return None;
+    }
+    let candidate = dir.join(file);
+    candidate
+        .is_file()
+        .then(|| candidate.to_string_lossy().to_string())
 }
 
 /// 启动时扫一遍：库还没引用的图片/缩略图删掉（"文件写了、库没写成"那一路的残局）。
@@ -4031,6 +4117,87 @@ mod tests {
             path.exists(),
             "引用表读不出来时，不许把仍可能被引用的图片当孤儿删掉"
         );
+    }
+
+    /// 数据目录换过之后，行里的旧绝对路径要按 hash 改到当前目录，否则先清扫会把新根下
+    /// 这些图片删掉（改前：路径原样保留，且文件被当孤儿删除）。
+    #[test]
+    fn stale_image_paths_are_repaired_before_the_sweep() {
+        let _lock = crate::paths::test_app_dir_lock();
+        let _dir = crate::paths::test_app_dir("clip_img_repair");
+        init_db().unwrap();
+
+        let hash = "a".repeat(64);
+        let dir = images_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{hash}.png"));
+        std::fs::write(&path, b"png").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let stale = _dir
+            .path()
+            .join("old-root")
+            .join("clipboard")
+            .join("images")
+            .join(format!("{hash}.png"))
+            .to_string_lossy()
+            .to_string();
+        {
+            let conn = open().unwrap();
+            conn.execute(
+                "INSERT INTO clipboard_items(content, hash, source_app, copied_at, pinned, \
+                 byte_len, kind, image_path, thumb_path, file_paths, width, height) \
+                 VALUES ('图片 2 × 2', ?1, 'paint.exe', ?2, 0, 3, 'image', ?3, '', '', 2, 2)",
+                rusqlite::params![hash, now_ms(), stale],
+            )
+            .unwrap();
+        }
+
+        init_db().unwrap();
+
+        let stored: String = open()
+            .unwrap()
+            .query_row(
+                "SELECT image_path FROM clipboard_items WHERE hash=?1",
+                [&hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            path.to_string_lossy(),
+            "陈旧绝对路径应按 hash 改到当前数据目录"
+        );
+        assert!(path.exists(), "路径修好之后，清扫不许再把这张图当孤儿删掉");
+    }
+
+    /// 系统把一次复制重复发布时，条目只留一行、次数也只算一次（改前每次都 +1）。
+    #[test]
+    fn repeated_publication_only_counts_once_per_gesture() {
+        let _lock = crate::paths::test_app_dir_lock();
+        let _dir = crate::paths::test_app_dir("clip_republish");
+        init_db().unwrap();
+
+        let t = now_ms();
+        ingest("same text", "paint.exe", t).unwrap();
+        assert_eq!(stats(7).unwrap().today, 1);
+        ingest("same text", "paint.exe", t + 100).unwrap();
+        ingest("same text", "paint.exe", t + 200).unwrap();
+        assert_eq!(
+            stats(7).unwrap().today,
+            1,
+            "同一次复制的重复发布不该给次数台账加一"
+        );
+        assert_eq!(stats(7).unwrap().total_items, 1, "条目仍然只有一行");
+        // 超过窗口的真实再复制照常计数。
+        ingest("same text", "paint.exe", t + 5_000).unwrap();
+        assert_eq!(stats(7).unwrap().today, 2);
     }
 
     #[test]
