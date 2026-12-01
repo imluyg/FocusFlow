@@ -20,7 +20,7 @@ mod snip;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1052,6 +1052,9 @@ struct App {
     scroll: usize,
     /// 当前统计周期；后台刷新线程也要读，所以放在原子量里。
     period: Arc<AtomicI64>,
+    /// 快照代数：`refresh_now` 每落一次新快照就 +1；后台载入的结果带来的是载入前的代数，
+    /// 对不上就整份作废（同一周期内的新旧覆盖也能挡住）。
+    snap_gen: Arc<AtomicU64>,
     /// 设备详情弹窗（None = 没开）。打开时是模态：点击/滚动都被它接走。
     detail: Option<DeviceDetail>,
     /// 热力页上光标下的键（`heat_keys()` 的下标）。
@@ -1558,6 +1561,9 @@ impl App {
         }
         let db = focusflow_core::db::Database::init_readonly();
         let period = Arc::new(AtomicI64::new(-1));
+        // 快照代数：`refresh_now` 每写一次新快照就 +1。后台载入回来的旧结果带的是
+        // 载入前的代数，对不上就整份作废 —— 只比对 period 挡不住"同一周期内新旧覆盖"。
+        let snap_gen = Arc::new(AtomicU64::new(0));
         let first = data::load(-1);
         publish_floating(&first);
         let snap = Arc::new(Mutex::new(first));
@@ -1643,6 +1649,7 @@ impl App {
 
             let s = Arc::clone(&snap);
             let p = Arc::clone(&period);
+            let gen = Arc::clone(&snap_gen);
             let hwnd_val = hwnd.0 as isize;
             std::thread::Builder::new()
                 .name("snapshot".into())
@@ -1724,13 +1731,19 @@ impl App {
                         // 启动那次 make_tray），其余一律不动 —— 那是面板现身那一拍的账，
                         // 而唤窗那一下会 `poke_snapshot()`，所以下一拍当场就是整批。
                         if r == Readers::Card {
+                            let gen_at_load = gen.load(std::sync::atomic::Ordering::Relaxed);
                             let thin = data::load_card_only();
                             last_query = std::time::Instant::now();
+                            if gen.load(std::sync::atomic::Ordering::Relaxed) != gen_at_load {
+                                continue;
+                            }
                             publish_floating(&thin);
                             floating::refresh();
                             if let Ok(mut g) = s.lock() {
-                                g.today = thin.today;
-                                g.today_app_seconds = thin.today_app_seconds;
+                                if gen.load(std::sync::atomic::Ordering::Relaxed) == gen_at_load {
+                                    g.today = thin.today;
+                                    g.today_app_seconds = thin.today_app_seconds;
+                                }
                             }
                             continue;
                         }
@@ -1743,10 +1756,18 @@ impl App {
                         // 落回面板 —— 药丸高亮读的是原子 period、数字读的是快照，屏幕上就是
                         // 「选了近 30 天、数字还是 7 天」，直到下一拍才自愈。载入回来后先对一次
                         // 原子值，变了就整份作废（新周期那份已经由 `refresh_now` 画上了）。
+                        let gen_at_load = gen.load(std::sync::atomic::Ordering::Relaxed);
                         let period_at_load = p.load(std::sync::atomic::Ordering::Relaxed);
                         let next = data::load(period_at_load);
                         last_query = std::time::Instant::now();
-                        if p.load(std::sync::atomic::Ordering::Relaxed) != period_at_load {
+                        // 周期变了或期间 refresh_now 落过新快照 ⇒ 整份作废（那份已经画上去了）。
+                        let still_current = snapshot_is_current(
+                            period_at_load,
+                            p.load(std::sync::atomic::Ordering::Relaxed),
+                            gen_at_load,
+                            gen.load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                        if !still_current {
                             continue;
                         }
                         // 悬浮窗读的是这几格，先推过去再让主界面拿新快照。
@@ -1760,7 +1781,12 @@ impl App {
                         // 不会出现"旧快照后写、把新周期盖掉"的次序。
                         let mut stored = false;
                         if let Ok(mut g) = s.lock() {
-                            if p.load(std::sync::atomic::Ordering::Relaxed) == period_at_load {
+                            if snapshot_is_current(
+                                period_at_load,
+                                p.load(std::sync::atomic::Ordering::Relaxed),
+                                gen_at_load,
+                                gen.load(std::sync::atomic::Ordering::Relaxed),
+                            ) {
                                 *g = next;
                                 stored = true;
                             }
@@ -1827,6 +1853,7 @@ impl App {
                 rank_filter: 0,
                 scroll: 0,
                 period,
+                snap_gen,
                 detail: None,
                 heat_hover: None,
                 chart_hover: None,
@@ -5889,6 +5916,10 @@ impl App {
     }
 
     fn refresh_now(&mut self) {
+        // 先抬代数再载入：这一趟载入之前启动的后台结果都会在落盘前对不上代数而作废，
+        // 不会把刚画上的新值盖回一拍。
+        self.snap_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let next = data::load(self.period.load(std::sync::atomic::Ordering::Relaxed));
         publish_floating(&next);
         // 数据变了（或刚改了设置），让卡片马上重画一帧，不用等它那一秒。
@@ -15573,6 +15604,38 @@ fn create_hosted_edit(parent: HWND, font: HFONT, subclass_id: usize) -> (HWND, H
     (host, edit)
 }
 
+/// `WM_EDIT_CHANGED`（宿主窗转来的"哪个 EDIT 变了"）该交给谁。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EditChangedRoute {
+    SettingsSearch,
+    ClipSearch,
+    Ignore,
+}
+
+fn edit_changed_route(
+    edit: isize,
+    search_edit: Option<isize>,
+    clip_search_edit: Option<isize>,
+) -> EditChangedRoute {
+    if search_edit == Some(edit) {
+        EditChangedRoute::SettingsSearch
+    } else if clip_search_edit == Some(edit) {
+        EditChangedRoute::ClipSearch
+    } else {
+        EditChangedRoute::Ignore
+    }
+}
+
+/// 后台快照能不能落盘：周期没换，且期间 `refresh_now` 没落过新快照。
+fn snapshot_is_current(
+    period_at_load: i64,
+    period_now: i64,
+    gen_at_load: u64,
+    gen_now: u64,
+) -> bool {
+    period_at_load == period_now && gen_at_load == gen_now
+}
+
 // ===== 日期选择器（插件模态里 kind = "date"） =====
 //
 // 记账本的「日期」原先是一个自由文本输入框：要手打 `2026-8-6`，格式错了插件还得回一句
@@ -16778,10 +16841,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             LRESULT(0)
         }
         WM_EDIT_CHANGED => {
-            // 宿主窗只转"哪个 EDIT 的字变了"；是不是剪贴板搜索框由主窗认。
+            // 宿主窗只转"哪个 EDIT 的字变了"；设置搜索框与剪贴板搜索框都在这里分流。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
                 let edit = HWND(w.0 as *mut core::ffi::c_void);
-                app.live_clip_search(hwnd, edit);
+                match edit_changed_route(
+                    edit.0 as isize,
+                    app.search_edit.map(|h| h.0 as isize),
+                    app.clip_search_edit.map(|h| h.0 as isize),
+                ) {
+                    EditChangedRoute::SettingsSearch => {
+                        // 长度现问：固定缓冲会把长筛选词静默截掉，框里看着是全的、
+                        // 列表却按前半截筛（粘贴一条长路径当筛选词时最明显）。
+                        let text = read_hosted_edit_text(edit);
+                        if app.search != text {
+                            app.search = text;
+                            app.scroll = 0;
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                    }
+                    EditChangedRoute::ClipSearch => app.live_clip_search(hwnd, edit),
+                    EditChangedRoute::Ignore => {}
+                }
             }
             LRESULT(0)
         }
@@ -16842,30 +16924,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 tracing_note(&format!("OP_DONE 后 scroll={}", app.scroll));
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            // 搜索框的 EN_CHANGE：过滤清单。EN_CHANGE = 0x0300。
-            let code = (w.0 >> 16) as u16;
-            if code == 0x0300 {
-                if let Some(app) = unsafe { app_ptr(hwnd) } {
-                    let from_search = app
-                        .search_edit
-                        .map(|se| l.0 as usize == se.0 as usize)
-                        .unwrap_or(false);
-                    if from_search {
-                        // 长度现问：固定缓冲会把长筛选词静默截掉，框里看着是全的、
-                        // 列表却按前半截筛（粘贴一条长路径当筛选词时最明显）。
-                        if let Some(se) = app.search_edit {
-                            app.search = read_hosted_edit_text(se);
-                        }
-                        app.scroll = 0;
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
-                    }
                 }
             }
             LRESULT(0)
@@ -16955,6 +17013,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         V_SETTINGS => settings_items(&snap, &app.search, app.settings_cat).len(),
                         V_APPS => snap.apps.len(),
                         V_DEVICES => snap.devices.len(),
+                        // 与滚动条/绘制/点击同一把尺子：筛选与分组会少掉行，
+                        // 按未筛选的 `rank.len()` 算上限会让滚轮在到底后继续空转。
+                        V_KEYS => left_rows(&snap, V_KEYS, app.rank_tab, app.rank_filter).len(),
                         _ => snap.rank.len(),
                     })
                     .unwrap_or(0);
@@ -22747,26 +22808,99 @@ mod clip_tests {
         );
     }
 
-    /// 设置页搜索框的 EN_CHANGE 也要按实际长度读：固定缓冲会把长筛选词静默截掉，
-    /// 框里看着是全的、列表却按前半截筛。
+    /// 宿主窗只递"哪个 EDIT 变了"，设置搜索框必须在 `WM_EDIT_CHANGED` 里被认领 ——
+    /// 它的父窗是宿主，所以主窗的 WM_COMMAND 永远收不到这条通知。
     #[test]
-    fn the_settings_search_reads_the_whole_edit_text() {
+    fn edit_changed_routes_to_the_right_search_box() {
+        assert_eq!(
+            edit_changed_route(1, Some(1), Some(2)),
+            EditChangedRoute::SettingsSearch
+        );
+        assert_eq!(
+            edit_changed_route(2, Some(1), Some(2)),
+            EditChangedRoute::ClipSearch
+        );
+        assert_eq!(
+            edit_changed_route(3, Some(1), Some(2)),
+            EditChangedRoute::Ignore
+        );
+        assert_eq!(edit_changed_route(1, None, None), EditChangedRoute::Ignore);
+    }
+
+    /// 同一周期内也要按代数作废：旧载入结果回来时，refresh_now 可能已经画过新值。
+    #[test]
+    fn a_stale_snapshot_load_is_discarded() {
+        assert!(snapshot_is_current(7, 7, 3, 3));
+        assert!(
+            !snapshot_is_current(7, 30, 3, 3),
+            "换了周期，旧快照必须作废"
+        );
+        assert!(
+            !snapshot_is_current(7, 7, 2, 3),
+            "同周期但期间落过新快照，也要作废"
+        );
+    }
+
+    /// 抬代数必须排在载入之前，否则这一趟载入自己就把新代数当成基线。
+    #[test]
+    fn refresh_now_bumps_the_generation_before_loading() {
         let src = include_str!("main.rs").replace("\r\n", "\n");
         let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
         let prod = &src[..cut];
-        let at = prod.find("WM_COMMAND =>").expect("WM_COMMAND 不见了");
+        let at = prod
+            .find("fn refresh_now(&mut self)")
+            .expect("refresh_now 不见了");
+        let rest = &prod[at..];
+        let end = rest.find("\n    }\n").map(|n| n + 7).unwrap_or(rest.len());
+        let body = &rest[..end];
+        let bump = body
+            .find("fetch_add(1")
+            .expect("refresh_now 没有抬快照代数");
+        let load = body
+            .find("let next = data::load")
+            .expect("refresh_now 的载入不见了");
+        assert!(
+            bump < load,
+            "代数必须在载入之前抬，否则新快照仍可能被更早开始的旧结果盖回去"
+        );
+    }
+
+    /// 键鼠排行的滚轮上限要和滚动条/绘制用同一把尺子（筛选/分组后的行数）。
+    #[test]
+    fn the_keys_wheel_counts_filtered_rows() {
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
+        let prod = &src[..cut];
+        let at = prod
+            .find("V_APPS => snap.apps.len(),")
+            .expect("滚轮那一处的计数 match 不见了");
+        let window: String = prod[at..].chars().take(500).collect();
+        assert!(
+            window.contains(
+                "V_KEYS => left_rows(&snap, V_KEYS, app.rank_tab, app.rank_filter).len(),"
+            ),
+            "V_KEYS 的滚轮上限又按未筛选的 rank.len() 算了: {window}"
+        );
+    }
+
+    /// 接线腿：`WM_EDIT_CHANGED` 里必须真的处理设置搜索框，否则路由函数绿着也没用。
+    #[test]
+    fn the_settings_search_is_wired_from_edit_changed() {
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
+        let prod = &src[..cut];
+        let at = prod
+            .find("WM_EDIT_CHANGED =>")
+            .expect("WM_EDIT_CHANGED 不见了");
         let end = prod[at..]
-            .find("WM_MOUSEWHEEL =>")
+            .find("WM_SNIP_START =>")
             .map(|n| n + at)
-            .expect("WM_MOUSEWHEEL 不见了");
+            .expect("WM_SNIP_START 不见了");
         let body = &prod[at..end];
         assert!(
-            body.contains("read_hosted_edit_text(se)"),
-            "设置页搜索要按实际长度读全文"
-        );
-        assert!(
-            !body.contains("[0u16; 128]"),
-            "固定 128 的缓冲会静默截断长筛选词"
+            body.contains("EditChangedRoute::SettingsSearch")
+                && body.contains("read_hosted_edit_text"),
+            "设置搜索框没有接到 WM_EDIT_CHANGED：输入不会筛列表"
         );
     }
 
