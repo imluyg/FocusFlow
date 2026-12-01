@@ -400,14 +400,18 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
                 ));
             }
         };
-        // **标记写在聚合之前**，与下面合并分支同一条理由（那里的注释是完整版）：
-        // `migrate_v2` 是累加式且没有去重键，"这份导过了"只记在 `meta` 的
-        // `imported_src_*` 里。旧顺序在两步之间失败时留下「已聚合、未标记」，
-        // 用户点重试 ⇒ 读不到标记 ⇒ 那一年再累加一遍。整库复制这一支以前正好漏在
-        // 外面（"整库都搬过来了，标记写不上去有什么关系"），而它一样要跑 `migrate_v2`。
-        // 这几步失败时副本本身仍是可用的，刻意**不删**：重试会走合并分支并把标记补上，
-        // 幂等口径由那条路负责（既有用例钉着"重试不翻倍"）。
-        record_import_marker(&dst_path, &src_path, kl, &content_hash)?;
+        // **标记写在聚合之前**：`migrate_v2` 是累加式且没有去重键，"这份导过了"只记在
+        // `meta` 的 `imported_src_*` 里。若标记没写成却把副本留在原位，用户重启后
+        // `Database::init` 会把这些**无标记**明细聚合掉，再点导入时两道去重闸都失效 ⇒
+        // 那一年整体翻倍。副本是源库的一份重复，删掉不丢任何数据，重试会重新整库复制。
+        if let Err(e) = record_import_marker(&dst_path, &src_path, kl, &content_hash) {
+            let leftover = rollback_fresh_copy(&dst_path);
+            return Err(anyhow::anyhow!(
+                "{year} 年库已整库复制，但导入标记写不进去（{e}）：本次导入未完成，\
+                 副本已回滚。{}",
+                retry_hint(&leftover)
+            ));
+        }
         crate::db::maintenance::migrate_v2();
         // 统计导入条数（聚合表总量）
         let conn = connection::open_ro(&dst_path)?;
@@ -537,31 +541,42 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
     // 幂等：唯一索引 (key_name, timestamp) 去重，重复行直接忽略。
     // 旧写法是逐行 `INSERT ... WHERE NOT EXISTS(...)`：一次索引查找变两次，
     // 且两个单列索引无法一次性定位。
+    // 标记要读的源文件信息先取好：它是源侧 I/O，不该占着目标库的写锁。
+    let marker_values = import_marker_values(&src_path)?;
     dst_conn.execute("BEGIN IMMEDIATE;", [])?;
-    let mut imported: i64 = 0;
-    {
-        let mut insert = dst_conn
-            .prepare("INSERT OR IGNORE INTO key_log (key_name, timestamp) VALUES (?1, ?2)")?;
-        for (key, ts) in &rows {
-            if insert.execute(rusqlite::params![key, ts])? > 0 {
-                imported += 1;
+    let staged = (|| -> anyhow::Result<i64> {
+        let mut imported: i64 = 0;
+        {
+            let mut insert = dst_conn
+                .prepare("INSERT OR IGNORE INTO key_log (key_name, timestamp) VALUES (?1, ?2)")?;
+            for (key, ts) in &rows {
+                if insert.execute(rusqlite::params![key, ts])? > 0 {
+                    imported += 1;
+                }
             }
         }
-    }
-    dst_conn.execute("COMMIT;", [])?;
+        // 标记与暂存明细放进**同一个事务**：任何一边失败都一起回滚，不留下
+        // 「已暂存、未标记」这个重启后会被启动聚合吃掉、重试又翻倍的空档。
+        write_import_marker(&dst_conn, &marker_values, Some(kl_now), &content_hash)?;
+        Ok(imported)
+    })();
+    let imported = match staged {
+        Ok(n) => {
+            dst_conn.execute("COMMIT;", [])?;
+            n
+        }
+        Err(e) => {
+            if let Err(rollback) = dst_conn.execute_batch("ROLLBACK;") {
+                tracing::error!(
+                    "{year} 年导入回滚失败（{rollback}）：暂存明细可能留在库里，下次导入前请先核对"
+                );
+            }
+            return Err(e);
+        }
+    };
     drop(dst_conn);
 
-    // **先写标记，再聚合**（原来反过来）。理由不是排版：聚合是**累加式且没有去重键**
-    // （`count = count + excluded.count`，见 `migrate_v2`），而"这次导过了"这件事只有
-    // `meta` 里那几个键记得。所以两步之间任何一次失败（磁盘满、库被另一个连接占住、
-    // 进程被杀）在旧顺序下留下的是「已聚合、未标记」——用户看到"导入失败"去重试，
-    // 重试读不到标记 ⇒ 指纹比对失效 ⇒ **同一份明细再聚合第二遍，那一年整体翻倍**，
-    // 而界面没有任何提示。
-    // 反过来「已标记、未聚合」是可自愈的：明细还在目标库的 `key_log` 里，
-    // 而 `Database::init` 每次启动都会跑一遍 `migrate_v2`（见 db/mod.rs），
-    // 下一次启动就把它聚合掉。两种半截状态里只有一个会毁数据，所以把另一个留下。
-    record_import_marker(&dst_path, &src_path, Some(kl_now), &content_hash)?;
-    // 聚合落库并压缩（幂等：key_log 迁移后清空）
+    // 标记已随暂存明细一起提交；这里只做聚合（幂等：key_log 迁移后清空）。
     crate::db::maintenance::migrate_v2();
 
     Ok(imported)
@@ -777,26 +792,40 @@ fn logical_content_hash(conn: &Connection) -> anyhow::Result<String> {
 /// 一次占用/同步盘抖动就把 `reimporting_unchanged_key_log_after_mtime_touch_
 /// does_not_double_count` 那道守卫整个卸掉，那一年会被再聚一遍而界面无提示。
 /// 现在读不动会真报错，不会静默降级成"没有指纹"。
-fn record_import_marker(
-    dst_path: &Path,
-    src_path: &Path,
-    kl: Option<(i64, i64)>,
-    content_hash: &str,
-) -> anyhow::Result<()> {
+/// 源库这一轮的大小与 mtime。读在事务**之前**：它只是源文件的 I/O，不该占着目标库的写锁。
+struct ImportMarkerValues {
+    size: u64,
+    mtime_secs: String,
+}
+
+fn import_marker_values(src_path: &Path) -> anyhow::Result<ImportMarkerValues> {
     let meta = std::fs::metadata(src_path)?;
-    let conn = connection::open_rw(dst_path)?;
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('imported_src_size', ?1)",
-        [meta.len().to_string()],
-    )?;
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('imported_src_mtime', ?1)",
-        [meta
+    Ok(ImportMarkerValues {
+        size: meta.len(),
+        mtime_secs: meta
             .modified()
             .ok()
             .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs().to_string())
-            .unwrap_or_default()],
+            .unwrap_or_default(),
+    })
+}
+
+/// 在给定连接上写标记 —— 合并分支要把它和暂存明细放进同一个事务，才没有
+/// 「明细已提交、标记没写成」这个重启后会被启动聚合吃掉、重试又翻倍的空档。
+fn write_import_marker(
+    conn: &Connection,
+    values: &ImportMarkerValues,
+    kl: Option<(i64, i64)>,
+    content_hash: &str,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('imported_src_size', ?1)",
+        [values.size.to_string()],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('imported_src_mtime', ?1)",
+        [values.mtime_secs.as_str()],
     )?;
     // key_log 内容指纹：内容没变、只有 mtime 变的再导入要靠它跳过（见
     // import_year_db 的内容比对）。源库没有 key_log 时不写 —— 读取侧两个键
@@ -816,6 +845,17 @@ fn record_import_marker(
         [content_hash],
     )?;
     Ok(())
+}
+
+fn record_import_marker(
+    dst_path: &Path,
+    src_path: &Path,
+    kl: Option<(i64, i64)>,
+    content_hash: &str,
+) -> anyhow::Result<()> {
+    let values = import_marker_values(src_path)?;
+    let conn = connection::open_rw(dst_path)?;
+    write_import_marker(&conn, &values, kl, content_hash)
 }
 
 /// 在线覆盖失败后的回滚：用留档快照原位恢复目标；目标原本不存在时删掉半份新库。
@@ -1700,6 +1740,16 @@ mod tests {
         );
         let after_first = total_of();
         assert_eq!(after_first, 0, "失败的那一次不该已经把聚合数落进库");
+        {
+            let conn = connection::open_ro(&data.join(&name)).unwrap();
+            let staged: i64 = conn
+                .query_row("SELECT COUNT(*) FROM key_log", [], |r| r.get(0))
+                .unwrap_or(0);
+            assert_eq!(
+                staged, 0,
+                "标记没写成时，已插入的暂存明细必须一起回滚（否则重启聚合后会翻倍）"
+            );
+        }
 
         let second = import_legacy_data(&src_dir);
         assert!(
@@ -1753,7 +1803,9 @@ mod tests {
         );
 
         let total_of = || -> i64 {
-            let conn = connection::open_ro(&data.join(&name)).unwrap();
+            let Ok(conn) = connection::open_ro(&data.join(&name)) else {
+                return 0;
+            };
             let v = conn
                 .query_row(
                     "SELECT COALESCE(SUM(count), 0) FROM daily_counts",
@@ -1771,6 +1823,10 @@ mod tests {
             "标记写不下去必须报错，不能当成功：{:?}",
             first.errors
         );
+        assert!(
+            !data.join(&name).exists(),
+            "标记失败时副本必须回滚：留着它，重启聚合后重试会把这一年翻倍"
+        );
         let after_first = total_of();
         assert_eq!(after_first, 0, "复制分支失败的那一次不该已经落了聚合数");
 
@@ -1780,12 +1836,84 @@ mod tests {
             "重试同样报错：{:?}",
             second.errors
         );
+        assert!(!data.join(&name).exists(), "重试失败后副本仍该回滚");
         assert_eq!(
             total_of(),
             after_first,
             "重试把那一年又累加了一遍（{after_first} → {}）",
             total_of()
         );
+    }
+
+    /// 失败的那次若留下「已暂存、未标记」，重启时启动聚合会把它吃掉；再重试就翻倍。
+    /// 现在暂存与标记同事务：失败什么都不留，重启后重试仍只算一次。
+    #[test]
+    fn a_failed_marker_does_not_double_count_after_a_restart() {
+        let _lock = crate::paths::test_app_dir_lock();
+        let _dir = crate::paths::test_app_dir("mig_restart_double");
+        let data = crate::paths::data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        let name = "focusflow_2028.db".to_string();
+
+        let src_dir = _dir.path().join("old");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        {
+            let conn = Connection::open(src_dir.join(&name)).unwrap();
+            connection::ensure_schema(&conn, 2028).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS key_log (key_name TEXT NOT NULL, timestamp INTEGER NOT NULL);
+                 INSERT INTO key_log (key_name, timestamp) VALUES
+                     ('A', 1770000000), ('B', 1770000001), ('A', 1770000002),
+                     ('C', 1770000003), ('A', 1770000004);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = connection::open_rw(&data.join(&name)).unwrap();
+            connection::ensure_schema(&conn, 2028).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER block_marker BEFORE INSERT ON meta
+                     WHEN NEW.key LIKE 'imported_src_%'
+                 BEGIN SELECT RAISE(ABORT, 'blocked by test'); END;",
+            )
+            .unwrap();
+        }
+        let total_of = || -> i64 {
+            let Ok(conn) = connection::open_ro(&data.join(&name)) else {
+                return 0;
+            };
+            conn.query_row(
+                "SELECT COALESCE(SUM(count), 0) FROM daily_counts",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+        };
+
+        let first = import_legacy_data(&src_dir);
+        assert!(
+            first.errors.iter().any(|e| e.contains("导入失败")),
+            "标记写不下去必须报错：{:?}",
+            first.errors
+        );
+        assert_eq!(total_of(), 0, "失败的那一次不该落聚合数");
+
+        // 模拟进程退出后的下一次启动：无条件聚合残留明细。
+        crate::db::maintenance::migrate_v2();
+        assert_eq!(total_of(), 0, "暂存明细必须随失败的标记一起回滚");
+
+        // 解开触发器再重试：只该把这一年算一遍。
+        {
+            let conn = connection::open_rw(&data.join(&name)).unwrap();
+            conn.execute_batch("DROP TRIGGER block_marker;").unwrap();
+        }
+        let retried = import_legacy_data(&src_dir);
+        assert!(
+            retried.errors.is_empty(),
+            "解开触发后应导入成功：{:?}",
+            retried.errors
+        );
+        assert_eq!(total_of(), 5, "重启后重试把那一年算了两遍（改前会到 10）");
     }
 
     /// 真正的跨目录导入仍须照旧覆盖并留档（上一条的守卫不能顺手把正常路径也挡掉）。
