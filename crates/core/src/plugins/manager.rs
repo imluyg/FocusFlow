@@ -643,14 +643,16 @@ fn migrate_legacy_plugins(legacy_dir: &Path, user_dir: &Path) -> MigrationReport
 ///
 /// 标记（12.2 第 4 步）写在数据目录那一侧，语义是「已经搬过一轮」：搬成功之后不再重搬。
 /// 这里刻意**照旧每轮读一次旧目录**，因为今天装插件的唯一办法就是往目录里扔文件 ——
-/// 若按标记整个跳过，扔进旧目录的新插件会永远不被加载而一声不吭（静默失效）。
-/// 跳过的是复制，报出来的是"旧目录里有一份数据目录没有的名字"，用户照着搬或删标记都能修。
-///
-/// 只复制一次：`[plugins] legacy_layout = true` 那条回滚分支根本不走这里。
+/// 但标记存在时只**通报**"旧目录里有一份数据目录没有的名字"，不再复制：否则用户从数据目录
+/// 删掉一个单文件插件（它没有卸载按钮），下一轮扫描就会被旧目录那份搬回来，删不掉。
 fn run_legacy_migration(legacy_dir: &Path, user_dir: &Path) {
     let migrated = user_dir.join(MIGRATION_MARKER);
     let already = migrated.is_file();
-    let report = migrate_legacy_plugins(legacy_dir, user_dir);
+    let report = if already {
+        MigrationReport::default()
+    } else {
+        migrate_legacy_plugins(legacy_dir, user_dir)
+    };
 
     if let Some(e) = &report.unreadable {
         // 旧目录读不出来不影响新布局：内置在程序目录、用户在数据目录，两处都不靠它。
@@ -1194,7 +1196,13 @@ impl PluginManager {
                         reasons.push(format!("上次运行出错：{e}"));
                     }
                     if let Some(e) = self.load_errors.get(&stem) {
-                        reasons.push(format!("最近一次重载失败：{e}（界面跑的还是改之前那份）"));
+                        // "界面跑的还是改之前那份"只在**真有**旧实例时成立；从未加载成功过
+                        // 的那一份没有旧代码在跑，照原句说是假话。
+                        reasons.push(if info.loaded {
+                            format!("最近一次重载失败：{e}（界面跑的还是改之前那份）")
+                        } else {
+                            format!("加载失败（未在运行）：{e}")
+                        });
                     }
                     return DiscoveredPlugin {
                         manifest: info.manifest.clone(),
@@ -1540,21 +1548,23 @@ impl PluginManager {
                     p.manifest.permissions.clone(),
                     p.file_path.clone(),
                     Some(Arc::clone(&p.gate)),
+                    p.source,
+                    p.manifest.api,
                 )
             });
-        let (declared, path, gate) = match loaded {
+        let (declared, path, gate, source, api) = match loaded {
             Some(found) => found,
             None => {
-                let path = self
+                let found = self
                     .discover()?
                     .into_iter()
                     .find(|d| Self::stem_of(&d.path) == stem)
-                    .map(|d| d.path)
                     .ok_or_else(|| {
                         format!("清单里没有「{stem}」：插件目录这一轮没扫到它，授权无处可绑")
                     })?;
-                let manifest = Self::scan_meta(&path)?;
-                (manifest.permissions, path, None)
+                let manifest = Self::scan_meta(&found.path)?;
+                let api = manifest.api;
+                (manifest.permissions, found.path, None, found.source, api)
             }
         };
         // 与加载时同一把读手：包算包字节、单文件算文件字节 —— 两处各读一套的话，
@@ -1578,6 +1588,16 @@ impl PluginManager {
         if let Some(gate) = gate {
             gate.set_granted(true);
         }
+        // 已加载实例的授权结论也要当场改口：`list_discovered` 对已加载条目读的是
+        // `info.authorization`（加载那一刻算的），只翻闸不动它，插件页会一直写
+        // "需要授权"、按钮也一直画着，用户只能重启才看得到改口。
+        if let Some(p) = self
+            .plugins
+            .values_mut()
+            .find(|p| Self::stem_of(&p.file_path) == stem)
+        {
+            p.authorization = Self::authorization_for(source, api, &declared, stem, &bytes).0;
+        }
         Ok("已授权".to_string())
     }
 
@@ -1587,10 +1607,12 @@ impl PluginManager {
             .map_err(|e| format!("「{stem}」的授权没撤销（{e}）：屏上不说已撤销"))?;
         if let Some(p) = self
             .plugins
-            .values()
+            .values_mut()
             .find(|p| Self::stem_of(&p.file_path) == stem)
         {
             p.gate.set_granted(false);
+            // 撤销之后行上要写"需要授权"，不能继续念加载时那份"已授权"。
+            p.authorization = permissions::Authorization::NotGranted;
         }
         Ok(permissions::Authorization::NotGranted.note())
     }
@@ -2379,7 +2401,50 @@ impl PluginManager {
                 // 用户插件重载一次就拿回 `accounting_*` 是这条路径上唯一可能的越界方式。
                 self.try_load(&p, source).is_ok()
             }
-            None => false,
+            None => {
+                // 文件是新的、或上次加载失败后作者修好了：这两种在 `plugins` 里没有实例，
+                // 旧实现直接 false ⇒ 运行期装的常驻插件永远要重启才跑。这里按 `load_all`
+                // 同一套门兜底：停用的不碰、panel 等面板打开、常驻额度满了报额度。
+                if self.disabled_list().iter().any(|s| s.as_str() == key) {
+                    return false;
+                }
+                let found = match self.discover() {
+                    Ok(list) => list.into_iter().find(|d| Self::stem_of(&d.path) == key),
+                    Err(e) => {
+                        tracing::error!(
+                            "热重载 {key}：这一轮插件目录读不出来（{e}），本次不加载，下次文件变动再试"
+                        );
+                        return false;
+                    }
+                };
+                let Some(found) = found else {
+                    return false;
+                };
+                match Self::scan_meta(&found.path) {
+                    Ok(manifest) => {
+                        if lifecycle_of(found.source, &manifest) == PluginLifecycle::Panel {
+                            self.pending
+                                .insert(key.to_string(), "面板打开时才加载".to_string());
+                            return false;
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        "插件 {key} 的声明读不出来（{e}）：这一格按常驻那一档尝试加载"
+                    ),
+                }
+                if self.always_count() >= MAX_ALWAYS_PLUGINS {
+                    self.pending.insert(
+                        key.to_string(),
+                        format!(
+                            "常驻额度已满（{} 个），待加载：先在插件页停用别的常驻插件",
+                            MAX_ALWAYS_PLUGINS
+                        ),
+                    );
+                    return false;
+                }
+                self.pending.remove(key);
+                self.try_load(&found.path, found.source).is_ok()
+            }
         }
     }
 
@@ -3886,6 +3951,113 @@ function get_view() return {{ title = "{name}", widgets = {{ {{type="label", tex
         PluginManager::new(config, db::Database::init_readonly())
     }
 
+    /// 运行期新增的常驻插件：热重载请求要按 `load_all` 同一套门把它装起来（改前直接 false）。
+    #[test]
+    fn a_new_always_plugin_is_loaded_by_a_reload_request() {
+        let _lock = paths::test_app_dir_lock();
+        let tmp = paths::test_app_dir("hot_load_new");
+        let mut pm = manager_in(tmp.path());
+        assert!(pm.load_all(), "空目录也该算清单拿全了");
+        assert!(pm.loaded_plugin_names().is_empty());
+
+        write_lua(
+            &paths::plugins_user_dir(),
+            "late",
+            "PLUGIN_NAME = \"迟到的\"\nPLUGIN_LIFECYCLE = \"always\"\n\
+             function get_view() return { widgets = {} } end\n",
+        );
+        assert!(
+            pm.reload_plugin("late"),
+            "新文件的加载请求应当把它装起来，而不是必须重启"
+        );
+        assert!(
+            pm.loaded_plugin_names().iter().any(|n| n == "迟到的"),
+            "加载成功后实例表里该有它"
+        );
+    }
+
+    /// panel 档不能被热重载顺手拉起来：它要等面板打开（3.14 那条生命周期）。
+    #[test]
+    fn a_new_panel_plugin_waits_for_its_panel() {
+        let _lock = paths::test_app_dir_lock();
+        let tmp = paths::test_app_dir("hot_load_panel");
+        let mut pm = manager_in(tmp.path());
+        assert!(pm.load_all());
+
+        write_lua(
+            &paths::plugins_user_dir(),
+            "late_panel",
+            "PLUGIN_NAME = \"面板型\"\n\
+             function get_view() return { widgets = {} } end\n",
+        );
+        assert!(
+            !pm.reload_plugin("late_panel"),
+            "panel 档不该在热重载里加载"
+        );
+        assert!(pm.loaded_plugin_names().is_empty());
+        let row = pm
+            .list_discovered()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.file == "late_panel")
+            .expect("清单里该有这一行");
+        assert_eq!(row.note.as_deref(), Some("面板打开时才加载"));
+    }
+
+    /// 已加载插件的授权结论要当场改口：页面读的是实例上的 `authorization`，只翻闸不够。
+    #[test]
+    fn granting_a_loaded_plugin_updates_its_row_without_reload() {
+        let _lock = paths::test_app_dir_lock();
+        let tmp = paths::test_app_dir("grant_row");
+        let script = "PLUGIN_NAME = \"row_grant\"\nPLUGIN_API = 2\n\
+                      PLUGIN_PERMISSIONS = { \"storage.read\" }\n\
+                      function get_view() return { widgets = {} } end\n";
+        let path = write_lua(&paths::plugins_user_dir(), "row_grant", script);
+        let mut pm = manager_in(tmp.path());
+        pm.load_plugin(&path, PluginSource::User)
+            .expect("不调权限 API 的插件应能加载");
+
+        let before = pm
+            .list_discovered()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.file == "row_grant")
+            .expect("清单里该有这一行");
+        assert!(before.authorization.needs_action(), "加载时还没授权");
+
+        pm.grant_plugin("row_grant").expect("授权应落盘");
+        let after = pm
+            .list_discovered()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.file == "row_grant")
+            .expect("清单里该有这一行");
+        assert_eq!(after.authorization, permissions::Authorization::Granted);
+        assert!(!after.authorization.needs_action(), "行上不该再要授权");
+    }
+
+    /// 标记写下去之后，从数据目录删掉的单文件插件不能再被旧目录搬回来（改前每轮都复制）。
+    #[test]
+    fn a_deleted_user_plugin_is_not_copied_back_after_the_marker_exists() {
+        let _lock = paths::test_app_dir_lock();
+        let tmp = paths::test_app_dir("legacy_no_revive");
+        let legacy = tmp.path().join("plugins");
+        let user = tmp.path().join("data").join("plugins");
+        std::fs::create_dir_all(&user).unwrap();
+        write_lua(&legacy, "gone", "PLUGIN_NAME = \"gone\"\n");
+
+        run_legacy_migration(&legacy, &user);
+        assert!(user.join("gone.lua").is_file(), "第一轮该把它复制过来");
+
+        std::fs::remove_file(user.join("gone.lua")).unwrap();
+        run_legacy_migration(&legacy, &user);
+        assert!(
+            !user.join("gone.lua").exists(),
+            "删掉的插件又被旧目录搬回来了：用户没有别的办法删它"
+        );
+        assert!(legacy.join("gone.lua").is_file(), "旧目录原件仍是回滚退路");
+    }
+
     /// 展示名固定、只换 `get_view` 标题的插件：条目在表里的键不变，
     /// 断言就不必去管 `load_plugin` 的改名退休逻辑。
     fn view_with_name(display: &str, title: &str) -> String {
@@ -5370,17 +5542,17 @@ end
         );
         assert_eq!(
             consumers.matches("matchself.discover()").count(),
-            1,
-            "启动加载那一处必须自己接住 Err 并出声"
+            2,
+            "启动加载与热重载兜底这两处必须自己接住 Err 并出声"
         );
-        // 兜底：五个消费点之外不许再有人取数（第六处一定是新加的，先问它吃哪种结局）
+        // 兜底：这些消费点之外不许再有人取数（再多一处一定是新加的，先问它吃哪种结局）
         let total = consumers.matches("self.discover()").count()
             + consumers.matches("self.discover_paths()").count();
         assert_eq!(
-            total, 5,
+            total, 6,
             "取数的消费点是：列表、启用、启动加载、面板打开时的 ensure_loaded、\
-             未加载时的授权（这一处用 `?` 把读不出来的原因原样交给调用方）。\
-             第六处要先说清它吃的是哪种结局"
+             未加载时的授权（这一处用 `?` 把读不出来的原因原样交给调用方）、\
+             热重载发现新文件时。新加一处要先说清它吃的是哪种结局"
         );
         for (at, call) in consumers.match_indices("self.discover()") {
             let after = &consumers[at + call.len()..];

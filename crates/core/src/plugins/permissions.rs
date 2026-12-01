@@ -376,12 +376,15 @@ impl Gate {
         if !self.enforcing {
             return Ok(());
         }
-        let key = api.to_string();
+        // 计数按 (api, 权限) 记账：`store` 一格下面读与写是两份授权、`on` 下面
+        // app_change 与 tick 也是两份。按 api 记账会让"没声明 storage.read"的插件
+        // 在 get 被拒三次后，把已授权且已声明的 set/delete/flush 一起停掉。
+        let key = format!("{api}|{perm}");
         let mut tally = self.denied.lock().unwrap_or_else(|e| e.into_inner());
         if tally.get(&key).copied().unwrap_or(0) >= DENY_LIMIT {
             return Err(format!(
-                "DENIED: focusflow.{api} 已连续 {DENY_LIMIT} 次被拒，本次会话里这一格对该插件停用\
-                 （重新启用插件可恢复）"
+                "DENIED: focusflow.{api}（{perm}）已连续 {DENY_LIMIT} 次被拒，\
+                 本次会话里这一项对该插件停用（重新启用插件可恢复）"
             ));
         }
         let granted = self.granted.load(std::sync::atomic::Ordering::SeqCst);
@@ -410,13 +413,17 @@ impl Gate {
     }
 
     /// 这一格当前被拒的次数（用例与插件详情页要看得见代价）。
+    ///
+    /// 计数按 `api|权限` 分格，所以问"某个 API"时要把它的各权限项汇总。
     pub fn denial_count(&self, api: &str) -> u32 {
+        let prefix = format!("{api}|");
         self.denied
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(api)
-            .copied()
-            .unwrap_or(0)
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, n)| *n)
+            .sum()
     }
 
     pub fn mode(&self) -> GateMode {
@@ -667,6 +674,24 @@ mod tests {
             ok.check("stats", "stats.read").expect("放行不该计数");
         }
         assert_eq!(ok.denial_count("stats"), 0);
+    }
+
+    /// 计数按 (api, 权限) 分格：读权限被拒满三次，不能把同格已授权的写权限一起停掉。
+    #[test]
+    fn a_denied_verb_does_not_disable_its_granted_siblings() {
+        let gate = Gate::new(GateMode::Enforce { granted: true }, &p(&["storage.write"]));
+        for i in 1..=3 {
+            let e = gate.check("store", "storage.read").unwrap_err();
+            assert!(!e.contains("停用"), "第 {i} 次还该说原因: {e}");
+        }
+        let stopped = gate.check("store", "storage.read").unwrap_err();
+        assert!(
+            stopped.contains("停用"),
+            "第四次该停用 storage.read: {stopped}"
+        );
+        gate.check("store", "storage.write")
+            .expect("写权限已声明且已授权，不该被读权限的拒绝连坐");
+        assert_eq!(gate.denial_count("store"), 3);
     }
 
     /// 授权那份折叠：五档结局各要对得上盘上的事实，"问不出"不许折成"没授权过"。
