@@ -25,6 +25,10 @@
   Each leg ANDs its own precondition (the button line must be in the log) so a missing
   toolbar reads as a failure, not as a skip.
 
+  Round 1b: the pin mode (Ctrl+F2) must commit AND pin on mouse-up, skipping the toolbar:
+  exactly one new PNG, a 'snip-pin' log line, the overlay closes itself, and a FocusFlowPin
+  window appears.
+
   Round 2b repeats the same gesture with Backspace before the commit: the undo must really
   remove the mark, so the PNG must NOT be that color. A leg that only checks "a file appeared"
   would pass both times.
@@ -278,6 +282,28 @@ if ($ov1b -ne [IntPtr]::Zero) {
     Start-Sleep -Milliseconds 600
 }
 Stop-Round $h $p
+
+# ---------- round 1b: pin path (Ctrl+F2) -- mouse-up pins instead of opening the toolbar ----------
+# The third screenshot mode: the selection is committed AND pinned to the desktop in one step,
+# skipping the toolbar entirely. Observables: exactly one new PNG, the log names 'snip-pin',
+# the overlay closes itself, and a FocusFlowPin window appears.
+$beforePin = Count-Png
+Remove-Item $logPath -ErrorAction SilentlyContinue
+$pp = Start-App $Exe $app $WorkDir @{ FOCUSFLOW_SNIP_OVERLAY = 'pin' }
+$hp = Wait-Window $pp.Id
+if ($hp -eq [IntPtr]::Zero) { Stop-App; Show-Summary }
+$ovp = Wait-Window $pp.Id 'FocusFlowSnipOverlay' 6000
+Check 'the pin round opens the overlay' ($ovp -ne [IntPtr]::Zero)
+
+Drag-Screen 240 200 640 470
+Check 'the pin path saved a PNG' (Wait-Png $beforePin) "png $beforePin -> $(Count-Png)"
+Check 'the pin path saved exactly one PNG' ((Count-Png) -eq ($beforePin + 1)) "added=$((Count-Png) - $beforePin)"
+Check 'the log names the pin path' (@(Get-SnipLog | Where-Object { $_ -match 'snip-pin' }).Count -gt 0)
+Start-Sleep -Milliseconds 400
+Check 'the pin commit closes the overlay itself' `
+    ([FF]::ByClass([uint32]$pp.Id, 'FocusFlowSnipOverlay') -eq [IntPtr]::Zero)
+Check 'the selection is pinned on the desktop' ((Wait-Window $pp.Id 'FocusFlowPin' 4000) -ne [IntPtr]::Zero)
+Stop-Round $hp $pp
 
 # ---------- round 2: annotate path, all four tools of the frozen overlay ----------
 $before2 = Count-Png

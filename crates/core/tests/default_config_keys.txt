@@ -32,6 +32,7 @@ hotkey/clipboard
 hotkey/enabled
 hotkey/snip
 hotkey/snip_annotate
+hotkey/snip_pin
 hotkey/toggle_window
 listener/ignore_function_keys
 listener/ignore_key_repeat

@@ -1007,6 +1007,8 @@ struct App {
     hotkey_hk: Option<HotKey>,
     /// 截图热键（`[hotkey] snip`）。与唤出窗口的那个分开记，才能按事件 id 分流。
     snip_hk: Option<HotKey>,
+    /// 并贴图截图热键（`[hotkey] snip_pin`）：选区松手即钉到桌面，不进标注工具条。
+    snip_pin_hk: Option<HotKey>,
     /// 标注截图热键（`[hotkey] snip_annotate`）：选区后进标注窗，而 `snip` 是松手即存。
     snip_annotate_hk: Option<HotKey>,
     /// 剪贴板历史弹窗热键（`[hotkey] clipboard`）。剪贴板功能关掉时不注册。
@@ -1233,7 +1235,7 @@ fn hide_to_tray(app: &mut App, hwnd: HWND) {
 /// 两个理由：① 配置说开而三条一条都没注册上（全被别的程序占了），屏上写"开"就是假话；
 /// ② 这一格以前只看了唤出与截图两条，**漏了标注那条** —— 只注册上标注键时它显示"关"，
 /// 而那颗键确实在占用全局快捷键。清单与 `COMBO_KEYS` 同一枚，不再手写第二遍。
-fn hotkeys_on_after_boot(registered: [&Option<HotKey>; 4]) -> bool {
+fn hotkeys_on_after_boot(registered: [&Option<HotKey>; 5]) -> bool {
     registered.iter().any(|hk| hk.is_some())
 }
 
@@ -1580,6 +1582,7 @@ impl App {
                 manager: hotkeys,
                 toggle: hotkey_hk,
                 snip: snip_hk,
+                pin: snip_pin_hk,
                 annotate: snip_annotate_hk,
                 clipboard: clipboard_hk,
                 warning: hotkey_warning,
@@ -1831,11 +1834,13 @@ impl App {
                 hotkeys_on: hotkeys_on_after_boot([
                     &hotkey_hk,
                     &snip_hk,
+                    &snip_pin_hk,
                     &snip_annotate_hk,
                     &clipboard_hk,
                 ]),
                 hotkey_hk,
                 snip_hk,
+                snip_pin_hk,
                 snip_annotate_hk,
                 clipboard_hk,
                 clip_rx,
@@ -2079,17 +2084,19 @@ impl App {
                 capturing: self.capturing,
                 heat_hover: self.heat_hover,
                 chart_hover: self.chart_hover,
-                // 三条绑定此刻**真的**注册着哪几条（顺序同 `COMBO_KEYS`）：设置页那三行
+                // 各条绑定此刻**真的**注册着哪几条（顺序同 `COMBO_KEYS`）：设置页那几行
                 // 右边那句"没注册上"读的就是它。只报总开关会把"被别的程序占了"和
                 // "他自己清空了"都糊成"开"。
                 hotkey_live: [
                     self.hotkey_hk.is_some(),
                     self.snip_hk.is_some(),
+                    self.snip_pin_hk.is_some(),
                     self.snip_annotate_hk.is_some(),
                     self.clipboard_hk.is_some(),
                 ],
                 hotkey_on: self.hotkey_hk.is_some()
                     || self.snip_hk.is_some()
+                    || self.snip_pin_hk.is_some()
                     || self.snip_annotate_hk.is_some()
                     || self.clipboard_hk.is_some(),
                 floating_on: floating::is_visible(),
@@ -3973,9 +3980,12 @@ impl App {
                     SItem::Action(a) => self.run_action(hwnd, a),
                     SItem::Basic(Basic::Autostart) => self.toggle_autostart(hwnd),
                     SItem::Basic(Basic::Hotkey) => self.toggle_hotkey(hwnd),
-                    SItem::Basic(b @ (Basic::Snip | Basic::SnipQuick)) => {
-                        if let Some(annotate) = snip_mode_of(b) {
-                            snip::start(hwnd, annotate);
+                    SItem::Basic(b @ (Basic::Snip | Basic::SnipQuick | Basic::SnipPin)) => {
+                        match snip_mode_of(b) {
+                            Some(SnipStart::Annotate) => snip::start(hwnd, true),
+                            Some(SnipStart::Save) => snip::start(hwnd, false),
+                            Some(SnipStart::Pin) => snip::start_pinned(hwnd),
+                            None => {}
                         }
                     }
                     SItem::Basic(Basic::ClosePins) => self.close_pins(hwnd),
@@ -4424,22 +4434,24 @@ impl App {
             [
                 self.hotkey_hk,
                 self.snip_hk,
+                self.snip_pin_hk,
                 self.snip_annotate_hk,
                 self.clipboard_hk,
             ],
         );
         self.hotkey_hk = None;
         self.snip_hk = None;
+        self.snip_pin_hk = None;
         self.snip_annotate_hk = None;
         self.clipboard_hk = None;
         if !self.hotkeys_on {
-            return "全局热键已关闭：四条组合都不注册".to_string();
+            return "全局热键已关闭：五条组合都不注册".to_string();
         }
         // 清单走 `COMBO_KEYS` 那一份（开机那条路读同一枚表），这里不抄第二遍：
         // 抄漏一条的症状是"开关关掉之后还剩一条热键在占键"。
         let clipboard_enabled =
             focusflow_core::config::instance().get_bool("clipboard", "enabled", true);
-        let mut slots: [Option<HotKey>; 4] = [None, None, None, None];
+        let mut slots: [Option<HotKey>; 5] = [None, None, None, None, None];
         let mut parts: Vec<(&'static str, String, Option<String>)> = Vec::new();
         let mut offs: Vec<&'static str> = Vec::new();
         for (i, key) in combo_keys(true, clipboard_enabled).iter().enumerate() {
@@ -4453,12 +4465,13 @@ impl App {
         }
         self.hotkey_hk = slots[0];
         self.snip_hk = slots[1];
-        self.snip_annotate_hk = slots[2];
-        self.clipboard_hk = slots[3];
+        self.snip_pin_hk = slots[2];
+        self.snip_annotate_hk = slots[3];
+        self.clipboard_hk = slots[4];
         hotkey_status_line(&parts, &offs)
     }
 
-    /// 全局热键总开关：三条绑定（唤出 / 截图 / 截图进标注）一起注册或一起取消，
+    /// 全局热键总开关：各条绑定（唤出 / 松手即存 / 并贴图 / 进标注 / 剪贴板）一起注册或一起取消，
     /// 配置键 `hotkey.enabled` 跟着写一份，**启动时也读它**（见 `make_hotkeys` 与
     /// `combo_keys`）⇒ 这一格关掉的，重启之后还是关的；设置页那一行的显示状态取自
     /// "真正注册上的组合"，所以屏上说的与按键实际会发生的是同一件事。
@@ -6220,6 +6233,7 @@ enum Basic {
     Hotkey,
     Snip,
     SnipQuick,
+    SnipPin,
     ClosePins,
     Floating,
     Board,
@@ -6236,6 +6250,7 @@ fn basic_label(b: Basic) -> &'static str {
         Basic::Hotkey => "全局热键",
         Basic::Snip => "区域截图（进标注）",
         Basic::SnipQuick => "区域截图（松手即存）",
+        Basic::SnipPin => "区域截图（并贴图）",
         Basic::ClosePins => "关掉所有贴图",
         Basic::Floating => "悬浮窗",
         Basic::Board => "看板页",
@@ -6276,27 +6291,36 @@ fn basic_cat(b: Basic) -> usize {
         | Basic::Theme
         | Basic::Floating
         | Basic::Board => 0,
-        Basic::Hotkey | Basic::Snip | Basic::SnipQuick | Basic::ClosePins => 1,
+        Basic::Hotkey | Basic::Snip | Basic::SnipQuick | Basic::SnipPin | Basic::ClosePins => 1,
         Basic::WeeklyReport => 2,
         Basic::DataDir => 3,
     }
 }
 
-/// 设置页里哪几行是截图入口、各开哪一档（真 = 选区后进标注窗，假 = 松手即存）。
-/// 旧 Webview 版这两颗都在页上，换原生时只剩标注那颗。点下去的分支读这张表，
-/// 为的是"哪一行开哪一档"有用例可判——写在 wndproc 里时，把两颗都改成同一档，
-/// 现有腿一条都不会红。
-fn snip_mode_of(b: Basic) -> Option<bool> {
+/// 设置页里的截图入口各开哪一档。点下去的分支读这张表，为的是"哪一行开哪一档"
+/// 有用例可判——写在 wndproc 里时，把几颗都改成同一档，现有腿一条都不会红。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SnipStart {
+    /// 松手即存（PNG + 剪贴板）
+    Save,
+    /// 松手即贴图（PNG + 剪贴板 + 钉到桌面）
+    Pin,
+    /// 选区后进标注工具条
+    Annotate,
+}
+
+fn snip_mode_of(b: Basic) -> Option<SnipStart> {
     match b {
-        Basic::Snip => Some(true),
-        Basic::SnipQuick => Some(false),
+        Basic::Snip => Some(SnipStart::Annotate),
+        Basic::SnipQuick => Some(SnipStart::Save),
+        Basic::SnipPin => Some(SnipStart::Pin),
         _ => None,
     }
 }
 
 /// 设置页上"按钮型"的行，按显示顺序。漏在这一张表里的变体不会出现在屏上，
 /// 而画它的分支、点它的分支照旧编得过——所以这两张表各由一条用例钉着。
-const BASIC_ROWS: [Basic; 12] = [
+const BASIC_ROWS: [Basic; 13] = [
     Basic::Autostart,
     Basic::Collector,
     Basic::Pause,
@@ -6304,6 +6328,7 @@ const BASIC_ROWS: [Basic; 12] = [
     Basic::Hotkey,
     Basic::Snip,
     Basic::SnipQuick,
+    Basic::SnipPin,
     Basic::ClosePins,
     Basic::Board,
     Basic::Floating,
@@ -6751,7 +6776,7 @@ fn draw_settings(
                             &p.br.border
                         }),
                     );
-                    // 热键那三行在值框右沿挂一颗小钮：有值时是「✕」（清空＝这条不注册），
+                    // 热键那几行在值框右沿挂一颗小钮：有值时是「✕」（清空＝这条不注册），
                     // 空着时是「默认」（把默认组合写回去）。一颗钮两种样子，是因为这两个
                     // 动作永远不会同时需要。
                     let btn = hotkey_slot(row.section, row.key).map(|_| hotkey_btn_rect(vb));
@@ -6945,11 +6970,11 @@ fn draw_settings(
                             &p.fmt.center13,
                             if on { &p.br.white } else { &p.br.muted },
                         );
-                        // 三个组合名不在这儿再摆一遍：下面三行就是它们，字号变大后这条
+                        // 三个组合名不在这儿再摆一遍：下面各条就是它们，字号变大后这条
                         // 会顶到右边那颗「开」按钮上。
                         p.text(
                             &p.clip(
-                                "总开关：开 = 注册下面三行；关 = 一条都不占用",
+                                "总开关：开 = 注册下面各条；关 = 一条都不占用",
                                 &p.fmt.text12,
                                 note_w,
                             ),
@@ -6983,6 +7008,23 @@ fn draw_settings(
                             &p.clip(
                                 &format!(
                                     "等于按热键 {snip}；PNG 存 data/screenshots，同时复制到剪贴板"
+                                ),
+                                &p.fmt.text12,
+                                note_w,
+                            ),
+                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
+                            &p.fmt.text12,
+                            &p.br.muted,
+                        );
+                    }
+                    Basic::SnipPin => {
+                        p.round(vb, R_CONTROL, &p.br.accent, None);
+                        p.text("并贴图", vb, &p.fmt.center13, &p.br.white);
+                        let snip_pin = snap_setting(snap, "hotkey", "snip_pin");
+                        p.text(
+                            &p.clip(
+                                &format!(
+                                    "等于按热键 {snip_pin}；框选松手即贴到桌面（同时存 PNG、进剪贴板），不能标注"
                                 ),
                                 &p.fmt.text12,
                                 note_w,
@@ -7588,8 +7630,9 @@ struct ViewState {
     chart_hover: Option<usize>,
     /// 全局热键此刻是否真的注册着（不是配置键，是运行时状态）。
     hotkey_on: bool,
-    /// 三条绑定各自注册上了没有，顺序同 `COMBO_KEYS`（0 唤出 / 1 松手即存 / 2 进标注 / 3 剪贴板）。
-    hotkey_live: [bool; 4],
+    /// 各条绑定各自注册上了没有，顺序同 `COMBO_KEYS`
+    /// （0 唤出 / 1 松手即存 / 2 并贴图 / 3 进标注 / 4 剪贴板）。
+    hotkey_live: [bool; 5],
     /// 悬浮窗此刻是否真的显示着（同上：读运行时状态，不读配置键 ——
     /// 手改 `[floating] enabled` 并不会让卡片出现或消失）。
     floating_on: bool,
@@ -14062,6 +14105,8 @@ fn make_tray(
     // 旧 Webview 版在设置页上有两颗：立即截图 / 立即标注截图。换原生时只留了标注那颗，
     // "松手即存"这条就只剩热键一个入口了——他日志里用得最多的偏偏是这一条。
     let snip_quick = MenuItem::with_id("snip_quick", "截图（松手即存）", true, None);
+    // 并贴图：框选松手直接钉到桌面，跳过标注工具条（用户要的"一步贴图"）。
+    let snip_pin = MenuItem::with_id("snip_pin", "截图并贴图", true, None);
     // 直达最近那张：截图之后不用专门去文件夹里挑（旧 Webview 版有这一项，换原生时丢了）。
     let snip_folder = MenuItem::with_id("snip_folder", "打开截图文件夹", true, None);
     let floating_item = MenuItem::with_id("floating", "悬浮窗", true, None);
@@ -14087,6 +14132,7 @@ fn make_tray(
         &show,
         &snip,
         &snip_quick,
+        &snip_pin,
         &snip_folder,
         &floating_item,
         &clipboard_history,
@@ -14291,8 +14337,8 @@ fn combo_check(raw: &str, others: &[(&str, &str)]) -> Option<String> {
     None
 }
 
-/// 这一行是不是三条热键绑定之一；是的话返回它在 `COMBO_KEYS` 里的下标
-/// （0＝唤出、1＝松手即存、2＝进标注）。画、命中、读数三处都问这一个函数，
+/// 这一行是不是热键绑定之一；是的话返回它在 `COMBO_KEYS` 里的下标
+/// （0＝唤出、1＝松手即存、2＝并贴图、3＝进标注、4＝剪贴板）。画、命中、读数三处都问这一个函数，
 /// 免得"哪几行有小钮"这件事在三个地方各写一遍名单。
 fn hotkey_slot(section: &str, key: &str) -> Option<usize> {
     if section != "hotkey" {
@@ -14312,6 +14358,7 @@ fn hotkey_label(key: &str) -> &'static str {
     match key {
         "toggle_window" => "唤出窗口热键",
         "snip" => "区域截图热键",
+        "snip_pin" => "并贴图截图热键",
         "snip_annotate" => "标注截图热键",
         "clipboard" => "剪贴板历史热键",
         _ => "未命名热键",
@@ -14758,12 +14805,12 @@ fn topbar_status_line(
     ))
 }
 
-/// 三条绑定的注册结局拼成状态栏那一行。**点名到哪一条**是这条读数的全部意义：
+/// 各条热键的注册结局拼成状态栏那一行。**点名到哪一条**是这条读数的全部意义：
 /// "截图的热键被别的程序占了"和"唤出的热键写错了"是两件完全不同的事，用户要改的东西不一样，
-/// 而只报"注册上 N 条（详见日志）"等于让人去翻日志。全成都把三条当前组合念出来。
+/// 而只报"注册上 N 条（详见日志）"等于让人去翻日志。全成都把各条当前组合念出来。
 ///
 /// `offs` 是他**主动清空**的那几条（值还在文件里，只是空的）：那不算失败，用红色喊出来
-/// 就是骗他去做点什么；但也不能不提——不然"三条热键已注册"这句话本身就是假的。
+/// 就是骗他去做点什么；但也不能不提——不然"各条热键已注册"这句话本身就是假的。
 fn hotkey_status_line(items: &[(&str, String, Option<String>)], offs: &[&str]) -> String {
     let mut failed: Vec<String> = Vec::new();
     for (label, raw, why) in items {
@@ -14782,7 +14829,7 @@ fn hotkey_status_line(items: &[(&str, String, Option<String>)], offs: &[&str]) -
             .map(|(l, raw, _)| format!("{l} {raw}"))
             .collect();
         if live.is_empty() {
-            return format!("四条热键都没挂上{off_tail}");
+            return format!("五条热键都没挂上{off_tail}");
         }
         return format!("已按配置注册：{}", live.join(" · ")) + &off_tail;
     }
@@ -14796,7 +14843,7 @@ fn hotkey_status_line(items: &[(&str, String, Option<String>)], offs: &[&str]) -
 }
 
 /// 注销此刻真正注册着的组合（总开关关掉、或改完要重注册时先走这一步）。
-fn unregister_combos(manager: Option<&GlobalHotKeyManager>, list: [Option<HotKey>; 4]) {
+fn unregister_combos(manager: Option<&GlobalHotKeyManager>, list: [Option<HotKey>; 5]) {
     let Some(manager) = manager else { return };
     let all: Vec<HotKey> = list.into_iter().flatten().collect();
     if !all.is_empty() {
@@ -14806,7 +14853,13 @@ fn unregister_combos(manager: Option<&GlobalHotKeyManager>, list: [Option<HotKey
 
 /// 设置页里能改、启动时要注册的那几条热键（`[hotkey]` 段的键名）。
 /// 这份清单只写一次：写入前的校验与改完重注册都读它，加一条不用改第二处。
-const HOTKEY_KEYS: [&str; 4] = ["toggle_window", "snip", "snip_annotate", "clipboard"];
+const HOTKEY_KEYS: [&str; 5] = [
+    "toggle_window",
+    "snip",
+    "snip_pin",
+    "snip_annotate",
+    "clipboard",
+];
 
 /// 「更改数据文件夹」要落的那两行，以及它们的**顺序**：先写待搬运标记，再改 `data_home`。
 /// 反过来说明中间崩掉会留下哪种半态：目录已改、标记没写 ⇒ 新进程按空的
@@ -14916,13 +14969,19 @@ fn run_plugin_sel_test(hwnd: HWND) {
     }
 }
 
-/// 四条组合的键名，**顺序就是它们各自落进哪个字段 / 状态行点名的顺序**：
-/// 0＝`toggle_window`（唤出主窗口）、1＝`snip`（松手即存）、2＝`snip_annotate`（进标注）、
-/// 3＝`clipboard`（剪贴板历史弹窗）。
-const COMBO_KEYS: [&str; 4] = ["toggle_window", "snip", "snip_annotate", "clipboard"];
+/// 五条组合的键名，**顺序就是它们各自落进哪个字段 / 状态行点名的顺序**：
+/// 0＝`toggle_window`（唤出主窗口）、1＝`snip`（松手即存）、2＝`snip_pin`（并贴图）、
+/// 3＝`snip_annotate`（进标注）、4＝`clipboard`（剪贴板历史弹窗）。
+const COMBO_KEYS: [&str; 5] = [
+    "toggle_window",
+    "snip",
+    "snip_pin",
+    "snip_annotate",
+    "clipboard",
+];
 
 /// 这一次启动要挂哪几条组合：总开关 `[hotkey] enabled` 关掉 ⇒ 空表；剪贴板功能
-/// `[clipboard] enabled` 关掉 ⇒ 只挂前三条（不占用它的键）。
+/// `[clipboard] enabled` 关掉 ⇒ 只挂前四条（不占用它的键）。
 ///
 /// 抽成纯函数是因为"关掉之后还剩几条在占键"这种形状编译器与现有腿都不响。
 fn combo_keys(enabled: bool, clipboard_enabled: bool) -> &'static [&'static str] {
@@ -14931,7 +14990,7 @@ fn combo_keys(enabled: bool, clipboard_enabled: bool) -> &'static [&'static str]
     } else if clipboard_enabled {
         &COMBO_KEYS
     } else {
-        &COMBO_KEYS[..3]
+        &COMBO_KEYS[..4]
     }
 }
 
@@ -14941,12 +15000,13 @@ fn hotkey_is_press(state: HotKeyState) -> bool {
     matches!(state, HotKeyState::Pressed)
 }
 
-/// 开机注册三条热键的结局。写成结构体而不是五元组：调用处按名字取值，
+/// 开机注册各条热键的结局。写成结构体而不是五元组：调用处按名字取值，
 /// 也不用为了多带一句状态把返回类型越拧越复杂。
 struct HotkeysAtBoot {
     manager: Option<GlobalHotKeyManager>,
     toggle: Option<HotKey>,
     snip: Option<HotKey>,
+    pin: Option<HotKey>,
     annotate: Option<HotKey>,
     clipboard: Option<HotKey>,
     /// 有条没注册上时给状态栏的那句话（全成都成功是 None）
@@ -14964,7 +15024,7 @@ fn make_hotkeys() -> HotkeysAtBoot {
     let cfg = focusflow_core::config::instance();
     let enabled = cfg.get_bool("hotkey", "enabled", true);
     let clipboard_enabled = cfg.get_bool("clipboard", "enabled", true);
-    let mut slots: [Option<HotKey>; 4] = [None, None, None, None];
+    let mut slots: [Option<HotKey>; 5] = [None, None, None, None, None];
     let mut parts: Vec<(&'static str, String, Option<String>)> = Vec::new();
     let mut offs: Vec<&'static str> = Vec::new();
     for (i, key) in combo_keys(enabled, clipboard_enabled).iter().enumerate() {
@@ -14978,7 +15038,7 @@ fn make_hotkeys() -> HotkeysAtBoot {
     }
     let warning = if !enabled {
         tracing_note("热键未注册（[hotkey] enabled = false）：本次不占用任何全局键");
-        Some("全局热键没开（[hotkey] enabled = false）：四条组合都不注册".to_string())
+        Some("全局热键没开（[hotkey] enabled = false）：五条组合都不注册".to_string())
     } else if parts.iter().any(|(_, _, why)| why.is_some()) {
         Some(hotkey_status_line(&parts, &offs))
     } else {
@@ -14988,8 +15048,9 @@ fn make_hotkeys() -> HotkeysAtBoot {
         manager,
         toggle: slots[0],
         snip: slots[1],
-        annotate: slots[2],
-        clipboard: slots[3],
+        pin: slots[2],
+        annotate: slots[3],
+        clipboard: slots[4],
         warning,
     }
 }
@@ -16519,6 +16580,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     "snip" => snip::start(hwnd, true),
                     // 松手即存：与快速那条热键同一个入口（`wparam = 0` 的 `WM_SNIP_START` 走的就是它）
                     "snip_quick" => snip::start(hwnd, false),
+                    // 并贴图：框选松手直接钉到桌面（跳过工具条、不能标注）
+                    "snip_pin" => snip::start_pinned(hwnd),
                     "snip_folder" => {
                         // 成与败都写日志：托盘点下去"没反应"是这条功能唯一的故障形态，
                         // 不吭声就等于把失败吞掉（旧 Webview 版同一条口径）。
@@ -16570,7 +16633,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 if !hotkey_is_press(ev.state) {
                     continue;
                 }
-                // 三条热键共用一个通道：按 id 分流，否则截图的键会把窗口唤出来。
+                // 各条热键共用一个通道：按 id 分流，否则截图的键会把窗口唤出来。
                 // 组合键现在能被用户改掉，所以只响应"此刻真正注册着的那三个 id"，
                 // 刚注销/换掉的旧 id 投过来的事件一律不认。
                 let role = unsafe { app_ptr(hwnd) }.and_then(|app| {
@@ -16582,6 +16645,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         Some("snip-annotate")
                     } else if app.snip_hk.map(|h| h.id() == ev.id).unwrap_or(false) {
                         Some("snip")
+                    } else if app.snip_pin_hk.map(|h| h.id() == ev.id).unwrap_or(false) {
+                        Some("snip-pin")
                     } else if app.clipboard_hk.map(|h| h.id() == ev.id).unwrap_or(false) {
                         Some("clipboard")
                     } else if app.hotkey_hk.map(|h| h.id() == ev.id).unwrap_or(false) {
@@ -16598,6 +16663,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     Some("snip") => {
                         tracing_note("收到截图热键：松手即存");
                         snip::start(hwnd, false);
+                    }
+                    Some("snip-pin") => {
+                        tracing_note("收到并贴图热键：松手即钉到桌面");
+                        snip::start_pinned(hwnd);
                     }
                     Some("clipboard") => {
                         tracing_note("收到剪贴板历史热键：唤出弹窗");
@@ -16893,8 +16962,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             LRESULT(0)
         }
         WM_SNIP_START => {
-            // WPARAM: 0 = 松手即存（`[hotkey] snip` 那条路），非 0 = 选区后进标注窗。
-            snip::start(hwnd, w.0 != 0);
+            // WPARAM: 0 = 松手即存，1 = 选区后进标注窗，2 = 松手即贴图。
+            match w.0 {
+                1 => snip::start(hwnd, true),
+                2 => snip::start_pinned(hwnd),
+                _ => snip::start(hwnd, false),
+            }
             LRESULT(0)
         }
         WM_SEL_TEST => {
@@ -17599,8 +17672,14 @@ fn main() -> windows::core::Result<()> {
     }
     if let Ok(mode) = std::env::var("FOCUSFLOW_SNIP_OVERLAY") {
         let raw = hwnd.0 as isize;
-        // 值写成 annotate 才走标注那条路；其它值（含 1）都是"松手即存"那条。
-        let annotate = mode.trim().eq_ignore_ascii_case("annotate");
+        // 值写成 annotate 走标注那条、pin 走并贴图那条；其它值（含 1）都是"松手即存"。
+        let start_arg = if mode.trim().eq_ignore_ascii_case("annotate") {
+            1usize
+        } else if mode.trim().eq_ignore_ascii_case("pin") {
+            2usize
+        } else {
+            0usize
+        };
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500));
             // 窗口必须建在跑消息循环的线程上，所以这里只投一条消息过去。
@@ -17609,7 +17688,7 @@ fn main() -> windows::core::Result<()> {
                 PostMessageW(
                     Some(target),
                     WM_SNIP_START,
-                    WPARAM(annotate as usize),
+                    WPARAM(start_arg),
                     LPARAM(0),
                 )
             };
@@ -19213,8 +19292,9 @@ mod hotkey_tests {
     fn only_the_bindings_get_the_button() {
         assert_eq!(hotkey_slot("hotkey", "toggle_window"), Some(0));
         assert_eq!(hotkey_slot("hotkey", "snip"), Some(1));
-        assert_eq!(hotkey_slot("hotkey", "snip_annotate"), Some(2));
-        assert_eq!(hotkey_slot("hotkey", "clipboard"), Some(3));
+        assert_eq!(hotkey_slot("hotkey", "snip_pin"), Some(2));
+        assert_eq!(hotkey_slot("hotkey", "snip_annotate"), Some(3));
+        assert_eq!(hotkey_slot("hotkey", "clipboard"), Some(4));
         assert_eq!(hotkey_slot("hotkey", "enabled"), None, "总开关不是绑定");
         assert_eq!(hotkey_slot("gui", "toggle_window"), None, "别的段不算");
     }
@@ -19304,28 +19384,29 @@ mod hotkey_tests {
         assert_eq!(capture_refusal(0x1B), None, "Esc 是取消，不是拒绝");
     }
 
-    /// 那一格跟着**注册结果**走：三条里有一条真在占全局键，显示就该是"开"。
+    /// 那一格跟着**注册结果**走：哪一条真在占全局键，显示就该是"开"。
     /// 以前它只数了唤出与截图两条 —— 只有标注那条注册上时屏上写"关"，而那颗键确实在被占用。
     #[test]
     fn the_row_follows_what_actually_registered() {
-        let one = parse_combo("shift+f1");
+        let one = parse_combo("ctrl+f1");
         assert!(one.is_some(), "夹具那串组合要能解析");
         assert!(
-            !hotkeys_on_after_boot([&None, &None, &None, &None]),
+            !hotkeys_on_after_boot([&None, &None, &None, &None, &None]),
             "一条都没注册上就该显示关"
         );
         assert!(
-            hotkeys_on_after_boot([&None, &None, &one, &None]),
-            "只有标注那条注册上也得显示开：这一格以前漏算了第三条"
+            hotkeys_on_after_boot([&None, &None, &None, &one, &None]),
+            "只有进标注那条注册上也得显示开：这一格以前漏算了进标注那条"
         );
-        assert!(hotkeys_on_after_boot([&one, &None, &None, &None]));
-        assert!(hotkeys_on_after_boot([&None, &one, &None, &None]));
-        assert!(hotkeys_on_after_boot([&None, &None, &None, &one]));
+        assert!(hotkeys_on_after_boot([&one, &None, &None, &None, &None]));
+        assert!(hotkeys_on_after_boot([&None, &one, &None, &None, &None]));
+        assert!(hotkeys_on_after_boot([&None, &None, &one, &None, &None]));
+        assert!(hotkeys_on_after_boot([&None, &None, &None, &None, &one]));
     }
 
-    /// 总开关决定开机挂哪几条：关掉 ⇒ 一条都不占全局键；打开 ⇒ 三条，而且顺序就是
-    /// `make_hotkeys` 里落进 toggle / snip / annotate 三个字段的顺序（下标对应，错一位的
-    /// 症状是"按截图键把主窗口唤出来了"）。
+    /// 总开关决定开机挂哪几条：关掉 ⇒ 一条都不占全局键；打开 ⇒ 五条，而且顺序就是
+    /// `make_hotkeys` 里落进 toggle / snip / pin / annotate / clipboard 五个字段的顺序
+    /// （下标对应，错一位的症状是"按截图键把主窗口唤出来了"）。
     #[test]
     fn the_switch_decides_which_combos_boot() {
         assert!(
@@ -19335,12 +19416,12 @@ mod hotkey_tests {
         assert_eq!(
             combo_keys(true, true),
             &COMBO_KEYS[..],
-            "开机清单与顺序：0=唤出、1=松手即存、2=进标注、3=剪贴板"
+            "开机清单与顺序：0=唤出、1=松手即存、2=并贴图、3=进标注、4=剪贴板"
         );
         assert_eq!(
             combo_keys(true, false),
-            &COMBO_KEYS[..3],
-            "剪贴板记录关掉时第 4 条不占用全局键"
+            &COMBO_KEYS[..4],
+            "剪贴板记录关掉时第 5 条不占用全局键"
         );
     }
 
@@ -19404,7 +19485,7 @@ mod hotkey_tests {
     fn the_core_defaults_parse_into_hotkeys() {
         let defaults = focusflow_core::config::default_config();
         let hotkey = defaults.get("hotkey").expect("核心默认里有 [hotkey] 段");
-        for key in ["toggle_window", "snip", "snip_annotate"] {
+        for key in ["toggle_window", "snip", "snip_pin", "snip_annotate"] {
             let raw = hotkey
                 .get(key)
                 .unwrap_or_else(|| panic!("[hotkey] 默认缺 {key}"));
@@ -21078,7 +21159,7 @@ mod date_pick_tests {
     }
 }
 
-/// 热键状态行那条读数。截图的两条键就在这三条里，"按了没反应"时用户要先知道是哪一条没了。
+/// 热键状态行那条读数。截图的几条键就在这几条里，"按了没反应"时用户要先知道是哪一条没了。
 #[cfg(test)]
 mod hotkey_line_tests {
     use super::{
@@ -21166,12 +21247,12 @@ mod hotkey_line_tests {
         assert!(!status_is_warning(&line), "主动停用不该用红色喊：{line}");
     }
 
-    /// 三条都清空 ⇒ 不许还说"已按配置注册"。全挂着的时候那句是真话，一条都不挂还说
+    /// 全部清空 ⇒ 不许还说"已按配置注册"。全挂着的时候那句是真话，一条都不挂还说
     /// 就是凭空给一个"热键都在"的印象。
     #[test]
     fn all_three_off_says_nothing_is_bound() {
         let line = hotkey_status_line(&[], &["唤出窗口热键", "区域截图热键", "标注截图热键"]);
-        assert!(line.contains("四条热键都没挂上"), "{line}");
+        assert!(line.contains("五条热键都没挂上"), "{line}");
         assert!(line.contains("未启用 3 条"), "{line}");
         assert!(!line.contains("已按配置注册"), "{line}");
     }
@@ -21274,28 +21355,33 @@ mod hotkey_line_tests {
     }
 }
 
-/// 设置页上"区域截图"的两颗入口。旧 Webview 版有"立即截图 / 立即标注截图"两颗，
-/// 换原生时只剩标注那颗。这两条用例判的是"行在不在屏上、各开哪一档"。
+/// 设置页上的几个"区域截图"入口。旧 Webview 版只有两颗，现在三颗：
+/// 进标注 / 松手即存 / 松手即贴图。这几条用例判的是"行在不在屏上、各开哪一档"。
 #[cfg(test)]
 mod snip_entry_tests {
-    use super::{basic_cat, basic_label, snip_mode_of, Basic, BASIC_ROWS, SETTINGS_CATS};
+    use super::{basic_cat, basic_label, snip_mode_of, Basic, SnipStart, BASIC_ROWS, SETTINGS_CATS};
 
-    /// 两颗各开一档，且只有这两颗是截图入口。
+    /// 三颗各开一档，且只有这三颗是截图入口。
     #[test]
-    fn two_snip_entries_open_different_modes() {
+    fn three_snip_entries_open_different_modes() {
         assert_eq!(
             snip_mode_of(Basic::Snip),
-            Some(true),
-            "标注那颗开成了松手即存"
+            Some(SnipStart::Annotate),
+            "标注那颗开成了别的档"
         );
         assert_eq!(
             snip_mode_of(Basic::SnipQuick),
-            Some(false),
-            "松手那颗开成了标注"
+            Some(SnipStart::Save),
+            "松手即存那颗开成了别的档"
+        );
+        assert_eq!(
+            snip_mode_of(Basic::SnipPin),
+            Some(SnipStart::Pin),
+            "并贴图那颗开成了别的档"
         );
         // 别的行都不许是截图入口：否则一颗普通开关点下去会把全屏覆盖层弹出来。
         for b in BASIC_ROWS {
-            if matches!(b, Basic::Snip | Basic::SnipQuick) {
+            if matches!(b, Basic::Snip | Basic::SnipQuick | Basic::SnipPin) {
                 continue;
             }
             assert_eq!(snip_mode_of(b), None, "{} 不该是截图入口", basic_label(b));
@@ -21305,15 +21391,15 @@ mod snip_entry_tests {
     /// 加了变体、画它的分支和点它的分支都写了，唯独没排进 `BASIC_ROWS`——屏上就没有这颗按钮，
     /// 而编译器一声不吭。这一条把"屏上的行"与"截图入口"对齐。
     #[test]
-    fn both_snip_entries_are_rows_on_the_settings_page() {
-        for b in [Basic::Snip, Basic::SnipQuick] {
+    fn every_snip_entry_is_a_row_on_the_settings_page() {
+        for b in [Basic::Snip, Basic::SnipQuick, Basic::SnipPin] {
             assert!(
                 BASIC_ROWS.contains(&b),
                 "{} 没排进设置页的行表",
                 basic_label(b)
             );
             let cat = basic_cat(b);
-            assert_eq!(cat, basic_cat(Basic::Hotkey), "两颗入口不在同一分类");
+            assert_eq!(cat, basic_cat(Basic::Hotkey), "入口不在同一分类");
             assert!(
                 SETTINGS_CATS[cat].0.contains("截图"),
                 "它们挂在「{}」这一类，用户不会去那儿找截图",
@@ -21325,11 +21411,15 @@ mod snip_entry_tests {
                 basic_label(b)
             );
         }
-        assert_ne!(
+        // 三行文案两两不同，否则屏上分不出点哪颗。
+        let labels = [
             basic_label(Basic::Snip),
             basic_label(Basic::SnipQuick),
-            "两行长得一模一样，屏上分不出点哪颗"
-        );
+            basic_label(Basic::SnipPin),
+        ];
+        assert_ne!(labels[0], labels[1], "两行长得一模一样，屏上分不出点哪颗");
+        assert_ne!(labels[1], labels[2], "两行长得一模一样，屏上分不出点哪颗");
+        assert_ne!(labels[0], labels[2], "两行长得一模一样，屏上分不出点哪颗");
     }
 }
 
@@ -22683,7 +22773,7 @@ mod clip_tests {
             // 基础行的说明列不再写死 560/640：那比按钮前的实际空位宽出一百多像素，
             // 长路径/长热键会压到右边那颗按钮上。每一处都吃 `note_w`，宽度与矩形同一个数。
             ("&p.fmt.text12,640.0)", 0),
-            ("&p.fmt.text12,note_w)", 14),
+            ("&p.fmt.text12,note_w)", 15),
             // 键名/应用名是库里的原文，长度没有上限：与设备名同一把夹取尺子
             (
                 "letcell=rect(g.x_name,y+3.0,name_col_width(&g),18.0);letclipped=p.clip(app,&p.fmt.table_name,name_col_width(&g));",

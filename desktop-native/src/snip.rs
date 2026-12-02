@@ -277,6 +277,8 @@ pub struct SnipState {
     active: bool,
     /// 这一次松手后进标注还是直接存。
     annotate: bool,
+    /// 这一次松手即贴图（存盘 + 进剪贴板 + 钉到桌面），不进标注、也不显示工具条。
+    pin: bool,
     phase: Phase,
     /// 覆盖层窗口在屏幕上的原点（= 建它那一刻的虚拟屏原点）：客户区坐标 + 它 = 屏幕坐标。
     origin: (i32, i32),
@@ -353,6 +355,7 @@ const fn default_state() -> SnipState {
     SnipState {
         active: false,
         annotate: false,
+        pin: false,
         phase: Phase::Select,
         origin: (0, 0),
         base: Vec::new(),
@@ -2152,6 +2155,9 @@ unsafe fn commit_and_close_into(hwnd: HWND, pin: bool, dir: &std::path::Path, cl
 fn demote_quick_to_annotate(s: &mut SnipState) {
     s.phase = Phase::Adjust;
     s.annotate = true;
+    // pin 位不跟着清的话，退回来之后用户再框一个新选区，`finish_selection` 会又读到
+    // 「贴图」立刻去钉——而那正是刚失败的那条路。
+    s.pin = false;
     s.drag = None;
     // 快速那条只有 60 秒，不跟着改的话，用户还在读那句原因、还在腾磁盘，
     // 第一记定时器就把覆盖层收走了。
@@ -2725,6 +2731,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                 // 漏掉标志会把下一次热键吃掉（旧账），漏掉缓冲会把十几 MB 一直占到重启。
                 if let Ok(mut s) = SNIP.lock() {
                     s.active = false;
+                    s.pin = false;
                     s.phase = Phase::Select;
                     s.drag = None;
                     s.pen_pts.clear();
@@ -2812,6 +2819,13 @@ unsafe fn bar_action(id: &'static str, hwnd: HWND) {
 
 /// 选区定了：快速版直接出图并关窗，标注版留在覆盖层上（阶段 = Adjust）。
 unsafe fn finish_selection(hwnd: HWND, annotate: bool) {
+    // 并贴图这一场：松手直接走"贴图"出口（存盘 + 剪贴板 + open_pin），不进工具条。
+    // 必须排在下面的 `!annotate` 之前读 —— pin 场的 annotate 也是 false。
+    if SNIP.lock().map(|s| s.pin).unwrap_or(false) {
+        tracing_note("截图 snip-pin：松手即钉，不进标注窗");
+        commit_and_close(hwnd, true);
+        return;
+    }
     if !annotate {
         tracing_note("截图 snip-quick：松手即存，不进标注窗");
         commit_and_close(hwnd, false);
@@ -3552,13 +3566,24 @@ pub fn snip_ceiling_ms(annotate: bool) -> u64 {
     }
 }
 
-/// 打开截图覆盖层（托盘菜单/设置页按钮/两条截图热键/测试钩子都走这里）。
+/// 打开截图覆盖层（托盘菜单/设置页按钮/截图热键/测试钩子都走这里）。
 ///
 /// `annotate` = 松手后就地标注；`false` = 松手即存（PNG + 剪贴板），与旧版两条热键的分工一致。
+pub fn start(owner: HWND, annotate: bool) {
+    start_mode(owner, annotate, false);
+}
+
+/// 打开覆盖层并进入「并贴图」直达模式：框选（或单击选窗口）松手后立刻
+/// 存盘 + 进剪贴板 + 钉到桌面，跳过工具条、不能标注。
+pub fn start_pinned(owner: HWND) {
+    start_mode(owner, false, true);
+}
+
+/// `start` / `start_pinned` 的共同实现。`pin` 表示松手即贴图（不进标注、不显示工具条）。
 ///
 /// 顺序是这条路的要害：先藏悬浮窗 → 冻结整块虚拟屏 → 再建覆盖层。
 /// 反过来做的话覆盖层自己会进冻结图（它是全屏 topmost），而卡片会留在截图里。
-pub fn start(owner: HWND, annotate: bool) {
+fn start_mode(owner: HWND, annotate: bool, pin: bool) {
     let (active, inflight) = SNIP
         .lock()
         .map(|s| (s.active, s.overlay))
@@ -3666,6 +3691,7 @@ pub fn start(owner: HWND, annotate: bool) {
                 if let Ok(mut s) = SNIP.lock() {
                     s.active = true;
                     s.annotate = annotate;
+                    s.pin = pin;
                     s.phase = Phase::Select;
                     s.origin = (vx, vy);
                     s.base_w = vw;
@@ -7043,6 +7069,14 @@ mod tests {
         assert_eq!(repress_action(true, false), Repress::Busy);
     }
 
+    /// 并贴图键与快速键同档（`annotate = false`）：在飞时重按 = Busy，不打断、不丢选区；
+    /// 没有会话时正常开。
+    #[test]
+    fn repressing_the_pin_key_is_busy_like_the_quick_key() {
+        assert_eq!(repress_action(false, false), Repress::Open);
+        assert_eq!(repress_action(true, false), Repress::Busy);
+    }
+
     fn mk(shape: Shape, w: i32) -> Mark {
         Mark {
             shape,
@@ -7595,6 +7629,53 @@ mod tests {
             flat.matches("demote_quick_to_annotate(&muts)").count(),
             1,
             "快速失败那一支没接上整场切换"
+        );
+    }
+
+    /// 并贴图这一场失败后必须退回标注场，而且 **pin 位要复位**：不复位的话用户下一个选区
+    /// 松手又会直接去贴图——而那正是刚失败的那条路。
+    #[test]
+    fn a_failed_pin_commit_clears_pin_and_demotes_to_annotate() {
+        let mut s = default_state();
+        s.annotate = false;
+        s.pin = true;
+        s.phase = Phase::Select;
+        s.ceiling_ms = snip_ceiling_ms(false);
+        s.drag = Some((Drag::New, 1, 2));
+        demote_quick_to_annotate(&mut s);
+        assert!(!s.pin, "pin 位没复位：下一次框选会又直接去贴图");
+        assert!(s.annotate, "退回后仍按快速那套走");
+        assert_eq!(s.phase, Phase::Adjust);
+        assert_eq!(
+            s.ceiling_ms, 600_000,
+            "退回后自退上限要换成标注那档（10 分钟）"
+        );
+    }
+
+    /// 源码守卫：pin 场在 `finish_selection` 里走的就是贴图出口（`commit_and_close(hwnd, true)`），
+    /// 而且在进 Adjust 之前就 return —— 覆盖层全程停在 `Phase::Select`，不弹工具条。
+    #[test]
+    fn the_pin_branch_finishes_through_the_pin_exit_and_never_enters_adjust() {
+        let src = include_str!("snip.rs").replace("\r\n", "\n");
+        let start = src
+            .find("unsafe fn finish_selection(")
+            .expect("finish_selection 找不到了");
+        let body = &src[start..];
+        let end = body.find("\n}\n").map(|i| i + 3).unwrap_or(body.len());
+        let flat: String = body[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(flat.contains("s.pin"), "finish_selection 里没读 pin 位");
+        let pin_exit = flat
+            .find("commit_and_close(hwnd,true)")
+            .expect("pin 场没有走贴图出口 commit_and_close(hwnd,true)");
+        let adjust = flat
+            .find("s.phase=Phase::Adjust")
+            .expect("找不到进标注场的赋值");
+        assert!(
+            pin_exit < adjust,
+            "pin 出口排在进 Adjust 之后了：松手会先变标注场"
         );
     }
 

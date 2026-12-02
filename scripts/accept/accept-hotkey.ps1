@@ -6,9 +6,10 @@
 .DESCRIPTION
   Three launches against a fresh COPY of desktop-native\probe.
 
-  Round 1 writes two custom combos into [hotkey] and expects the app log to say it
-  registered exactly those two strings -- that log line and the settings page read the
-  same config value, so this is the "shown == registered" assertion.
+  Round 1 writes custom combos (toggle_window / snip / snip_pin / snip_annotate) into
+  [hotkey] and expects the app log to say it registered exactly those strings -- that log
+  line and the settings page read the same config value, so this is the "shown == registered"
+  assertion.
 
   Round 2 makes one combo unusable (a bare key with no modifier). The app must still
   start, must name the value it refused verbatim, and must still register the other one.
@@ -54,13 +55,15 @@ Stop-App
 $toggle1 = 'ctrl+alt+7'
 $snip1 = 'ctrl+alt+8'
 $annotate1 = 'ctrl+alt+9'
+$pin1 = 'ctrl+alt+0'
 New-AppDir $app @('[collector]', 'enabled = false')
 Set-ConfigLine $app 'hotkey' 'toggle_window' $toggle1
 Set-ConfigLine $app 'hotkey' 'snip' $snip1
+Set-ConfigLine $app 'hotkey' 'snip_pin' $pin1
 Set-ConfigLine $app 'hotkey' 'snip_annotate' $annotate1
 Remove-Item $logPath -ErrorAction SilentlyContinue
 "exe : $Exe"
-"app : $app  (toggle=$toggle1 snip=$snip1 annotate=$annotate1)"
+"app : $app  (toggle=$toggle1 snip=$snip1 pin=$pin1 annotate=$annotate1)"
 
 $p = Start-App $Exe $app $WorkDir
 $h = Wait-Window $p.Id
@@ -72,8 +75,9 @@ Start-Sleep -Milliseconds 2000
 $log = @(Get-HotLog)
 Check 'log registers the configured toggle combo' (@($log | Where-Object { $_ -like "*toggle_window = $toggle1*" }).Count -gt 0)
 Check 'log registers the configured snip combo' (@($log | Where-Object { $_ -like "*snip = $snip1*" }).Count -gt 0)
+Check 'log registers the configured pin combo' (@($log | Where-Object { $_ -like "*snip_pin = $pin1*" }).Count -gt 0)
 Check 'log registers the configured annotate combo' (@($log | Where-Object { $_ -like "*snip_annotate = $annotate1*" }).Count -gt 0)
-Check 'neither combo failed' ([bool](Test-NoComboFailure $log @($toggle1, $snip1, $annotate1)))
+Check 'neither combo failed' ([bool](Test-NoComboFailure $log @($toggle1, $snip1, $pin1, $annotate1)))
 
 # Nothing rewrote what we asked for (the settings page shows these two strings).
 $cfgToggle = Get-ConfigValue $app 'hotkey' 'toggle_window'
@@ -131,9 +135,12 @@ Check 'the log says the switch is what stopped registration' `
 $regLines = @($log3 | Where-Object {
         $_ -like "*toggle_window = $toggle1*" -or `
         $_ -like "*snip = $snip1*" -or `
+        $_ -like "*snip_pin = $pin1*" -or `
         $_ -like "*snip_annotate = $annotate1*"
     })
 Check 'no combo is registered while the switch is off' ($regLines.Count -eq 0) ("lines=$($regLines.Count)")
+Check 'the pin combo is not registered while the switch is off' `
+    (@($log3 | Where-Object { $_ -like "*snip_pin = $pin1*" }).Count -eq 0)
 # Turning the switch off must not eat the bindings: it is a switch, not a delete.
 $cfgAfter = Get-ConfigValue $app 'hotkey' 'snip'
 Check 'the configured combo is still in the file' ($cfgAfter -eq $snip1) "$cfgAfter"
