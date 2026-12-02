@@ -144,7 +144,7 @@ pub fn default_config() -> HashMap<String, HashMap<String, String>> {
         "hotkey",
         &[
             // 全局热键总开关，各条绑定共用。默认**开**：关掉的语义是"这个程序别占全局键"，
-            // 而刚装好的人期待的是"按 ctrl+f1 就截图"——默认关等于新装用户按不出热键。
+            // 而刚装好的人期待的是"按 shift+f1 就截图"——默认关等于新装用户按不出热键。
             // 读点在 `desktop-native/src/main.rs` 的 `make_hotkeys`（走 `combo_keys`），
             // 关掉之后重启还是关的：这条以前只有"当场生效"那半边。
             ("enabled", "true"),
@@ -153,14 +153,15 @@ pub fn default_config() -> HashMap<String, HashMap<String, String>> {
             // 默认值刻意避开三类撞车：
             // Win+Shift+S 被系统截图工具占着、裸 PrintScreen 被系统的"使用 Print
             // Screen 按钮"无障碍钩子抢、Ctrl+Alt+A 是微信的默认截图键。
-            ("snip", "ctrl+f1"),
+            ("snip", "shift+f1"),
             // 并贴图版截图：框完松手立刻存盘 + 进剪贴板 + 钉到桌面，不进标注工具条、不能标注。
             // 用独立一键而不是把"完成"改成默认贴图：贴图会多出一个常驻浮窗，
             // 只想存图/复制的人不该被强塞一张浮窗。
-            ("snip_pin", "ctrl+f2"),
+            ("snip_pin", "shift+f2"),
             // 标注版截图：框完松手不立刻提交，而是进标注态（Enter 才提交、Esc 放弃）。
-            // 三条截图键整组落在 ctrl+f1/f2/f3 一行，同属"避开系统/输入法截图键"那一族。
-            ("snip_annotate", "ctrl+f3"),
+            // 三条截图键整组落在 shift+f1/f2/f3 一行（Shift+F 组合很少被别的程序抢作全局键，
+            // 也不像 Ctrl+F3 那样跟编辑器/浏览器的"查找下一个"抢键）。
+            ("snip_annotate", "shift+f3"),
             // 剪贴板历史弹窗。默认 alt+v（单修饰键、左手拇指＋食指，按一次出、再按一次收）。
             // 代价说清楚：全局键会系统级吞掉所有应用的 alt+v，部分本地化软件的"视图"菜单
             // 助记键就是它。换来的是避开 ctrl+shift+v（终端/浏览器的纯文本粘贴）与
@@ -739,22 +740,37 @@ impl FocusFlowConfig {
             }
         }
 
-        // 截图热键整组从 shift+f1/f2 迁到 ctrl+f1/f2/f3。只在配置里仍写着**旧默认值**时改写，
-        // 用户自定义过的键位原样保留（新装拿到的默认值本身就是 ctrl+f1/f3，不会命中这里）。
+        // 截图热键整组收回到 shift+f1/f2/f3。这里要认两种"旧默认"，只改写**旧默认值**，
+        // 用户自定义过的键位原样保留（新装拿到的默认值本身就是 shift+f1/f2/f3，不会命中这里）：
+        //   · 很早的默认：snip=shift+f1、snip_annotate=shift+f2（shift+f2 现在归并贴图，必须挪到 shift+f3）；
+        //   · 中间版的默认：snip=ctrl+f1、snip_pin=ctrl+f2、snip_annotate=ctrl+f3。
         // 这一步之后紧跟着的 `save()` 会把改好的值落盘，迁移只生效一次。
         let mut migrated_snip = false;
+        let mut migrated_pin = false;
         let mut migrated_annotate = false;
         if let Some(hk) = values.get_mut("hotkey") {
-            if hk.get("snip").map(|v| v.as_str() == "shift+f1").unwrap_or(false) {
-                hk.insert("snip".to_string(), "ctrl+f1".to_string());
+            if hk.get("snip").map(|v| v.as_str() == "ctrl+f1").unwrap_or(false) {
+                hk.insert("snip".to_string(), "shift+f1".to_string());
                 migrated_snip = true;
             }
             if hk
-                .get("snip_annotate")
-                .map(|v| v.as_str() == "shift+f2")
+                .get("snip_pin")
+                .map(|v| v.as_str() == "ctrl+f2")
                 .unwrap_or(false)
             {
-                hk.insert("snip_annotate".to_string(), "ctrl+f3".to_string());
+                hk.insert("snip_pin".to_string(), "shift+f2".to_string());
+                migrated_pin = true;
+            }
+            // shift+f2 是很早的默认（现在归并贴图）；ctrl+f3 是中间版的默认。
+            let annotate_is_old_default = {
+                let v = hk
+                    .get("snip_annotate")
+                    .map(|v| v.as_str())
+                    .unwrap_or("");
+                v == "shift+f2" || v == "ctrl+f3"
+            };
+            if annotate_is_old_default {
+                hk.insert("snip_annotate".to_string(), "shift+f3".to_string());
                 migrated_annotate = true;
             }
         }
@@ -767,12 +783,15 @@ impl FocusFlowConfig {
             corrupt_note: Mutex::new(corrupt_note),
         };
         // 迁移改的是"本进程要落盘的值"，必须记进待写集合：否则下面 save() 的
-        // `adopt_external_edits` 会把文件里那行旧默认（shift+f1/f2）当成用户手改，
-        // 反过来盖掉刚迁移好的内存值 —— 迁移就永远落不了盘。
+        // `adopt_external_edits` 会把文件里那行旧默认当成用户手改，反过来盖掉刚迁移好的
+        // 内存值 —— 迁移就永远落不了盘。
         {
             let mut pending = cfg.pending_writes.lock().unwrap_or_else(|e| e.into_inner());
             if migrated_snip {
                 pending.insert(("hotkey".to_string(), "snip".to_string()));
+            }
+            if migrated_pin {
+                pending.insert(("hotkey".to_string(), "snip_pin".to_string()));
             }
             if migrated_annotate {
                 pending.insert(("hotkey".to_string(), "snip_annotate".to_string()));
@@ -1349,14 +1368,18 @@ mod tests {
         );
     }
 
-    /// 截图热键整组从 shift+f1/f2 迁到 ctrl+f1/f2/f3：只改仍是旧默认值的，自定义值原样保留。
+    /// 截图热键整组收回到 shift+f1/f2/f3：两种旧默认都迁、自定义值原样保留。
     ///
-    /// 三件事必须同时成立：新装直接拿到新默认（`snip_pin = ctrl+f2`）、老装里仍是旧默认的
+    /// 三件事必须同时成立：新装直接拿到新默认（`snip_pin = shift+f2`）、老装里仍是旧默认的
     /// 自动跟着改并被 `save()` 落盘、用户改过的键位不被覆盖（把迁移条件写宽就会冲掉自定义值）。
     #[test]
-    fn snip_hotkeys_migrate_only_from_the_old_defaults() {
+    fn snip_hotkeys_migrate_from_the_old_defaults() {
         let _lock = crate::paths::test_app_dir_lock();
-        let app = crate::paths::test_app_dir("cfg_snip_migrate");
+
+        // 场景 A：很早的默认（shift+f1 / shift+f2，没有 snip_pin）。
+        // snip 保持 shift+f1；snip_annotate 必须从 shift+f2 挪到 shift+f3（否则和 pin 撞）；
+        // snip_pin 拿默认 shift+f2。
+        let app = crate::paths::test_app_dir("cfg_snip_migrate_old");
         let path = app.path().join("config.ini");
         std::fs::write(
             &path,
@@ -1364,46 +1387,62 @@ mod tests {
         )
         .unwrap();
         let cfg = FocusFlowConfig::load(&path).unwrap();
-        assert_eq!(
-            cfg.get("hotkey", "snip"),
-            "ctrl+f1",
-            "旧默认 snip 没迁到 ctrl+f1"
-        );
+        assert_eq!(cfg.get("hotkey", "snip"), "shift+f1", "snip 不该被动");
         assert_eq!(
             cfg.get("hotkey", "snip_annotate"),
-            "ctrl+f3",
-            "旧默认 snip_annotate 没迁到 ctrl+f3"
+            "shift+f3",
+            "很旧的 snip_annotate=shift+f2 应挪到 shift+f3"
         );
         assert_eq!(
             cfg.get("hotkey", "snip_pin"),
-            "ctrl+f2",
-            "新装应当直接拿到并贴图默认 ctrl+f2"
+            "shift+f2",
+            "新装应拿到并贴图默认 shift+f2"
         );
-        // 迁移之后紧跟着的那次 save() 要把新值落盘，否则下次启动又读到旧值。
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(
-            on_disk.contains("ctrl+f1"),
+            on_disk.contains("shift+f3"),
             "迁移只改了内存、没落盘: {on_disk}"
         );
 
-        // 自定义值不许动：只有旧的 shift+f1/shift+f2 才命中迁移。
-        let app2 = crate::paths::test_app_dir("cfg_snip_migrate_custom");
+        // 场景 B：中间版默认（ctrl+f1 / ctrl+f2 / ctrl+f3）→ 全部收回 shift。
+        let app2 = crate::paths::test_app_dir("cfg_snip_migrate_ctrl");
         let path2 = app2.path().join("config.ini");
         std::fs::write(
             &path2,
-            "[hotkey]\nsnip = alt+q\nsnip_annotate = shift+f2\n",
+            "[hotkey]\nsnip = ctrl+f1\nsnip_pin = ctrl+f2\nsnip_annotate = ctrl+f3\n",
         )
         .unwrap();
         let cfg2 = FocusFlowConfig::load(&path2).unwrap();
+        assert_eq!(cfg2.get("hotkey", "snip"), "shift+f1", "中间版 snip 没收回");
         assert_eq!(
-            cfg2.get("hotkey", "snip"),
+            cfg2.get("hotkey", "snip_pin"),
+            "shift+f2",
+            "中间版 snip_pin 没收回"
+        );
+        assert_eq!(
+            cfg2.get("hotkey", "snip_annotate"),
+            "shift+f3",
+            "中间版 snip_annotate 没收回"
+        );
+
+        // 场景 C：自定义值不许动（alt+q / alt+w 不命中任何旧默认）。
+        let app3 = crate::paths::test_app_dir("cfg_snip_migrate_custom");
+        let path3 = app3.path().join("config.ini");
+        std::fs::write(
+            &path3,
+            "[hotkey]\nsnip = alt+q\nsnip_annotate = alt+w\n",
+        )
+        .unwrap();
+        let cfg3 = FocusFlowConfig::load(&path3).unwrap();
+        assert_eq!(
+            cfg3.get("hotkey", "snip"),
             "alt+q",
             "自定义 snip 被迁移冲掉了"
         );
         assert_eq!(
-            cfg2.get("hotkey", "snip_annotate"),
-            "ctrl+f3",
-            "仍是旧默认的 snip_annotate 没迁"
+            cfg3.get("hotkey", "snip_annotate"),
+            "alt+w",
+            "自定义 snip_annotate 被迁移冲掉了"
         );
     }
 
