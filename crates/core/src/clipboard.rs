@@ -1188,6 +1188,9 @@ pub struct TrimRow {
 
 /// 按"新→旧"排好的行，算出该删哪些 id。固定项永不删，也不占未固定的条数/字节预算。
 ///
+/// 条数/字节预算都是**最新优先的前缀**：从新到旧一直收，收到某条放不下就停手，剩下的
+/// （更旧的）全部删——不能跳过放不下的那条再往回捡更旧的，那会变成"删新的、留旧的"。
+///
 /// `max_items` / `retention_days` / `max_total_bytes` 为 0 都表示不设该项上限。
 pub fn trim_plan(
     rows: &[TrimRow],
@@ -1204,14 +1207,21 @@ pub fn trim_plan(
     let mut doomed = Vec::new();
     let mut kept = 0i64;
     let mut kept_bytes = 0i64;
+    // 一旦某条放不进字节预算，后面更旧的也不再往回捡（见函数头"最新优先的前缀"）。
+    let mut over_budget = false;
     for row in rows {
         if row.pinned {
             continue;
         }
         let too_old = cutoff.is_some_and(|c| row.copied_at < c);
         let too_many = max_items > 0 && kept >= max_items;
-        let too_big = max_total_bytes > 0 && kept_bytes + row.byte_len.max(0) > max_total_bytes;
+        let within_bytes =
+            max_total_bytes <= 0 || kept_bytes + row.byte_len.max(0) <= max_total_bytes;
+        let too_big = !within_bytes || over_budget;
         if too_old || too_many || too_big {
+            if !within_bytes {
+                over_budget = true;
+            }
             doomed.push(row.id);
         } else {
             kept += 1;
@@ -2372,8 +2382,11 @@ mod win {
     const CF_DIB: u32 = 8;
     const CF_HDROP: u32 = 15;
     const CF_BITMAP: u32 = 2;
-    /// 从剪贴板整块读出来的上限。4K/32bpp 的 DIB 约 33 MB；再往上就是"不该整块搬进内存"。
-    const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+    /// 从剪贴板整块读出来的上限。必须与 [`super::MAX_IMAGE_PIXELS`] 同源：像素上限允许的图
+    /// 最坏是 32bpp 的 DIB（`4 × 像素` 字节），固定的 64 MB 会把 5000×4000≈80 MB 这类
+    /// 仍在像素上限内的图在**读取**阶段就砍掉，到不了解码那一步、也没有任何提示。这里留 1 MB
+    /// 给 DIB 头/对齐余量。
+    const MAX_READ_BYTES: usize = (super::MAX_IMAGE_PIXELS as usize) * 4 + 1024 * 1024;
 
     static WATCHER_TX: Mutex<Option<mpsc::Sender<Captured>>> = Mutex::new(None);
 
@@ -2911,13 +2924,21 @@ mod win {
         }
         let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
         if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok() {
-            if let Some(bytes) = read_global_bytes(png_fmt, MAX_READ_BYTES) {
-                return Some((RawClip::Image(RawImage::Png(bytes)), owner));
+            match read_global_bytes(png_fmt, MAX_READ_BYTES) {
+                PayloadRead::Ok(bytes) => {
+                    return Some((RawClip::Image(RawImage::Png(bytes)), owner))
+                }
+                PayloadRead::TooLarge(n) => note_image_too_large(n),
+                PayloadRead::Unavailable => {}
             }
         }
         if IsClipboardFormatAvailable(CF_DIB).is_ok() {
-            if let Some(bytes) = read_global_bytes(CF_DIB, MAX_READ_BYTES) {
-                return Some((RawClip::Image(RawImage::Dib(bytes)), owner));
+            match read_global_bytes(CF_DIB, MAX_READ_BYTES) {
+                PayloadRead::Ok(bytes) => {
+                    return Some((RawClip::Image(RawImage::Dib(bytes)), owner))
+                }
+                PayloadRead::TooLarge(n) => note_image_too_large(n),
+                PayloadRead::Unavailable => {}
             }
         }
         // .NET 的 `Clipboard.SetImage` 只交 CF_BITMAP，Paint/浏览器那一路多半交 CF_DIB；
@@ -2928,7 +2949,7 @@ mod win {
             }
         }
         if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
-            if let Some(bytes) = read_global_bytes(CF_HDROP, MAX_READ_BYTES) {
+            if let PayloadRead::Ok(bytes) = read_global_bytes(CF_HDROP, MAX_READ_BYTES) {
                 let paths = super::parse_hdrop(&bytes);
                 if !paths.is_empty() {
                     return Some((RawClip::Files(paths), owner));
@@ -2938,21 +2959,42 @@ mod win {
         None
     }
 
+    /// 整块抄出某个格式负载的结局。比 `Option<Vec<u8>>` 多分一档 `TooLarge`：
+    /// "格式在、只是比上限大"要能被上面说成"图片太大没收录"，而不是和"没有内容"一起静默返回。
+    enum PayloadRead {
+        Ok(Vec<u8>),
+        TooLarge(usize),
+        Unavailable,
+    }
+
     /// 整块抄出某个格式的负载。超过上限就放弃：读进来再判会先分配一大块内存。
-    unsafe fn read_global_bytes(fmt: u32, max_bytes: usize) -> Option<Vec<u8>> {
-        let h = GetClipboardData(fmt).ok()?;
+    unsafe fn read_global_bytes(fmt: u32, max_bytes: usize) -> PayloadRead {
+        let Ok(h) = GetClipboardData(fmt) else {
+            return PayloadRead::Unavailable;
+        };
         let hg = HGLOBAL(h.0);
         let size = GlobalSize(hg);
-        if size == 0 || size > max_bytes {
-            return None;
+        if size == 0 {
+            return PayloadRead::Unavailable;
+        }
+        if size > max_bytes {
+            return PayloadRead::TooLarge(size);
         }
         let p = GlobalLock(hg);
         if p.is_null() {
-            return None;
+            return PayloadRead::Unavailable;
         }
         let bytes = std::slice::from_raw_parts(p as *const u8, size).to_vec();
         let _ = GlobalUnlock(hg);
-        Some(bytes)
+        PayloadRead::Ok(bytes)
+    }
+
+    /// 图片格式在、但负载超过读取上限：这是"太大没收录"，要留一句话，不能静默丢掉。
+    fn note_image_too_large(bytes: usize) {
+        super::note_capture_issue(format!(
+            "剪贴板图片太大（约 {} MB），超过单张处理上限，这一张没收录",
+            bytes / (1024 * 1024)
+        ));
     }
 
     /// 剪贴板里的 `CF_BITMAP`（GDI 句柄）→ RGBA。必须在剪贴板锁内调用：
@@ -3365,6 +3407,37 @@ mod tests {
         ];
         assert_eq!(trim_plan(&mixed, 0, 1, 0, now), vec![4]);
         assert_eq!(trim_plan(&mixed, 0, 0, 10, now), vec![4]);
+    }
+
+    /// 字节预算按"最新优先的前缀"：一条放不下就停，更旧的（哪怕更小）也要删。
+    /// 旧写法会删掉较新的大件、保留更旧的小件 —— 方向正好反了。
+    #[test]
+    fn trim_byte_budget_stops_at_the_first_that_does_not_fit() {
+        let now = 1_000_000_000_000i64;
+        let day = 86_400_000i64;
+        // 新→旧：80、60、10；预算 100 ⇒ 只有最新那条 80 收得下，其余从旧到新全删。
+        let rows = vec![
+            row(1, 80, false, now),
+            row(2, 60, false, now - day),
+            row(3, 10, false, now - 2 * day),
+        ];
+        assert_eq!(
+            trim_plan(&rows, 0, 0, 100, now),
+            vec![2, 3],
+            "放不下 60 之后不能再回去捡更旧的 10（那样就是删新留旧）"
+        );
+
+        // 反向腿：装得下就别误删。80 + 10 = 90 ≤ 100 ⇒ 一条都不删。
+        let fits = vec![row(1, 80, false, now), row(2, 10, false, now - day)];
+        assert!(trim_plan(&fits, 0, 0, 100, now).is_empty());
+
+        // 固定项不占预算、也不触发"停手"：最新的固定大件只跳过它，后面照常按预算收。
+        let pinned = vec![
+            row(1, 500, true, now),
+            row(2, 80, false, now - day),
+            row(3, 10, false, now - 2 * day),
+        ];
+        assert!(trim_plan(&pinned, 0, 0, 100, now).is_empty());
     }
 
     #[test]
