@@ -413,9 +413,12 @@ pub fn put_premultiplied(buf: &mut [u8], idx: usize, color: Color, coverage: u8)
 /// 目标像素已预乘；把源（预乘）叠上去，结果仍预乘。
 pub fn over(dst: &mut [u8], di: usize, sr: u16, sg: u16, sb: u16, sa: u16) {
     let da = dst[di * 4 + 3] as u16;
-    let dr = dst[di * 4] as u16;
+    // 缓冲是 BGRA（下标 0 是蓝、2 是红）。名字必须按通道取：这两个变量以前叫反了，
+    // 底下又按名字交叉使用，于是非满覆盖时目标像素的红/蓝残留项对调 —— 白色主题
+    // （r=b）和满覆盖（inv=0）都看不出来，深色卡片上抗锯齿字边与圆角描边才会偏色。
+    let db = dst[di * 4] as u16;
     let dg = dst[di * 4 + 1] as u16;
-    let db = dst[di * 4 + 2] as u16;
+    let dr = dst[di * 4 + 2] as u16;
     let inv = 255 - sa;
     dst[di * 4] = ((sb * 255 + db * inv) / 255).min(255) as u8; // b
     dst[di * 4 + 1] = ((sg * 255 + dg * inv) / 255).min(255) as u8; // g
@@ -706,6 +709,27 @@ mod tests {
         assert_eq!(half[2], 100, "r=200 × 128/255 ⇒ 100");
         assert_eq!(half[1], 50, "g=100 ⇒ 50");
         assert_eq!(half[0], 25, "b=50 ⇒ 25");
+    }
+
+    /// 部分覆盖时目标像素的红/蓝残留项必须各回各的通道（BGRA：0=蓝、2=红）。
+    ///
+    /// 这条用**非灰**的目标色（r≠b），白卡（r=b）或满覆盖（inv=0）都盖不住它 ——
+    /// 旧写法把两个目标通道取反后交叉使用，深色卡片的抗锯齿字边会偏色。
+    #[test]
+    fn over_keeps_destination_channels_in_place_at_partial_coverage() {
+        let mut buf = vec![0u8; 4];
+        // 目标：b=60, g=40, r=20, a=255（非灰，能看出红蓝是否串道）
+        buf[0] = 60;
+        buf[1] = 40;
+        buf[2] = 20;
+        buf[3] = 255;
+        // 源（已预乘）：r=100, g=60, b=30, a=128 ⇒ inv=127
+        over(&mut buf, 0, 100, 60, 30, 128);
+        // 逐通道 d' = s + d*(1-sa/255)，整数除法：
+        assert_eq!(buf[0], 59, "蓝通道应取目标蓝 60，不是目标红 20");
+        assert_eq!(buf[1], 79, "绿通道不受影响");
+        assert_eq!(buf[2], 109, "红通道应取目标红 20，不是目标蓝 60");
+        assert_eq!(buf[3], 255, "alpha = 128 + 255*127/255");
     }
 
     /// 一条完整的合成链：透明底 → 0.72 的白卡 → 全覆盖的字。
