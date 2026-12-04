@@ -98,7 +98,7 @@ dist/       打包输出（绿色版 + 安装包，不入库）
 
 ## 构建
 
-要求：Rust 1.80+、MSVC Build Tools、Windows 10/11（不再需要 Node.js / WebView2 Runtime）。
+要求：Rust **1.98.1**（已由仓库根 `rust-toolchain.toml` 钉死，rustup 会自动使用该版本）、MSVC Build Tools、Windows 10/11（不再需要 Node.js / WebView2 Runtime）。
 
 ```bash
 # 全 workspace（core + cli + desktop-native）
@@ -129,7 +129,7 @@ cargo build --release -p focusflow-native
   末行 `GATE_ALL_OK` 才算过；CI 那份只覆盖 fmt/clippy/test 三项，别把"CI 绿"当成"门禁绿"。
 - 打包：`build_native.bat`（自己 call vcvars64）产出 `dist\FocusFlow-<版本>\` ——
   只装 `FocusFlow.exe` 与 `plugins\` 五个 `.lua`（不抄 `config.ini`、不抄资源），
-  外加同名 zip 与 NSIS 安装包。
+  外加同名 zip 与 NSIS 安装包；打包末尾生成 `dist\build-info-<版本>.txt`（记录 `rustc`/`cargo`/`cl` 版本与各产物的 SHA256，便于追溯）。
 - 界面：`desktop-native/`（Win32 + Direct2D/DirectWrite 全原生，自绘 + 少量原生 EDIT 子窗口）。
   主题色令牌集中在 `src/main.rs` 顶部（对齐旧版 `tokens.css`）。
 - 插件：`crates/core/plugins/` 是随包那份源码，构建时复制到运行目录 `plugins/`。

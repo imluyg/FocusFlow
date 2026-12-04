@@ -75,6 +75,11 @@ if not exist "%SETUP%" (
 )
 
 :done
+echo [info] Writing build provenance ...
+set "INFO=%ROOT%dist\build-info-%VERSION%.txt"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$v='%VERSION%'; $dist='%DIST%'; $root='%ROOT%'; $L=@(); $L+='FocusFlow native build info'; $L+='version = '+$v; $L+='built_at = '+(Get-Date -Format o); $L+=''; $L+='[rust]'; $L+=(rustc -vV); $L+=(cargo -V); $cl=Get-Command cl -ErrorAction SilentlyContinue; if($cl){ $L+='cl = '+(Get-Item $cl.Source -ErrorAction SilentlyContinue).VersionInfo.FileVersion }; $L+=''; $L+='[sha256]'; foreach($f in @((Join-Path $dist 'FocusFlow.exe'),(Join-Path $root ('dist\FocusFlow-'+$v+'-win64.zip')),(Join-Path $root ('dist\FocusFlow-'+$v+'-setup.exe')))){ if(Test-Path -LiteralPath $f){ $L+=((Split-Path $f -Leaf)+'  '+((Get-FileHash -Algorithm SHA256 -Path $f).Hash)) } }; Set-Content -LiteralPath $INFO -Value $L -Encoding ASCII; Write-Host ('  '+$INFO)"
+if not exist "%INFO%" goto :err
+
 echo.
 echo Portable folder: %DIST%
 echo Portable zip   : %ZIP%

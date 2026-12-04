@@ -1,0 +1,5 @@
+# 固定 Rust 工具链，保证本机与 CI 可复现（见 docs/optimization-roadmap-native.md O0.2）。
+# 这里钉的是当前已通过 fmt/clippy/test 的实测版本；升级它时请同步 .github/workflows/ci.yml。
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
