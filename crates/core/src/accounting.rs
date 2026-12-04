@@ -998,9 +998,11 @@ fn read_subs(conn: &Connection, category: &str) -> SubsRead {
     match conn.query_row(
         "SELECT subs FROM categories WHERE name=?1",
         [category],
-        |r| r.get::<_, String>(0),
+        |r| r.get::<_, Option<String>>(0),
     ) {
-        Ok(raw) => SubsRead::Present(parse_subs(&raw)),
+        // NULL = 这一栏没声明（旧库可空列 / 手改），按"没有子分类"处理；只有真正的
+        // 非文本坏值（BLOB 之类）才算 Unreadable —— 后者整列覆盖会丢数据，必须拒绝。
+        Ok(raw) => SubsRead::Present(parse_subs(raw.as_deref().unwrap_or(""))),
         Err(rusqlite::Error::QueryReturnedNoRows) => SubsRead::MissingCategory,
         Err(e) => SubsRead::Unreadable(format!(
             "读分类 [{category}] 的子分类清单失败: {e} —— 这一列要被整列覆盖，读不动时不能接着写"
@@ -1294,8 +1296,10 @@ pub fn get_all_categories() -> (Vec<Category>, String) {
         }
     };
     let result = stmt.query_map([], |r| {
-        let subs_raw: String = r.get(3)?;
-        let subs: Vec<String> = parse_subs(&subs_raw);
+        // `subs` 在旧库/手改里可能是 NULL：那是"这一栏没声明"，不是"整行读不出来"。
+        // 按非 Option 的 String 读会让这一行解码失败、整个分类从清单里消失（连增删改都拒绝它）。
+        let subs_raw: Option<String> = r.get(3)?;
+        let subs: Vec<String> = parse_subs(subs_raw.as_deref().unwrap_or(""));
         Ok(Category {
             id: r.get(0)?,
             name: r.get(1)?,
@@ -3937,6 +3941,47 @@ mod tests {
 
     /// 读不出来时，不许把整列子分类覆盖成"只剩刚加的那一个"。
     ///
+    /// `subs` 为 NULL（旧库可空列 / 手改）不能被当成"读不出来"：按非 Option 的 String
+    /// 读会让整行解码失败，这个分类从清单里消失、连增删改都拒绝它。NULL 应读成"没有子分类"；
+    /// 真正的非文本坏值（BLOB）仍按 Unreadable 处理（整列覆盖会丢数据，必须拒绝）。
+    /// 造一张旧版"可空 subs"的分类表来触发，因为 init_db 建的是 NOT NULL DEFAULT '[]'。
+    #[test]
+    fn null_subs_is_read_as_no_subcategories() {
+        let _lock = crate::paths::test_app_dir_lock();
+        let _tmp = crate::paths::test_app_dir("acc_subs_null");
+        {
+            let conn = open().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    type TEXT NOT NULL DEFAULT 'both',
+                    subs TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO categories (name,type,subs) VALUES ('旧分类','both',NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        // 列表面：这一行必须在，subs 读成空清单
+        let cats = get_all_categories().0;
+        let c = cats
+            .iter()
+            .find(|c| c.name == "旧分类")
+            .expect("NULL subs 的分类不能从清单里消失");
+        assert!(c.subs.is_empty(), "NULL 要当成没有子分类: {:?}", c.subs);
+        // 读写面：read_subs 要把 NULL 当 Present(空)，而不是 Unreadable（否则增删改全被拒）
+        let conn = open().unwrap();
+        match read_subs(&conn, "旧分类") {
+            SubsRead::Present(v) => assert!(v.is_empty(), "NULL 当没有子分类"),
+            SubsRead::MissingCategory => panic!("分类明明在，不能说没有"),
+            SubsRead::Unreadable(e) => panic!("NULL 不该被读成读不出来: {e}"),
+        }
+    }
+
     /// 这三个调用点接下来写的都是 `UPDATE categories SET subs=<整列>` —— 覆盖而不是追加。
     /// 旧写法把 `SELECT subs` 包成 `.unwrap_or_default()`，于是"读不出来"与"这个分类没有
     /// 子分类"是同一个答案：`add_subcategory` 拿到空清单、加上一个、整列写回去、回一句
