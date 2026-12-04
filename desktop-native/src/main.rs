@@ -17684,14 +17684,8 @@ fn main() -> windows::core::Result<()> {
             std::thread::sleep(Duration::from_millis(1500));
             // 窗口必须建在跑消息循环的线程上，所以这里只投一条消息过去。
             let target = HWND(raw as *mut core::ffi::c_void);
-            let _ = unsafe {
-                PostMessageW(
-                    Some(target),
-                    WM_SNIP_START,
-                    WPARAM(start_arg),
-                    LPARAM(0),
-                )
-            };
+            let _ =
+                unsafe { PostMessageW(Some(target), WM_SNIP_START, WPARAM(start_arg), LPARAM(0)) };
         });
     }
     if std::env::var("FOCUSFLOW_PLUGIN_SEL").is_ok() {
@@ -21359,7 +21353,9 @@ mod hotkey_line_tests {
 /// 进标注 / 松手即存 / 松手即贴图。这几条用例判的是"行在不在屏上、各开哪一档"。
 #[cfg(test)]
 mod snip_entry_tests {
-    use super::{basic_cat, basic_label, snip_mode_of, Basic, SnipStart, BASIC_ROWS, SETTINGS_CATS};
+    use super::{
+        basic_cat, basic_label, snip_mode_of, Basic, SnipStart, BASIC_ROWS, SETTINGS_CATS,
+    };
 
     /// 三颗各开一档，且只有这三颗是截图入口。
     #[test]

@@ -7662,10 +7662,7 @@ mod tests {
             .expect("finish_selection 找不到了");
         let body = &src[start..];
         let end = body.find("\n}\n").map(|i| i + 3).unwrap_or(body.len());
-        let flat: String = body[..end]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
+        let flat: String = body[..end].chars().filter(|c| !c.is_whitespace()).collect();
         assert!(flat.contains("s.pin"), "finish_selection 里没读 pin 位");
         let pin_exit = flat
             .find("commit_and_close(hwnd,true)")

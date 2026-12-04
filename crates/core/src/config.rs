@@ -749,7 +749,11 @@ impl FocusFlowConfig {
         let mut migrated_pin = false;
         let mut migrated_annotate = false;
         if let Some(hk) = values.get_mut("hotkey") {
-            if hk.get("snip").map(|v| v.as_str() == "ctrl+f1").unwrap_or(false) {
+            if hk
+                .get("snip")
+                .map(|v| v.as_str() == "ctrl+f1")
+                .unwrap_or(false)
+            {
                 hk.insert("snip".to_string(), "shift+f1".to_string());
                 migrated_snip = true;
             }
@@ -763,10 +767,7 @@ impl FocusFlowConfig {
             }
             // shift+f2 是很早的默认（现在归并贴图）；ctrl+f3 是中间版的默认。
             let annotate_is_old_default = {
-                let v = hk
-                    .get("snip_annotate")
-                    .map(|v| v.as_str())
-                    .unwrap_or("");
+                let v = hk.get("snip_annotate").map(|v| v.as_str()).unwrap_or("");
                 v == "shift+f2" || v == "ctrl+f3"
             };
             if annotate_is_old_default {
@@ -1428,11 +1429,7 @@ mod tests {
         // 场景 C：自定义值不许动（alt+q / alt+w 不命中任何旧默认）。
         let app3 = crate::paths::test_app_dir("cfg_snip_migrate_custom");
         let path3 = app3.path().join("config.ini");
-        std::fs::write(
-            &path3,
-            "[hotkey]\nsnip = alt+q\nsnip_annotate = alt+w\n",
-        )
-        .unwrap();
+        std::fs::write(&path3, "[hotkey]\nsnip = alt+q\nsnip_annotate = alt+w\n").unwrap();
         let cfg3 = FocusFlowConfig::load(&path3).unwrap();
         assert_eq!(
             cfg3.get("hotkey", "snip"),
