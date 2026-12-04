@@ -1359,7 +1359,7 @@ fn record_fired_if_current(t: &ScheduledTask, at: &str) -> anyhow::Result<bool> 
     let changed = conn
         .execute(
             "UPDATE scheduled_tasks SET last_run=?1 WHERE id=?2 AND target_path=?3 \
-             AND args=?4 AND schedule_type=?5 AND schedule_time=?6",
+             AND COALESCE(args,'')=?4 AND schedule_type=?5 AND schedule_time=?6",
             rusqlite::params![
                 at,
                 t.id,
@@ -1387,7 +1387,7 @@ fn still_launchable(t: &ScheduledTask) -> bool {
     };
     match conn.query_row(
         "SELECT 1 FROM scheduled_tasks WHERE id=?1 AND enabled=1 AND target_path=?2 \
-         AND args=?3 AND schedule_type=?4 AND schedule_time=?5",
+         AND COALESCE(args,'')=?3 AND schedule_type=?4 AND schedule_time=?5",
         rusqlite::params![
             t.id,
             t.target_path,
@@ -3605,6 +3605,51 @@ mod tests {
             .unwrap()
         };
         assert_eq!(raw, "", "init_db 要把遗留的 NULL args 补成空串");
+    }
+
+    /// 账 34 的另一半：列表已经能读回 NULL args 的行了，但**启动前复核**与**写回 last_run**
+    /// 这两条 SQL 拿 `args=?` 去比空串，SQL 里 `NULL=''` 恒为 NULL ⇒ 永远匹配不到。
+    /// 后果：这条任务每 30 秒被判成"已删除/改动"、一次都不启动，last_run 也永远不落。
+    /// `COALESCE(args,'')` 让两处比较都认得 NULL 行。造一条运行期才出现的 NULL 行
+    /// （init_db 的自愈只在启动时跑一次），确认仍能启动、能回写 last_run。
+    #[test]
+    fn null_args_row_is_still_launchable_and_can_record_last_run() {
+        let _g = isolate_app_dir("null_args_launch");
+        {
+            let conn = open().unwrap();
+            conn.execute(
+                "INSERT INTO scheduled_tasks (id, name, target_path, args, schedule_type, \
+                 schedule_time, enabled, last_run, created_at) \
+                 VALUES (7102, 'legacy-launch', ?1, NULL, 'daily', '23:59', 1, NULL, \
+                 '2026-01-01T00:00:00')",
+                [r"C:\focusflow-test-dir\不存在的目标.exe"],
+            )
+            .unwrap();
+        }
+        let task = get_all_tasks()
+            .into_iter()
+            .find(|t| t.id == 7102)
+            .expect("NULL args 的任务要读得回来");
+        assert_eq!(task.args, "", "解码后是空串");
+        assert!(
+            still_launchable(&task),
+            "NULL args 的行必须仍判为可启动，否则永远不会触发"
+        );
+        let wrote = record_fired_if_current(&task, "2026-12-04 09:00:00").unwrap();
+        assert!(
+            wrote,
+            "NULL args 的行要能写回 last_run，否则调度会一直把它当成没跑过"
+        );
+        let last: Option<String> = {
+            let conn = open().unwrap();
+            conn.query_row(
+                "SELECT last_run FROM scheduled_tasks WHERE id=7102",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(last.as_deref(), Some("2026-12-04 09:00:00"));
     }
 
     /// 回归（番茄钟面板同族）：`get_all_tasks` 在三条失败分支上都只 `return Vec::new()`，
