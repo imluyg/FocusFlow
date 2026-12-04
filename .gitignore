@@ -12,6 +12,9 @@
 **/window_state.ini
 **/dist/
 
+# 临时文件 / 中间产物：按 AGENTS 约定统一放仓库根 tmp/，任务结束清理，不入库
+/tmp/
+
 # `focusflow-cli --export` 写到**当前目录**，在仓库根跑一次就会产出一份完整按键
 # 统计（键名 + 次数）。文件名固定、不含随机后缀，一旦 `git add -A` 就被静默收录。
 **/focusflow_export.csv
