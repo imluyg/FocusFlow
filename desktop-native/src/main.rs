@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ui::render::*;
 use ui::theme::*;
+use ui::views::board::*;
 use ui::views::placeholder::*;
 use ui::widgets::*;
 
@@ -407,7 +408,7 @@ struct PvSelect {
 /// （改名/恢复/授权/详情）各有自己的矩形，不复刻到这里 —— 它们保持箭头，
 /// 因为"手型指着一个点不动的区域"比"少一处手型"更伤。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Ctl {
+pub(crate) enum Ctl {
     WinBtn(u8),
     Period(u8),
     ViewTab(u8),
@@ -6716,7 +6717,7 @@ fn detail_rects(w: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     (dialog, close)
 }
 
-fn period_text(period: i64) -> String {
+pub(crate) fn period_text(period: i64) -> String {
     match period {
         -1 => "今日".into(),
         0 => "全部".into(),
@@ -6986,7 +6987,7 @@ fn draw_detail(p: &P<'_>, w: f32, h: f32, d: &DeviceDetail) {
 
 /// 一屏里会变的交互状态。画图和命中测试必须读同一份。
 #[derive(Clone, Copy, Default)]
-struct ViewState {
+pub(crate) struct ViewState {
     view: usize,
     /// 看板页签这一帧出不出（App 里的运行时镜像；画页签与命中同一份）。
     board_on: bool,
@@ -6997,7 +6998,7 @@ struct ViewState {
     period: i64,
     hover: Option<usize>,
     /// 指针下的控件（悬停底色读它；与 `App::ctl` 同一份）。
-    ctl: Option<Ctl>,
+    pub(crate) ctl: Option<Ctl>,
     /// 插件视图里指针压着的那一格（行 / 控件）。
     pv_hover: Option<PvTarget>,
     /// 键盘焦点要画的框（None = 没有焦点或这一帧没算）。
@@ -11120,116 +11121,6 @@ fn draw_cleanup_prompt(p: &P<'_>, w: f32, h: f32) {
         };
         p.round(buttons[i], R_CONTROL, bg, Some(&p.br.border));
         p.text(label, buttons[i], &p.fmt.center_small, fg);
-    }
-}
-
-/// 看板落地页：四格 KPI、一句结论、两列 Top 3。
-///
-/// 数字全部来自当前周期的 `Snapshot`（与排行页同一份），时间口径就是顶部那排全局
-/// 周期药丸；这里不再有自己的范围胶囊、趋势图与完整榜单 —— 那几块在排行/分析页
-/// 已经有了，重复一遍只会让切页时同一排控件换一套口径。
-fn draw_board_page(p: &P<'_>, w: f32, h: f32, snap: &Snapshot, vs: ViewState) {
-    let view = board::board_view(snap, &period_text(snap.period));
-    let l = board::layout(w, h);
-
-    for ((name, value), r) in view.kpis.iter().zip(l.kpi.iter()) {
-        p.card(*r, R_CARD);
-        let label_w = r.right - r.left - 24.0;
-        p.text(
-            &p.clip(name, &p.fmt.caption, label_w),
-            rect(r.left + 12.0, r.top + 10.0, label_w, 16.0),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-        p.text(
-            &p.clip(value, &p.fmt.value, label_w),
-            rect(r.left + 12.0, r.top + 30.0, label_w, 30.0),
-            &p.fmt.value,
-            &p.br.fg,
-        );
-    }
-
-    let line_w = l.line.right - l.line.left;
-    p.text(
-        &p.clip(&view.sentence, &p.fmt.body, line_w),
-        l.line,
-        &p.fmt.body,
-        &p.br.fg,
-    );
-    if let Some(gaps) = view.gaps.as_deref() {
-        let note = format!("这份读数这次没读全：{gaps}");
-        p.text(
-            &p.clip(&note, &p.fmt.caption, line_w),
-            l.gaps,
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-    }
-
-    for (c, card) in l.cards.iter().enumerate() {
-        p.card(*card, R_CARD);
-        let (title, rows) = if c == 0 {
-            ("Top 应用（时长）", &view.top_apps)
-        } else {
-            ("Top 按键（次数）", &view.top_keys)
-        };
-        p.text(
-            title,
-            rect(
-                card.left + 12.0,
-                card.top + 10.0,
-                card.right - card.left - 120.0,
-                18.0,
-            ),
-            &p.fmt.body,
-            &p.br.fg,
-        );
-        let hot = vs.ctl == Some(Ctl::BoardLink(c as u8));
-        p.text(
-            "查看排行 →",
-            l.links[c],
-            &p.fmt.center_small,
-            if hot { &p.br.accent } else { &p.br.muted },
-        );
-        if rows.is_empty() {
-            p.text(
-                "暂无数据",
-                rect(
-                    card.left + 28.0,
-                    card.top + 40.0,
-                    card.right - card.left - 36.0,
-                    20.0,
-                ),
-                &p.fmt.caption,
-                &p.br.muted,
-            );
-            continue;
-        }
-        for (r, (name, value)) in rows.iter().enumerate() {
-            let row = l.rows[c][r];
-            if vs.ctl == Some(Ctl::BoardRow(c as u8, r as u8)) {
-                p.fill(row, &p.br.row_hover);
-            }
-            p.text(
-                &format!("{}", r + 1),
-                rect(row.left + 4.0, row.top + 5.0, 20.0, 18.0),
-                &p.fmt.caption,
-                &p.br.muted,
-            );
-            let name_w = (row.right - row.left - 28.0 - 76.0).max(40.0);
-            p.text(
-                &p.clip(name, &p.fmt.body, name_w),
-                rect(row.left + 28.0, row.top + 4.0, name_w, 20.0),
-                &p.fmt.body,
-                &p.br.fg,
-            );
-            p.text(
-                &p.clip(value, &p.fmt.caption_right, 70.0),
-                rect(row.right - 70.0, row.top + 5.0, 70.0, 18.0),
-                &p.fmt.caption_right,
-                &p.br.muted,
-            );
-        }
     }
 }
 
@@ -24201,9 +24092,7 @@ mod select_menu_tests {
 #[cfg(test)]
 mod view_wiring_tests {
     fn prod() -> String {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-        src[..cut].to_string()
+        crate::src_scan_util::prod_src()
     }
 
     fn flat(s: &str) -> String {
@@ -25075,6 +24964,9 @@ mod src_scan_util {
             include_str!("ui/theme.rs"),
             include_str!("ui/render.rs"),
             include_str!("ui/widgets.rs"),
+            include_str!("ui/views/mod.rs"),
+            include_str!("ui/views/placeholder.rs"),
+            include_str!("ui/views/board.rs"),
         ] {
             out.push_str(&f.replace("\r\n", "\n"));
             out.push('\n');
