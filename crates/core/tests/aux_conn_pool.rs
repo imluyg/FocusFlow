@@ -123,7 +123,7 @@ fn all_four_aux_databases_borrow_from_the_pool() {
     for (file, opener) in [
         ("src/accounting.rs", "fn open()"),
         ("src/pomodoro.rs", "fn open_local()"),
-        ("src/scheduler.rs", "fn open()"),
+        ("src/scheduler/mod.rs", "fn open()"),
         ("src/edge_history.rs", "fn open_local()"),
     ] {
         let src =
