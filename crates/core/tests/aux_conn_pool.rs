@@ -124,7 +124,7 @@ fn all_four_aux_databases_borrow_from_the_pool() {
         ("src/accounting/mod.rs", "fn open()"),
         ("src/pomodoro.rs", "fn open_local()"),
         ("src/scheduler/mod.rs", "fn open()"),
-        ("src/edge_history.rs", "fn open_local()"),
+        ("src/edge_history/mod.rs", "fn open_local()"),
     ] {
         let src =
             std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
