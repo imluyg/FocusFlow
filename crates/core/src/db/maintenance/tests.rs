@@ -1,5 +1,20 @@
 use super::*;
 
+/// 生产码源码：`mod.rs` 与 `backup.rs` 两段拼起来（O1.2 把备份/轮转/指纹那一大块拆出去了）。
+///
+/// 两个文件都在 `#[cfg(test)]` 之前收尾，所以各切一刀再拼 —— 扫描口径与拆分前那份
+/// 单文件完全一致（拆分前是"整份文件切在 `#[cfg(test)]`"）。
+fn prod_src() -> String {
+    let mut out = String::new();
+    for f in [include_str!("mod.rs"), include_str!("backup.rs")] {
+        let s = f.replace("\r\n", "\n");
+        let cut = s.find("#[cfg(test)]").unwrap_or(s.len());
+        out.push_str(&s[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
 /// 日志模式那一格的判据要取「PRAGMA 交回来的那个词」，不是「它没报错」。
 ///
 /// 同一个连接里开着事务时 `PRAGMA journal_mode=DELETE` 切不动，交回来的是当前模式，
@@ -49,11 +64,15 @@ fn journal_mode_delete_is_confirmed_by_the_mode_it_returns() {
 /// 接线腿：`finalize_backup` 不许再用「它没报错」当确认。
 #[test]
 fn finalize_backup_uses_the_returned_mode_as_proof() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let prod = prod_src();
     let at = prod.find("fn finalize_backup(").expect("收尾函数找不到了");
     let rest = &prod[at..];
-    let end = rest.find("\nfn ").expect("收尾函数之后没有顶层函数了");
+    // O1.2 拆分后这个函数在 `backup.rs` 里且已升为 `pub(crate) fn`：两种行首都认。
+    let end = ["\nfn ", "\npub(crate) fn "]
+        .iter()
+        .filter_map(|m| rest.find(m))
+        .min()
+        .expect("收尾函数之后没有顶层函数了");
     let code: String = rest[..end]
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -225,8 +244,7 @@ fn the_failure_sentence_follows_where_the_backup_file_actually_is() {
 /// 接线判据：两个备份循环都按 `kept` 分流 —— 能动那份文件的口子只在"没有留档"那一支开着。
 #[test]
 fn the_backup_loops_do_not_delete_what_they_could_not_verify() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let prod = prod_src();
     let code: String = prod
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -288,8 +306,7 @@ fn directory_entry_errors_are_counted_not_swallowed() {
 /// 静默漏出备份，而回执照样说「备份完成」。旧写法是 `entries.flatten()`。
 #[test]
 fn both_backup_scanners_route_through_the_entry_error_counter() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let prod = prod_src();
     for name in ["fn auxiliary_db_paths(", "fn plugin_state_backup_files("] {
         let at = prod.find(name).unwrap_or_else(|| panic!("{name} 不见了"));
         let rest = &prod[at..];
@@ -310,8 +327,7 @@ fn both_backup_scanners_route_through_the_entry_error_counter() {
 /// 没有前因的症状。旧写法都是 `entries.flatten()`。
 #[test]
 fn startup_and_rotation_scans_count_entry_errors() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let prod = prod_src();
     for name in [
         "pub fn migrate_v2(",
         "pub fn sweep_stale_sidecars(",
@@ -344,8 +360,7 @@ fn startup_and_rotation_scans_count_entry_errors() {
 /// 保守留下的非空 WAL，下一轮就会被这次清扫按"空"删掉。
 #[test]
 fn the_sidecar_sweep_uses_the_same_wal_size_ruler() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let prod = prod_src();
     let at = prod
         .find("pub fn sweep_stale_sidecars(")
         .expect("清扫函数找不到了");
@@ -440,8 +455,7 @@ fn a_year_that_vanished_after_listing_is_not_reported_as_nothing_to_back_up() {
 /// 锁住才造得出，无头环境给不出那个形态 ⇒ 这里钉形状，行为那半登记为眼验项。
 #[test]
 fn post_commit_cleanup_does_not_retract_a_committed_archive() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let prod = prod_src();
     let at = prod
         .find("fn archive_year_range(")
         .expect("归档函数找不到了");
@@ -4132,8 +4146,7 @@ fn an_unopenable_year_db_says_so_instead_of_skipping_the_migration() {
 /// 两条计数一起红（生产半边出现 bool 版、三态版少一处）。
 #[test]
 fn the_v2_migration_guard_asks_with_the_three_state_ruler() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let prod = prod_src();
     let code: String = prod
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -4562,8 +4575,7 @@ fn a_missing_source_year_is_said_out_loud_after_the_archive_promise() {
 /// 而把尺子换回 `exists()` 时两条一起红。
 #[test]
 fn the_archive_still_asks_the_source_year_in_three_states() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let prod = prod_src();
     let at = prod
         .find("pub fn archive_stale_years(")
         .expect("归档函数找不到了");
@@ -4732,9 +4744,7 @@ fn the_cleanup_success_line_names_the_boundary_the_unit_and_years() {
 /// 「2026-10-01（含）之前的记录已删除」。
 #[test]
 fn the_receipt_agrees_with_the_delete_operator_it_reports() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-    let prod: String = src[..cut]
+    let prod: String = prod_src()
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
@@ -4850,9 +4860,7 @@ fn a_vanished_aux_db_is_named_as_a_failure() {
 /// 接线腿：aux 循环里的 `!src.exists()` 必须走 `failed.push(note)`，不许 `continue` 折空。
 #[test]
 fn the_aux_backup_branch_pushes_a_failure_instead_of_folding_it_away() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-    let prod = &src[..cut];
+    let prod = prod_src();
     let at = prod
         .find("for (name, stem, src) in aux_paths")
         .expect("附属库备份循环不见了");
