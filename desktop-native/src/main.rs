@@ -26,6 +26,7 @@ use std::time::Duration;
 use ui::render::*;
 use ui::theme::*;
 use ui::views::board::*;
+use ui::views::detail::*;
 use ui::views::placeholder::*;
 use ui::widgets::*;
 
@@ -6709,7 +6710,7 @@ fn draw_settings(
 // ===== 设备详情弹层 =====
 
 /// 对话框与关闭按钮的位置：画图与命中测试共用。
-fn detail_rects(w: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+pub(crate) fn detail_rects(w: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     let dw = 540.0_f32.min(w - 40.0);
     let dh = 420.0_f32.min(h - 40.0);
     let dialog = rect((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
@@ -6809,179 +6810,6 @@ fn kinds_sub(snap: &Snapshot) -> String {
 
 /// 屏上那一格最多念几个缺读的年份，多出来的折成"等 N 年"。
 pub(crate) const GAP_NOTE_YEARS: usize = 3;
-
-fn draw_detail(p: &P<'_>, w: f32, h: f32, d: &DeviceDetail) {
-    // 遮罩：整屏压暗，点击它等于关闭。
-    p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
-    let (dialog, close) = detail_rects(w, h);
-    p.overlay_card(dialog, R_MODAL);
-
-    let x = dialog.left + 20.0;
-    p.text(
-        "设备详情",
-        rect(x, dialog.top + 14.0, 160.0, 22.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-    p.round(close, R_CONTROL, &p.br.header, None);
-    p.text("✕", close, &p.fmt.center_small, &p.br.muted);
-
-    // 弹窗里名字与副行共用同一个宽度：别名可到 24 个汉字，兜底名截到 40 字符，
-    // 而"原名"那一行是把两者拼在一起说的 —— 不夹就越出卡片边、画到那层深色遮罩上。
-    let detail_w = dialog.right - x - 20.0;
-    p.text(
-        &p.clip(&d.name, &p.fmt.body, detail_w),
-        rect(x, dialog.top + 40.0, detail_w, 20.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-
-    let kind = match d.kind.as_str() {
-        "mouse" => "鼠标",
-        "keyboard" => "键盘",
-        "hybrid" => "键鼠",
-        _ => "未知",
-    };
-    let sub = if d.has_alias {
-        format!("{kind} · 原名 {}", d.auto_name)
-    } else {
-        kind.to_string()
-    };
-    p.text(
-        &p.clip(&sub, &p.fmt.caption, detail_w),
-        rect(x, dialog.top + 62.0, detail_w, 18.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-
-    let col2 = x + (dialog.right - dialog.left) * 0.52;
-    let row = |label: &str, value: &str, cx: f32, yy: f32| {
-        // 标签格 76 px、值格吃到弹窗右边减 100 —— 两格只差 6 px，标签一长就压住值。
-        p.text(
-            &p.clip(label, &p.fmt.caption, 76.0),
-            rect(cx, yy, 76.0, 18.0),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-        p.text(
-            &p.clip(value, &p.fmt.body, dialog.right - cx - 100.0),
-            rect(cx + 82.0, yy, dialog.right - cx - 100.0, 18.0),
-            &p.fmt.body,
-            &p.br.fg,
-        );
-    };
-
-    let y0 = dialog.top + 96.0;
-    let step = 26.0;
-    // 分母是 core 在这一趟一起交回的设备侧周期总数（`period_total`），与分子 `period_count`
-    // 同一把尺子 —— 它不是屏上那张卡片用的键鼠总数，两回事（见 `data::Snapshot::device_total`
-    // 头上那句为什么）。
-    let share = share_text(d.period_count, d.period_total);
-    row("今日", &thousands(d.today.max(0) as u64), x, y0);
-    row("近 7 天", &thousands(d.week.max(0) as u64), x, y0 + step);
-    row(
-        "近 30 天",
-        &thousands(d.month.max(0) as u64),
-        x,
-        y0 + step * 2.0,
-    );
-    row("全部", &thousands(d.all.max(0) as u64), x, y0 + step * 3.0);
-
-    row(
-        &period_text(d.period),
-        &thousands(d.period_count.max(0) as u64),
-        col2,
-        y0,
-    );
-    row("占比", &share, col2, y0 + step);
-    row(
-        "排名",
-        &if d.rank > 0 {
-            format!("{} / {}", d.rank, d.device_count)
-        } else {
-            "—".to_string()
-        },
-        col2,
-        y0 + step * 2.0,
-    );
-    row(
-        "同类排名",
-        &if d.kind_rank > 0 {
-            format!("{} / {}", d.kind_rank, d.kind_count)
-        } else {
-            "—".to_string()
-        },
-        col2,
-        y0 + step * 3.0,
-    );
-
-    row(
-        "活跃天数",
-        &format!("{} 天", d.active_days),
-        x,
-        y0 + step * 4.0,
-    );
-    row(
-        "活跃日均",
-        &format!("{:.0}", d.avg_per_active_day),
-        col2,
-        y0 + step * 4.0,
-    );
-    row(
-        "首次使用",
-        if d.first_date.is_empty() {
-            "—"
-        } else {
-            &d.first_date
-        },
-        x,
-        y0 + step * 5.0,
-    );
-    row(
-        "最近使用",
-        if d.last_date.is_empty() {
-            "—"
-        } else {
-            &d.last_date
-        },
-        col2,
-        y0 + step * 5.0,
-    );
-
-    // 。
-    let ty = dialog.bottom - 74.0;
-    p.text(
-        "近 30 天分布",
-        rect(x, ty - 20.0, 160.0, 16.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-    let plot = rect(x, ty, dialog.right - dialog.left - 40.0, 54.0);
-    let max = d.trend.iter().map(|(_, v)| *v).max().unwrap_or(0).max(1) as f32;
-    let n = d.trend.len().max(1);
-    let bw = ((plot_width(plot) - (n as f32 - 1.0) * 2.0) / n as f32).max(1.0);
-    for (i, (_, v)) in d.trend.iter().enumerate() {
-        let hh = (*v as f32 / max) * plot_height(plot);
-        let bx = plot.left + i as f32 * (bw + 2.0);
-        if let Some(b) = p.brush(p.pal.accent) {
-            p.round(rect(bx, plot.bottom - hh, bw, hh), R_MICRO, &b, None);
-        }
-    }
-
-    if !d.unreadable.is_empty() {
-        p.text(
-            &format!("有 {} 项没读上来（数字是下界）", d.unreadable.len()),
-            rect(
-                dialog.left + 120.0,
-                dialog.top + 16.0,
-                dialog.right - dialog.left - 186.0,
-                16.0,
-            ),
-            &p.fmt.caption_right,
-            &p.br.muted,
-        );
-    }
-}
 
 // ===== 一屏内容 =====
 
@@ -11612,9 +11440,9 @@ struct TableGeom {
 /// 以前散着 11 种（1/2/3/4/5/6/7/8/12/14/16），同一个"按钮"在不同页面圆得不一样。
 /// `P::round` 会按矩形短边再夹一刀，所以小元素（8px 圆点、4px 滚动条）照样是圆的。
 pub(crate) const R_CARD: f32 = 14.0;
-const R_MODAL: f32 = 16.0;
-const R_CONTROL: f32 = 8.0;
-const R_MICRO: f32 = 4.0;
+pub(crate) const R_MODAL: f32 = 16.0;
+pub(crate) const R_CONTROL: f32 = 8.0;
+pub(crate) const R_MICRO: f32 = 4.0;
 
 /// 数字列（次数 / 占比）的宽度。七个数字加两个千分位逗号在 11 号字下约 55 px：
 /// 次数 72 留得下，占比「100.0%」约 40 px、52 够。两列原来分别是 96 / 58，
@@ -17915,8 +17743,9 @@ mod settings_type_tests {
             .expect("设置页的绘制入口找不到了");
         let rest = &src[from..];
         let to = from
-            + rest
-                .find("\nfn draw_detail(")
+            + rest[1..]
+                .find("\nfn ")
+                .map(|i| i + 1)
                 .expect("设置页的终点（下一个函数）找不到了");
         let page = &src[from..to];
         for slot in ["settings_h", "row_name", "text12", "text13_em", "center13"] {
@@ -21544,9 +21373,7 @@ mod clip_tests {
     /// 文本：rustfmt 会把长参数列表折行，按行比会把"修复还在、只是被排版拆开"误判成夹取不见了。
     #[test]
     fn four_more_fixed_width_cells_clip_their_own_text() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-        let prod: String = src[..cut]
+        let prod: String = crate::src_scan_util::prod_src()
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
@@ -24967,6 +24794,7 @@ mod src_scan_util {
             include_str!("ui/views/mod.rs"),
             include_str!("ui/views/placeholder.rs"),
             include_str!("ui/views/board.rs"),
+            include_str!("ui/views/detail.rs"),
         ] {
             out.push_str(&f.replace("\r\n", "\n"));
             out.push('\n');
