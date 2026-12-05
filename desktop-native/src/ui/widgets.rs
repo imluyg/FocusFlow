@@ -1,6 +1,10 @@
 //! 通用 UI 绘制/几何助手：O1.1 起从 main.rs 逐步拆出，先搬最底层的 rect/hit。
-use crate::{GAP_NOTE_YEARS, KH_H, KH_W, PV_TABLE_MAX_ROWS, WEEKDAY_VALUE_HEADROOM};
+use crate::{
+    win_buttons, Ctl, ViewState, GAP_NOTE_YEARS, KH_H, KH_W, P, PV_TABLE_MAX_ROWS, R_CONTROL,
+    WEEKDAY_VALUE_HEADROOM, WIN_BTN_H, WIN_BTN_W,
+};
 use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
 
 pub(crate) fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F {
@@ -346,4 +350,79 @@ pub(crate) fn share_text(count: i64, total: i64) -> String {
     }
     let pct = count.max(0) as f32 * 100.0 / total as f32;
     format!("{pct:.1}%")
+}
+
+/// 一格的小提示：全文、贴在那格下面（下面放不下就翻到上面），不越出窗口。
+pub(crate) fn draw_tooltip(p: &P<'_>, w: f32, h: f32, anchor: D2D_RECT_F, text: &str) {
+    let pad = 8.0;
+    let max_w = (w - 32.0).min(460.0);
+    let measured = p.measure(text, &p.fmt.caption).unwrap_or(max_w);
+    let tw = (measured + pad * 2.0).min(max_w);
+    let th = 26.0;
+    let mut x = anchor.left;
+    if x + tw > w - 12.0 {
+        x = (w - 12.0 - tw).max(12.0);
+    }
+    let mut y = anchor.bottom + 4.0;
+    if y + th > h - 12.0 {
+        y = (anchor.top - 4.0 - th).max(12.0);
+    }
+    let r = rect(x, y, tw, th);
+    p.overlay_card(r, R_CONTROL);
+    p.text(
+        &p.clip(text, &p.fmt.caption, tw - pad * 2.0),
+        rect(x + pad, y + 4.0, tw - pad * 2.0, 18.0),
+        &p.fmt.caption,
+        &p.br.fg,
+    );
+}
+
+/// 1px 方框（最大化/还原图标用）。四边各画一条线，比 `DrawRectangle` 更好控粗细。
+pub(crate) fn stroke_rect(p: &P<'_>, r: D2D_RECT_F, b: &ID2D1SolidColorBrush) {
+    p.line(r.left, r.top, r.right, r.top, b, 1.0);
+    p.line(r.left, r.bottom, r.right, r.bottom, b, 1.0);
+    p.line(r.left, r.top, r.left, r.bottom, b, 1.0);
+    p.line(r.right, r.top, r.right, r.bottom, b, 1.0);
+}
+
+/// 右上角三颗窗口按钮：最小化 / 最大化-还原 / 关闭。
+///
+/// 关闭键悬停压主色红（Windows 的约定），另外两颗只叠一层淡色；字形一律用细线，
+/// 与系统标题栏的笔画粗细接近。最大化时第二颗画"还原"（两个错开的方框）。
+pub(crate) fn draw_window_buttons(p: &P<'_>, w: f32, vs: ViewState) {
+    for (i, r) in win_buttons(w).iter().enumerate() {
+        let hot = vs.ctl == Some(Ctl::WinBtn(i as u8));
+        if hot {
+            p.fill(
+                *r,
+                if i == 2 {
+                    &p.br.danger
+                } else {
+                    &p.br.row_hover
+                },
+            );
+        }
+        let ink = if hot && i == 2 {
+            &p.br.white
+        } else {
+            &p.br.muted
+        };
+        let cx = r.left + WIN_BTN_W / 2.0;
+        let cy = r.top + WIN_BTN_H / 2.0;
+        match i {
+            0 => p.line(cx - 5.0, cy, cx + 5.0, cy, ink, 1.0),
+            1 => {
+                if vs.zoomed {
+                    stroke_rect(p, rect(cx - 2.0, cy - 6.0, 8.0, 8.0), ink);
+                    stroke_rect(p, rect(cx - 6.0, cy - 2.0, 8.0, 8.0), ink);
+                } else {
+                    stroke_rect(p, rect(cx - 5.0, cy - 5.0, 10.0, 10.0), ink);
+                }
+            }
+            _ => {
+                p.line(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0, ink, 1.0);
+                p.line(cx + 5.0, cy - 5.0, cx - 5.0, cy + 5.0, ink, 1.0);
+            }
+        }
+    }
 }
