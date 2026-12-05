@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ui::render::*;
 use ui::theme::*;
+use ui::widgets::*;
 
 use focusflow_core::db::queries;
 use focusflow_core::db::queries::DeviceDetail;
@@ -177,19 +178,6 @@ static MAIN_MAXIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// 唤出时补（`ShowWindow(SW_MAXIMIZE)` 会连显示一起做，不能在建窗那一下调）。
 static MAIN_MAXIMIZE_ON_SHOW: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    }
-}
-
-fn hit(r: D2D_RECT_F, x: f32, y: f32) -> bool {
-    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
-}
 
 // ===== 绘制资源 =====
 
