@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ui::render::*;
 use ui::theme::*;
+use ui::views::placeholder::*;
 use ui::widgets::*;
 
 use focusflow_core::db::queries;
@@ -5448,29 +5449,29 @@ impl App {
 }
 
 /// 画布：把 Direct2D 的调用收成几个能读的动词。
-struct P<'a> {
-    rt: &'a ID2D1RenderTarget,
-    br: &'a Brushes,
-    fmt: &'a Formats,
+pub(crate) struct P<'a> {
+    pub(crate) rt: &'a ID2D1RenderTarget,
+    pub(crate) br: &'a Brushes,
+    pub(crate) fmt: &'a Formats,
     /// 当前主题的原始颜色：图表柱/热力块要按强度现调 alpha，画笔里没有这一档。
-    pal: &'a Theme,
+    pub(crate) pal: &'a Theme,
     /// 量文字宽度用（页签下划线跟着文字走，见 `measure_text`）。
-    dw: &'a IDWriteFactory,
+    pub(crate) dw: &'a IDWriteFactory,
 }
 
 impl P<'_> {
-    fn fill(&self, r: D2D_RECT_F, b: &ID2D1SolidColorBrush) {
+    pub(crate) fn fill(&self, r: D2D_RECT_F, b: &ID2D1SolidColorBrush) {
         unsafe {
             self.rt.FillRectangle(&r, b);
         }
     }
 
     /// 现调一支笔（图表柱、热力块要按强度改 alpha）。建失败就当这一块不画，不 panic。
-    fn brush(&self, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
+    pub(crate) fn brush(&self, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
         unsafe { self.rt.CreateSolidColorBrush(&c, None).ok() }
     }
 
-    fn round(
+    pub(crate) fn round(
         &self,
         r: D2D_RECT_F,
         radius: f32,
@@ -5496,7 +5497,7 @@ impl P<'_> {
     }
 
     /// 只描边不填充：多选里"键盘当前在哪一行"要压在勾选底色之上，不能被填充盖住。
-    fn outline(&self, r: D2D_RECT_F, radius: f32, b: &ID2D1SolidColorBrush, width: f32) {
+    pub(crate) fn outline(&self, r: D2D_RECT_F, radius: f32, b: &ID2D1SolidColorBrush, width: f32) {
         let radius = radius
             .min((r.right - r.left).min(r.bottom - r.top) / 2.0)
             .max(0.0);
@@ -5510,7 +5511,15 @@ impl P<'_> {
         }
     }
 
-    fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, b: &ID2D1SolidColorBrush, w: f32) {
+    pub(crate) fn line(
+        &self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        b: &ID2D1SolidColorBrush,
+        w: f32,
+    ) {
         unsafe {
             self.rt.DrawLine(
                 Vector2 { X: x0, Y: y0 },
@@ -5527,7 +5536,7 @@ impl P<'_> {
     ///
     /// **半透明卡片下面不画阴影**：玻璃档卡片 alpha < 1，阴影会从卡片里透出来，
     /// 整张卡看着像蒙了一层灰。深色主题 `shadow.a == 0`，同样不画。
-    fn shadow(&self, r: D2D_RECT_F, radius: f32, strong: bool, dy: f32) {
+    pub(crate) fn shadow(&self, r: D2D_RECT_F, radius: f32, strong: bool, dy: f32) {
         if self.pal.card.a < 0.99 || self.pal.shadow.a <= 0.0 {
             return;
         }
@@ -5549,7 +5558,7 @@ impl P<'_> {
     }
 
     /// 卡片顶边那条 1px 高光：深色/玻璃档没有阴影，靠它把卡片从页面里"抬"起来。
-    fn top_highlight(&self, r: D2D_RECT_F, radius: f32) {
+    pub(crate) fn top_highlight(&self, r: D2D_RECT_F, radius: f32) {
         if self.pal.highlight.a <= 0.0 {
             return;
         }
@@ -5564,7 +5573,7 @@ impl P<'_> {
     }
 
     /// 普通卡片：落影 + 卡底色 + 1px 边框 + 顶部高光。
-    fn card(&self, r: D2D_RECT_F, radius: f32) {
+    pub(crate) fn card(&self, r: D2D_RECT_F, radius: f32) {
         self.shadow(r, radius, false, 1.5);
         self.round(r, radius, &self.br.card, Some(&self.br.border));
         self.top_highlight(r, radius);
@@ -5572,7 +5581,7 @@ impl P<'_> {
 
     /// 浮层（弹窗 / 下拉）：阴影更重、底色用**不透明**的 `modal` —— 玻璃档拿半透明
     /// `card` 当弹窗底，下面的表格字会透上来。
-    fn overlay_card(&self, r: D2D_RECT_F, radius: f32) {
+    pub(crate) fn overlay_card(&self, r: D2D_RECT_F, radius: f32) {
         self.shadow(r, radius, true, 6.0);
         self.round(r, radius, &self.br.modal, Some(&self.br.border));
         self.top_highlight(r, radius);
@@ -5580,19 +5589,19 @@ impl P<'_> {
 
     /// 某串文字在给定档位下的宽度（DIP）。`P::text` 走的是 DrawText，拿不到度量，
     /// 所以单独建一次 layout —— 只在页签下划线那处用，一次重画最多问一次。
-    fn measure(&self, s: &str, f: &IDWriteTextFormat) -> Option<f32> {
+    pub(crate) fn measure(&self, s: &str, f: &IDWriteTextFormat) -> Option<f32> {
         measure_text(self.dw, s, f)
     }
 
     /// 把 `text` 夹到 `rect_w` 这一格真能画下的长度，量的是画它的那档字体 `f` 本身。
     /// 判据与退回档见 [`clip_to_cell`]。
-    fn clip(&self, text: &str, f: &IDWriteTextFormat, rect_w: f32) -> String {
+    pub(crate) fn clip(&self, text: &str, f: &IDWriteTextFormat, rect_w: f32) -> String {
         clip_to_cell(self.dw, text, f, rect_w)
     }
 
     /// 折线下面的淡色面积：一条 2px 线孤零零挂在网格上，图卡看着就是个空框。
     /// 建几何失败就跳过（与 `P::brush` 同一策略：画不出就不画，不 panic）。
-    fn area(&self, pts: &[Vector2], plot: D2D_RECT_F) {
+    pub(crate) fn area(&self, pts: &[Vector2], plot: D2D_RECT_F) {
         if pts.len() < 2 {
             return;
         }
@@ -5629,7 +5638,13 @@ impl P<'_> {
         }
     }
 
-    fn text(&self, s: &str, r: D2D_RECT_F, f: &IDWriteTextFormat, b: &ID2D1SolidColorBrush) {
+    pub(crate) fn text(
+        &self,
+        s: &str,
+        r: D2D_RECT_F,
+        f: &IDWriteTextFormat,
+        b: &ID2D1SolidColorBrush,
+    ) {
         let u: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             self.rt.DrawText(
@@ -7051,7 +7066,7 @@ fn cards_shown(view: usize) -> bool {
     matches!(view, V_KEYS..=V_ANALYTICS)
 }
 
-fn content_top(view: usize) -> f32 {
+pub(crate) fn content_top(view: usize) -> f32 {
     if cards_shown(view) {
         CONTENT_TOP_RANK
     } else {
@@ -11677,23 +11692,6 @@ fn draw_clipboard_stats(
     }
 }
 
-/// 还没接上的页签兜底：页签数越界时会走到这里，所以它必须留在 `match vs.view` 的最后一支。
-fn draw_placeholder(p: &P<'_>, w: f32, h: f32, view: usize) {
-    let m = 16.0;
-    let top = content_top(view);
-    draw_placeholder_card(p, rect(m, top, w - m * 2.0, h - top - m), "待迁移");
-}
-
-fn draw_placeholder_card(p: &P<'_>, r: D2D_RECT_F, text: &str) {
-    p.card(r, R_CARD);
-    p.text(
-        text,
-        rect(r.left, r.top + 120.0, r.right - r.left, 24.0),
-        &p.fmt.center_small,
-        &p.br.muted,
-    );
-}
-
 /// 左表的几何：画图与命中测试共用同一份，避免两处各算一套坐标。
 ///
 /// 数字列一律给**右沿**、按右对齐画：这块 UI 不按矩形裁切（`NO_WRAP` 且不设
@@ -11722,7 +11720,7 @@ struct TableGeom {
 ///
 /// 以前散着 11 种（1/2/3/4/5/6/7/8/12/14/16），同一个"按钮"在不同页面圆得不一样。
 /// `P::round` 会按矩形短边再夹一刀，所以小元素（8px 圆点、4px 滚动条）照样是圆的。
-const R_CARD: f32 = 14.0;
+pub(crate) const R_CARD: f32 = 14.0;
 const R_MODAL: f32 = 16.0;
 const R_CONTROL: f32 = 8.0;
 const R_MICRO: f32 = 4.0;
