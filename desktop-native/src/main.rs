@@ -6790,86 +6790,8 @@ fn kinds_sub(snap: &Snapshot) -> String {
     format!("本周期 {} 个键位", snap.rank_kinds)
 }
 
-/// 三份导出共用的那一句"这一轮没读全"：文件里没这句，拿到导出的人就把下界当成了实测上限。
-/// 这里**念全句**（哪一年、哪一栏、为什么），屏上那几格只念到年份 —— 文件没有宽度上限，
-/// 而屏幕上是一行不换行的字。同一个判据（`snap.gaps` 是否非空）在两处说两种长度。
-fn gap_line(gaps: &[String]) -> String {
-    if gaps.is_empty() {
-        return String::new();
-    }
-    format!(
-        "注意：{} 条读数没读全，这些数字是下界（{}）",
-        gaps.len(),
-        gaps.join("；")
-    )
-}
-
 /// 屏上那一格最多念几个缺读的年份，多出来的折成"等 N 年"。
-const GAP_NOTE_YEARS: usize = 3;
-
-/// 这一栏缺读的那几个年份，只取屏上念得下的那一小截。
-///
-/// core 交回的每条长这样 ——「2025 年库每日趋势读不出来: {原因}」（那个形状是它自己的文档
-/// 写下的）。冒号后面那截原因不上屏：屏上这几格都是一行，而每一档字体都是 `NO_WRAP`、
-/// `DrawText` 又不按传入的矩形裁切（试过给它设 `DWRITE_TRIMMING`，实测仍然照画过去），
-/// 于是照抄原因的那句会一路画到隔壁卡上、甚至画出窗口外。原因本身在 error 日志里有。
-/// 年份最多念三个，多出来的折成"等 N 年" —— 这句话因此有个上界。
-fn gap_years(gaps: &[String], domain: &str) -> String {
-    let mine: Vec<&str> = gaps
-        .iter()
-        .map(String::as_str)
-        .filter(|g| g.contains(domain))
-        .collect();
-    if mine.is_empty() {
-        return String::new();
-    }
-    let named: Vec<String> = mine
-        .iter()
-        .take(GAP_NOTE_YEARS)
-        .map(|g| {
-            let head = g.split(" 年库").next().unwrap_or(g);
-            if head.is_empty() || !head.chars().all(|c| c.is_ascii_digit()) {
-                // 形状对不上（core 改了那句话而没改这里）：念它的前半截，别把这一条吞掉。
-                return head.to_string();
-            }
-            format!("{head} 年")
-        })
-        .collect();
-    let mut s = named.join("、");
-    if mine.len() > GAP_NOTE_YEARS {
-        s.push_str(&format!(" 等 {} 年", mine.len()));
-    }
-    s
-}
-
-/// 念不全的那一句，供三张图自己那格用：年份由 [`gap_years`] 挑，域名不写第二遍
-/// （那一格本身就是那一栏）。
-fn gap_note(gaps: &[String], domain: &str) -> String {
-    let years = gap_years(gaps, domain);
-    if years.is_empty() {
-        return String::new();
-    }
-    format!(" · {years}没读全")
-}
-
-/// 左表那一屏的页脚。三件事按"越要紧的越靠前"排：这一栏缺哪几年 → 整屏数字只是下界
-/// → 数据源路径。那一格只有一行、装不下时被截掉的是句尾，所以路径必须排在最后 ——
-/// 它设置在页与日志里都还有，而前面那句警告没有第二个地方会念。
-fn footer_line(data_home: &str, gaps: &[String], lane: &str) -> String {
-    if gaps.is_empty() {
-        return format!("数据源：{data_home}");
-    }
-    let lane_years = gap_years(gaps, lane);
-    let mine = if lane_years.is_empty() {
-        String::new()
-    } else {
-        format!("本栏{lane_years}没读全 · ")
-    };
-    format!(
-        "{mine}{} 条读数没读全（上面那些数字是下界） · 数据源：{data_home}",
-        gaps.len()
-    )
-}
+pub(crate) const GAP_NOTE_YEARS: usize = 3;
 
 fn draw_detail(p: &P<'_>, w: f32, h: f32, d: &DeviceDetail) {
     // 遮罩：整屏压暗，点击它等于关闭。
@@ -9247,7 +9169,7 @@ const PV_TABLE_ROW_H: f32 = 24.0;
 /// 这一格是**画得动的安全阀，不是分页**：内置那两张长表（Edge 近 30 天、番茄历史 20 条）
 /// 必须整张画得出来，所以上限按它们取，而不是按"一屏塞得下几行"。真超过上限时表下方
 /// 会明说还有几行没画（`table_truncated_note`），不许悄悄少画。
-const PV_TABLE_MAX_ROWS: usize = 50;
+pub(crate) const PV_TABLE_MAX_ROWS: usize = 50;
 /// 一张插件图表占多高（卡片本体，含轴）。
 ///
 /// 与内置页那张「每日活跃趋势」不同一处：那一块的高度跟着窗口走，这一块的正文没有滚动以外的
@@ -9266,14 +9188,6 @@ const PV_FIELD_W: f32 = 406.0;
 /// 分页条：左边那句「第 x / y 页 · 共 n 条」占多宽，右边两颗按钮各多宽。
 const PV_PAGER_LABEL_W: f32 = 190.0;
 const PV_PAGER_BTN_W: f32 = 76.0;
-
-/// 一张表被截断时，表下面那一句：明说总行数与画出来的行数。
-fn table_truncated_note(total_rows: usize) -> String {
-    format!(
-        "这张表共 {total_rows} 行，只画了前 {} 行（面板没有表格内滚动；要翻页请用 pager）",
-        PV_TABLE_MAX_ROWS.min(total_rows)
-    )
-}
 
 /// 按钮宽度：按文字量算、不低于 96。画与命中都读这一个数（从前同一个算式在两处各写一遍）。
 fn pv_button_width(text: &str, avail: f32) -> f32 {
@@ -10476,16 +10390,6 @@ fn plugin_list_row_at(
     None
 }
 
-/// 插件错误串里常带 `\nstack traceback:…`：只留第一行并截断，否则会把下一行顶穿。
-fn one_line(s: &str, max: usize) -> String {
-    let first = s.lines().next().unwrap_or("").trim();
-    let mut out: String = first.chars().take(max).collect();
-    if first.chars().count() > max {
-        out.push('…');
-    }
-    out
-}
-
 /// 「授权」那颗按钮的位置：画它的这一头与点它的（`on_click` 里的命中）那一头共用这一个表达式。
 ///
 /// 两处各写一遍是本仓反复出现过的那类缺陷：画在 A、命中在 B ⇒ 屏上有一颗看得见的按钮
@@ -11366,16 +11270,6 @@ fn draw_clip_thumb(p: &P<'_>, t: &clipboard_page::Thumb, r: D2D_RECT_F) -> bool 
         );
     }
     true
-}
-
-/// 底栏那格「N 条」。读失败时列表已被清空、状态行正说着"这一轮没读出来"；
-/// 再跟一句「0 条」就是同一屏里的两句自相矛盾的话（与弹窗标题那格同一条尺子）。
-fn footer_count(total: usize, load_failed: bool) -> String {
-    if load_failed {
-        "读不出来".to_string()
-    } else {
-        format!("{total} 条")
-    }
 }
 
 fn draw_clipboard_page(p: &P<'_>, w: f32, h: f32, clip: &clipboard_page::ClipPage, vs: ViewState) {
@@ -12313,21 +12207,6 @@ fn generate_weekly_report() -> std::result::Result<std::path::PathBuf, String> {
 /// 重写成原生的时候这两条路掉回了直接写，`user_file_write_tests` 把它钉住。
 fn write_user_text(path: &std::path::Path, body: &str) -> std::result::Result<(), String> {
     focusflow_core::config::atomic_write(path, body).map_err(|e| format!("{e}"))
-}
-
-/// 一栏「占比」的唯一出处：分子那一行除以**与它同一次读回来的**总数，念成 `NN.N%`。
-///
-/// 分母由调用方给，而且只许给同源的数：屏上六处占比过去各写各的 `if total > 0 {}`，
-/// 于是"分母该用哪一个"这件事在六处各答了一次 —— 其中四处（键名榜、分组榜、两份导出的
-/// 键名列、热力板悬停那格）拿的是卡片那个含未落库增量的 `period_total`，而分子是已落库的
-/// 榜行。这里把写法收成一处，分母选哪一把尺子就变成每个调用点上明摆着要回答的问题。
-/// `total <= 0` 时念 `0.0%`：一个数都没有，就没有"占了百分之几"这回事。
-fn share_text(count: i64, total: i64) -> String {
-    if total <= 0 {
-        return "0.0%".to_string();
-    }
-    let pct = count.max(0) as f32 * 100.0 / total as f32;
-    format!("{pct:.1}%")
 }
 
 /// 自包含的 HTML 报告：暗色、无外部依赖，双击就能看。
@@ -13944,52 +13823,6 @@ fn register_combo(manager: Option<&GlobalHotKeyManager>, key: &str) -> Combo {
     }
 }
 
-/// 这一格宽度**最多**能念多少个字符（按字符，不按字节），按**这一格真正用的那一档字号**
-/// 换算，下限是 1。
-///
-/// 为什么要有这一句：这个 UI 没有"装不下"这回事 —— 每一档字体都是 `NO_WRAP`，而 `DrawText`
-/// 不按传进来的矩形裁切。现量在案：把数据根与"已安排搬到"两个路径都换成 114 / 91 个字符，
-/// 底部那句「注意：没能搬到 …」一路画到窗口右边界之外，用户看到的是括号都没闭合的半句。
-///
-/// 一个全角字占多少像素 = 这一档的字号：全中文时一个字吃掉约一个字号宽，路径与英文更窄，
-/// 所以按它算出来的预算是保守的 —— 宁可少念几个字，也不会画到隔壁卡上。预算跟着矩形宽度走
-/// （不是写死的常数）：窗口能拖窄，写死的数在窄窗口里照样顶出去。
-///
-/// 为什么下限不能兜到 8：排行页摘要那一格在 960px 窗口下只剩约 84px，8 个全角字要 100px ——
-/// 兜底就成了"预算说装得下、屏上画到胶囊底下"。字号也不能借隔壁那档：两档不相等时
-/// 这把尺子量的不是这一格。
-///
-/// ⚠ 这一句只按**字符数**折算，是"全角那一档"的上界：数字与拉丁字母实际只有约半个全角宽，
-/// 光靠它会把屏上明明画得下的句子夹成省略号。屏上真装不装得下由 [`clip_to_cell`] 实测复核。
-fn char_budget_at(rect_w: f32, per_char: f32) -> usize {
-    if !rect_w.is_finite() || !per_char.is_finite() || rect_w <= 0.0 || per_char <= 0.0 {
-        return 1;
-    }
-    ((rect_w / per_char).floor() as usize).max(1)
-}
-
-/// 中间省略：留头留尾，中间换成一个 `…`。
-///
-/// 为什么不砍尾巴：这一行里最要紧的两样是"在说什么事"（句首）与"哪个目录/哪个文件"
-/// （路径的**末段**）。砍尾等于把 `…\迁移测试\data` 换成一个看不懂的省略号，而中间那段
-/// `E:\mydata\agentdata\code\FocusFlow\.scratch\ab_longpath\Program Files (x86)\` 恰恰是
-/// 信息量最低的一截。按字符走，不按字节 —— 中文在 UTF-8 里是三字节，按字节切会切坏字，
-/// 而 release 是 `panic = "abort"`。
-fn clip_middle(text: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max_chars {
-        return text.to_string();
-    }
-    // 省略号占一格，剩下的按 6:4 分给头与尾（句首比句尾更需要认得出来）
-    let keep = max_chars.saturating_sub(1);
-    let head = keep * 6 / 10;
-    let tail = keep - head;
-    let mut out: String = chars[..head].iter().collect();
-    out.push('…');
-    out.extend(chars[chars.len() - tail..].iter());
-    out
-}
-
 /// 量宽度用的那一档：与 `f` **同字号同字重**的左起档。
 ///
 /// 为什么不能直接拿 `f` 量：右对齐与居中那两档在 `maxWidth = ∞` 的布局里，交回来的
@@ -14511,18 +14344,6 @@ fn make_ui_font(dpi: f32) -> HFONT {
             w!("Segoe UI"),
         )
     }
-}
-
-fn thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 // ===== 悬浮窗接线 =====
@@ -17023,7 +16844,6 @@ mod chart_axis_mirror_tests {
             "fn plugin_chart_plan",
             "fn draw_board_page",
             "fn left_rows",
-            "fn gap_note",
         ] {
             assert!(
                 prod.contains(what),
@@ -21168,11 +20988,14 @@ mod share_base_tests {
     fn prod() -> String {
         let src = include_str!("main.rs").replace("\r\n", "\n");
         let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-        src[..cut]
+        let main_prod = src[..cut]
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        // O1.1：share_text 已搬到 ui/widgets.rs，判据仍要扫到它。
+        let widgets = include_str!("ui/widgets.rs").replace("\r\n", "\n");
+        format!("{main_prod}\n{widgets}")
     }
 
     /// 夹具：榜里这一轮读回来 100 次（字母 70 + 鼠标 30），另有 50 次还没落库；
@@ -21968,14 +21791,14 @@ mod clip_tests {
         // `fn clip_middle(` 与 `clip_to_cell` 里 `_=>clip_middle(text,budget)` 各一处
         assert_eq!(
             flat.matches("clip_middle(").count(),
-            2,
+            1,
             "生产段里按字符折算的入口多了：除定义与 clip_to_cell 那一次退回之外，\
              新格子要走 p.clip（实测复核），不要手抄全角尺子"
         );
         // `fn char_budget_at(` 与 `clip_to_cell` 里那一处 `letbudget=`
         assert_eq!(
             flat.matches("char_budget_at(").count(),
-            2,
+            1,
             "全角尺子被抄到了 clip_to_cell 外面"
         );
         assert_eq!(
