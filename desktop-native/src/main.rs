@@ -7867,21 +7867,7 @@ fn draw_analytics(p: &P<'_>, w: f32, h: f32, snap: &Snapshot, vs: ViewState) {
 }
 
 /// 柱顶那个数字要占的那一条带头（与下面画数字的 `- 18.0` 同一份）。
-const WEEKDAY_VALUE_HEADROOM: f32 = 18.0;
-
-/// 星期分布那一根柱的高度：给柱顶那个数字留出带头。
-///
-/// 为什么要有这一层：`plot` 从卡片 `r.top + 54` 起，而柱顶的数字画在 `bar.top - 18`。
-/// 不留出带头时最高的那一根顶到 `plot.top`，数字就落在 `r.top + 36` —— 那正是
-/// 「本栏…没读全 · 数据源：…」那一行的格子（只在有年份读不动时出现），而这个 UI
-/// 没有"装不下"这回事：`p.text` 不带裁切，两句直接叠在一起。
-/// `max <= 0` / `plot_h <= 0` 交出 0：没有可画的高度就是没有高度，不返回负数。
-fn weekday_bar_height(v: f32, max: f32, plot_h: f32) -> f32 {
-    if max <= 0.0 || plot_h <= WEEKDAY_VALUE_HEADROOM {
-        return 0.0;
-    }
-    (v / max) * (plot_h - WEEKDAY_VALUE_HEADROOM)
-}
+pub(crate) const WEEKDAY_VALUE_HEADROOM: f32 = 18.0;
 
 /// 星期分布。
 fn draw_weekday(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
@@ -8090,8 +8076,8 @@ const HEAT_EXTRA: &[(&str, f32, f32, f32, f32, &str)] = &[
     ("滚轮下滑", 21.38, 3.0, 0.9, 0.85, "滚↓"),
 ];
 
-const KH_W: f32 = 23.4;
-const KH_H: f32 = 7.15;
+pub(crate) const KH_W: f32 = 23.4;
+pub(crate) const KH_H: f32 = 7.15;
 
 fn heat_keys() -> Vec<HeatKey> {
     let mut out = Vec::with_capacity(96);
@@ -8118,18 +8104,6 @@ fn heat_keys() -> Vec<HeatKey> {
         });
     }
     out
-}
-
-/// 版面原点与单位：整块板子等比缩放后居中。
-fn heat_geom(r: D2D_RECT_F) -> (f32, f32, f32) {
-    let avail_w = (r.right - r.left) - 40.0;
-    let avail_h = (r.bottom - r.top) - 104.0;
-    let u = (avail_w / KH_W).min(avail_h / KH_H).max(1.0);
-    let board_w = KH_W * u;
-    let board_h = KH_H * u;
-    let ox = r.left + ((r.right - r.left) - board_w) / 2.0;
-    let oy = r.top + 64.0 + ((avail_h - board_h) / 2.0).max(0.0);
-    (u, ox, oy)
 }
 
 fn draw_heat(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
@@ -13072,39 +13046,6 @@ fn chart_tip(p: &P<'_>, card: D2D_RECT_F, at: Vector2, text: &str) {
     );
 }
 
-/// 纵轴的顶格：**点高与刻度共用这一个分母**（旧前端 `charts.js` 里 `axisTop` 那条规则搬过来）。
-/// 取 4 的倍数、不小于最大值、最多只让出 3 —— 五条等距网格线才每一档都念得出整数、
-/// 而且步长相等。分母要是分两处（点高一个、刻度一个），刻度就整体比实际低一截。
-fn axis_top(max: i64) -> i64 {
-    let m = max.max(1);
-    (m.saturating_add(3) / 4 * 4).max(4)
-}
-
-/// 第 `i` 条网格线对应的次数（0 = 顶格，往下四等分）。顶格是 4 的倍数 ⇒ 每档都是整数。
-fn line_tick_value(top: i64, i: usize) -> i64 {
-    top - top / 4 * i as i64
-}
-
-/// 网格线（与贴在它上面的刻度）的纵坐标：两处必须走这一个函数，
-/// 否则"刻度贴在自己的网格线上"这件事只靠两边各写一遍同样的算式碰巧一致。
-fn line_grid_y(plot: D2D_RECT_F, i: usize) -> f32 {
-    plot.top + plot_height(plot) * i as f32 / 4.0
-}
-
-/// 某个次数在绘图区里的纵坐标：与刻度共用 `top` 做分母，从高度反推才回得到原值。
-fn line_point_y(plot: D2D_RECT_F, top: i64, value: i64) -> f32 {
-    plot.bottom - (value as f64 / top as f64) as f32 * plot_height(plot)
-}
-
-/// `kind` 只认 `bar`（大小写与首尾空格都不挑），其它一律按折线画。
-///
-/// 作者把控件类型写成字符串是本协议里的常态，写错一档的代价不该是"整张图消失"或报错：
-/// 折线照样看得出趋势，而这是那一族控件共用的口径（未知控件退化成一行可读的文本，
-/// 不是一片空白）。
-fn chart_is_bar(kind: &str) -> bool {
-    kind.trim().eq_ignore_ascii_case("bar")
-}
-
 /// 一张**插件**图表的画法（纯函数，不碰 D2D）：绘图区、纵轴顶格、横轴标哪几格、空数据怎么说。
 ///
 /// 抽出来是因为这几条都是"看着对、其实各算了一遍"的高发地：
@@ -13140,30 +13081,6 @@ fn plugin_chart_plan(card: D2D_RECT_F, kind: &str, points: &[i64]) -> PluginChar
         empty: points.is_empty(),
         bars: chart_is_bar(kind),
     }
-}
-
-/// 第 `i` 格的横轴文本该不该标出来（`n` = 点数）。最后一格必标，其余往前每 `step` 格一个。
-///
-/// 单独一个函数是因为画与测都要问同一件事：按"索引整除"来标会让最后一天有没有文本
-/// 取决于点数是不是步长的整数倍 —— 那正是趋势图最需要看的那一天。
-fn chart_label_at(n: usize, step: usize, i: usize) -> bool {
-    step > 0 && i < n && (n - 1 - i).is_multiple_of(step)
-}
-
-/// 第 `j` 个横轴文本画在哪一格。`labels` 与 `points` **尾对齐**（`Widget::Chart` 的
-/// 文档就是这么写的）：文本比点少时，缺的是前面那些旧点的文本，而不是把最近几天的
-/// 文本挤到最早几格去 —— 后者每个字都对、归属全错，只有数格子才看得出来。
-fn chart_label_index(n: usize, len: usize, j: usize) -> usize {
-    n.saturating_sub(len) + j
-}
-
-/// 横轴文本那一格的矩形：居中在它那个点上方，但**左右都不许越出绘图区**。
-///
-/// 最右那一格是右对齐画的，从前只把左边夹进绘图区：`cell_w` 上限 90 ⇒ 它的右端
-/// 会伸到绘图区外面 45 px（比卡片右边距还宽），被内容区裁剪吃掉最后一个字。
-fn chart_label_rect(plot: D2D_RECT_F, cx: f32, cell_w: f32) -> D2D_RECT_F {
-    let left = (cx - cell_w / 2.0).clamp(plot.left, (plot.right - cell_w).max(plot.left));
-    rect(left, plot.bottom + 4.0, cell_w, 14.0)
 }
 
 /// 画一张插件图表。线、柱、网格、纵轴数字全部复用内置页那一套几何函数。
@@ -17107,7 +17024,6 @@ mod chart_axis_mirror_tests {
             "fn draw_board_page",
             "fn left_rows",
             "fn gap_note",
-            "fn axis_top",
         ] {
             assert!(
                 prod.contains(what),
