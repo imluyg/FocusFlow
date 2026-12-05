@@ -1,0 +1,370 @@
+use super::*;
+
+/// 开始还不满一秒就停：不该留下一条"完成了一个番茄"的记录。
+///
+/// `build_session` 原先把 0 秒垫成 `(planned - remaining).max(1)`，于是
+/// actual_seconds=1 → 落库计数那一步的 `>= 1` 判定通过 → `work_finished` +1，
+/// `today_summary` 也把它算成一个番茄：手一抖点了开始又点停止，今天就多一个番茄。
+#[test]
+fn stopping_before_the_first_tick_records_nothing() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_zero");
+    init_db().ok();
+
+    let t = PomodoroTimer::new();
+    t.start_work().expect("计时线程应可用");
+    t.stop();
+    t.shutdown();
+
+    assert_eq!(
+        today_summary(),
+        (0, 0, 0, String::new()),
+        "不到一秒的番茄不该被记成今天完成了一个"
+    );
+    assert!(get_recent_sessions(10).0.is_empty(), "不该落进历史记录");
+    assert_eq!(t.get_state_info()["work_finished"], 0, "不该算完成一个番茄");
+}
+
+/// 计时线程没起来时，开始工作/休息必须报错，不能把状态改成"计时中"。
+///
+/// `new()` 原先用 `.map_err(日志).ok()` 吞掉 spawn 失败，实例照样被缓存：
+/// 点开始后状态变成 work、倒计时却永远停在 25:00，而 `record_key` 照常累加；
+/// 用户停止时 `elapsed` 还是 0，`take_current` 直接丢掉这一段 —— 一场空，且零提示。
+#[test]
+fn starting_without_a_tick_thread_is_refused_not_faked() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_no_tick");
+    init_db().ok();
+
+    let t = PomodoroTimer::without_tick_thread();
+    let err = t.start_work().expect_err("没有计时线程必须拒绝开始工作");
+    assert!(
+        err.contains("计时线程"),
+        "错误要说清是计时线程的问题: {err}"
+    );
+    assert_eq!(t.get_state(), STATE_IDLE, "拒绝之后不许停在 work 状态");
+    assert_eq!(
+        t.get_state_info()["remaining"],
+        0,
+        "不许留下一个冻住的倒计时"
+    );
+
+    let err = t.start_break().expect_err("没有计时线程必须拒绝开始休息");
+    assert!(err.contains("计时线程"));
+    assert_eq!(t.get_state(), STATE_IDLE);
+
+    // 反向腿：同一条闸不能把活着的计时器也拒掉（上面的用例都依赖它放行）。
+    let live = PomodoroTimer::new();
+    live.start_work().expect("线程活着时必须允许开始");
+    assert_eq!(live.get_state(), STATE_WORK);
+    live.shutdown();
+}
+
+/// 插件递进来的批次增量不可信（Lua i64 可以是 `i64::MAX`）：累加要饱和，
+/// 不能绕成负数 —— 那个数会落进会话记录并加进「今日键鼠」。
+#[test]
+fn a_plugin_batch_cannot_wrap_the_key_count_negative() {
+    let t = PomodoroTimer {
+        state: Arc::new(Mutex::new(TimerState {
+            state: STATE_WORK.to_string(),
+            ..Default::default()
+        })),
+        stop: Arc::new(AtomicBool::new(false)),
+        tick_alive: Arc::new(AtomicBool::new(false)),
+        spawn_lock: Mutex::new(()),
+    };
+    t.record_key("A", i64::MAX);
+    t.record_key("A", 5);
+    assert_eq!(
+        t.state.lock().unwrap_or_else(|e| e.into_inner()).key_count,
+        i64::MAX,
+        "饱和相加不许把计数翻到负轴"
+    );
+}
+
+/// 锁中毒之后计时必须继续按秒推进。
+///
+/// `tick_once` 原先是全文件唯一写成 `match state.lock() { Err(_) => continue }` 的
+/// 取锁处，而 std 的中毒是**永久**的：一次持锁 panic 之后计时线程从此每轮空转 ——
+/// 倒计时卡住、永不落库、零日志，其余取锁处照常工作，界面上只剩"番茄钟不动了"。
+#[test]
+fn tick_advances_after_the_state_lock_is_poisoned() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_poison");
+    init_db().ok();
+
+    let state = Mutex::new(TimerState {
+        state: STATE_WORK.to_string(),
+        planned: 30 * 60,
+        remaining: 30 * 60,
+        ..Default::default()
+    });
+    // 夹具：持锁时 panic，把 Mutex 打成中毒（之后每次 lock() 都返回 Err）
+    let panicked = std::panic::catch_unwind(|| {
+        let _g = state.lock().unwrap();
+        panic!("用例制造的中锁 panic");
+    });
+    assert!(
+        panicked.is_err() && state.is_poisoned(),
+        "夹具没造出中毒状态，后面的断言就没有意义"
+    );
+
+    for _ in 1..=3 {
+        tick_once(&state, 1, Local::now());
+    }
+    let remaining = state.lock().unwrap_or_else(|e| e.into_inner()).remaining;
+    assert_eq!(
+        remaining,
+        30 * 60 - 3,
+        "锁中毒后倒计时仍要按秒推进（旧写法会永久停在 1800）"
+    );
+}
+
+/// 落库失败的那一段不算「今日完成」。
+///
+/// 原来 `take_current` 在锁内先 `work_finished += 1`，再由调用方写库，写库失败只留
+/// 一句 `tracing::error!`：内存计数与库里的行数从此永久分叉 —— 卡片上 4 个、库里
+/// 3 行，重启后按库行数读数就无声缩水。现在两边同轨：库里有这一行才算一个。
+#[test]
+fn save_failure_does_not_credit_a_pomodoro() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_savefail");
+    init_db().ok();
+    // 把会话表打掉：open_local 仍建得起库，INSERT 必失败 —— 这就是"写库失败"的形状
+    {
+        let conn = open_local().unwrap();
+        conn.execute("DROP TABLE pomodoro_sessions", []).unwrap();
+    }
+
+    let t = PomodoroTimer::new();
+    t.start_work().expect("计时线程应可用");
+    // 真的推进 5 秒：零秒会话在 take_current 里就被拦掉，绕不开要验的这条路径
+    tick_once(&t.state, 5, Local::now());
+    t.stop();
+    t.shutdown();
+
+    assert_eq!(
+        t.get_state_info()["work_finished"],
+        0,
+        "没落进库的一段不该算完成一个番茄"
+    );
+}
+
+/// 反面对照：保证上一条不是"根本没走到落库"造成的假红 —— 表在、落库成功时，
+/// 同一条路径必须正好计出一个番茄、库里正好一行。
+#[test]
+fn saved_session_credits_one_pomodoro() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_saveok");
+    init_db().ok();
+
+    let t = PomodoroTimer::new();
+    t.start_work().expect("计时线程应可用");
+    tick_once(&t.state, 5, Local::now());
+    t.stop();
+    t.shutdown();
+
+    assert_eq!(
+        t.get_state_info()["work_finished"],
+        1,
+        "落库成功要计一个番茄"
+    );
+    assert_eq!(get_recent_sessions(10).0.len(), 1, "库里要留下那一行");
+}
+
+/// 读会话必须按**列名**问，不能拿 `SELECT *` 的下标去猜。
+///
+/// 两条查询原先都写 `SELECT *` 再 `row.get(0..7)`：下标对的是**建表时的列序**，
+/// 而这个库可能是 Python 时代那张（那一版把 key_count 放在 actual_seconds 之前完全
+/// 说得通）。列序一不同，"计划时长/实际时长/按键数"三个数就整体错位 —— 面板照样
+/// 出数字，只是每个都是别的字段；如果那张表少一列，则是每一行都转换失败，
+/// `flatten()` 把它们全丢掉，看上去"今天没做过番茄"。
+#[test]
+fn sessions_are_read_by_name_not_by_column_position() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_legacy_order");
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    {
+        let conn = open_local().unwrap();
+        // 旧形态：列名一样、顺序不同（key_count 夹在 planned 之前）
+        conn.execute_batch(
+            "CREATE TABLE pomodoro_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                key_count INTEGER NOT NULL DEFAULT 0,
+                planned_seconds INTEGER NOT NULL,
+                actual_seconds INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pomodoro_sessions
+             (type, start_time, end_time, key_count, planned_seconds, actual_seconds, created_at)
+             VALUES ('work', ?1, ?2, 42, 1500, 900, ?2)",
+            rusqlite::params![format!("{today} 09:00:00"), format!("{today} 09:25:00")],
+        )
+        .unwrap();
+    }
+
+    for (got, gap) in [get_sessions_by_date(&today, 100), get_recent_sessions(10)] {
+        assert!(gap.is_empty(), "两条读路都该答得上来，实得: {gap}");
+        let s = got
+            .first()
+            .expect("旧形态那张表的行必须读得出来，不能变成「今天没做过番茄」");
+        let mut wrong: Vec<String> = Vec::new();
+        if s.rtype != "work" {
+            wrong.push(format!("type 读成 {:?}", s.rtype));
+        }
+        if s.planned_seconds != 1500 {
+            wrong.push(format!("planned_seconds 读成 {}", s.planned_seconds));
+        }
+        if s.actual_seconds != 900 {
+            wrong.push(format!("actual_seconds 读成 {}", s.actual_seconds));
+        }
+        if s.key_count != 42 {
+            wrong.push(format!("key_count 读成 {}", s.key_count));
+        }
+        assert!(wrong.is_empty(), "按位置猜列，实得: {}", wrong.join("、"));
+    }
+
+    // 今日汇总吃的是同一条读路：错位的三个数会直接变成卡片上的键数与时长
+    let (count, keys, secs, sum_gap) = today_summary();
+    assert!(
+        sum_gap.is_empty(),
+        "读得出来的日子不该带「没读全」那句：{sum_gap}"
+    );
+    assert!(
+        count == 1 && keys == 42 && secs == 900,
+        "今日汇总要按字段本来的意思算，实得 count={count} keys={keys} secs={secs}"
+    );
+}
+
+/// 接线守卫：两条读路都得走那份列清单，且不许再把行"折叠"掉。
+///
+/// 上面那条用例钉的是读出来的值；它盯不到有人把 SQL 改回 `SELECT *`（只要列序
+/// 恰好对上，用例照样绿），也盯不到"少一行没人说"（少的那一行本来就是被 `flatten()`
+/// 静默吞掉的形状）。所以这两半各钉一条字面判据。
+#[test]
+fn the_session_reads_name_their_columns_and_count_their_losses() {
+    let src = include_str!("mod.rs").replace("\r\n", "\n");
+    let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
+    let prod = src[..cut]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut wrong: Vec<String> = Vec::new();
+    if prod.contains("SELECT * FROM pomodoro_sessions") {
+        wrong.push("又有查询用 SELECT * 猜列的位置".to_string());
+    }
+    let n = prod.matches("SELECT {SESSION_COLS}").count();
+    if n != 2 {
+        wrong.push(format!("两条读路必须都用那份列清单，实得 {n} 处"));
+    }
+    if prod.contains("rows.flatten()") {
+        wrong.push("行又被 flatten() 静默吞掉了（少几行没人知道）".to_string());
+    }
+    for (needle, what) in [
+        (
+            "report_dropped(date_str, dropped, why.as_deref())",
+            "按日期那条读路",
+        ),
+        (
+            "report_dropped(\"最近\", dropped, why.as_deref())",
+            "最近会话那条读路",
+        ),
+    ] {
+        if !prod.contains(needle) {
+            wrong.push(format!(
+                "{what}没把「少读了几行」说出来（needle 对不上＝被改写了）"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "读路守卫红:\n{}", wrong.join("\n"));
+}
+
+/// 一天最后一秒里开始的会话必须查得到。
+///
+/// 上界原先写成 `start_time < '<date> 23:59:59'`，把 23:59:59 这一秒整个排除在外。
+#[test]
+fn last_second_of_the_day_is_included() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_edge");
+    init_db().ok();
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    save_session(&Session {
+        id: 0,
+        rtype: "work".into(),
+        start_time: format!("{today} 23:59:59"),
+        end_time: format!("{today} 23:59:59"),
+        planned_seconds: 1500,
+        actual_seconds: 1,
+        key_count: 3,
+        created_at: format!("{today} 23:59:59"),
+    })
+    .unwrap();
+
+    let (got, gap) = get_sessions_by_date(&today, 100);
+    assert!(gap.is_empty(), "这一天读得出来，实得: {gap}");
+    assert_eq!(got.len(), 1, "23:59:59 开始的会话被查询边界吃掉了");
+}
+
+/// 库读不动时交回的是"没读到"，不是干干净净的一串 0。
+///
+/// 病状：`get_recent_sessions` / `get_sessions_by_date` / `today_summary` 三种失败
+/// （库被别的进程握着、表读不出来、若干行读不动）从前一律只回空值 ⇒ 面板照那两个 0 念
+/// 「今日完成 0 个 / 今日键鼠 0」和一张空的「历史记录（最近 20 条）」，与真的一天没做过
+/// 长得一模一样，而用户会照着它决定要不要重来一段。日志那句"打不开"要开着
+/// `[gui] trace_log` 才看得见（默认关）。
+///
+/// 夹具是本仓那一族的常用造法：把库的位置换成**同名目录** ⇒ `Connection::open` 必然失败。
+/// 四条腿：库好时原因必须是空串（写成"总在"就红）；换成目录后交回的原因要点名"打不开"；
+/// 三个数照旧是 0（这一条不改，改的是"只有 0 没有话"）；且不许凭空造出读出来的行。
+#[test]
+fn an_unreadable_pomodoro_db_is_reported_instead_of_becoming_zero() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("pomo_unreadable");
+    init_db().expect("番茄钟库该能建起来");
+    let path = db_path();
+
+    let (_, gap) = get_recent_sessions(10);
+    assert!(gap.is_empty(), "库好好的时候不该有「没读全」那句：{gap}");
+    let (_, _, _, sum_gap) = today_summary();
+    assert!(sum_gap.is_empty(), "同上，今日汇总那一问: {sum_gap}");
+
+    // 先放掉本线程池里那份句柄：Windows 上句柄还握着的时候，删除与同名占位都会失败
+    crate::db::connection::clear_aux_cache();
+    std::fs::remove_file(&path).expect("先撤掉真库");
+    std::fs::create_dir_all(&path).expect("在同一位置摆一个目录");
+
+    let (rows, gap) = get_recent_sessions(10);
+    assert!(rows.is_empty(), "读不出来时不许凭空造出行: {rows:?}");
+    assert!(
+        gap.contains("打不开") && !gap.contains("没做过"),
+        "要说清是读不出来，而不是替用户下结论：{gap}"
+    );
+
+    let (count, keys, secs, sum_gap) = today_summary();
+    assert_eq!(
+        (count, keys, secs),
+        (0, 0, 0),
+        "三个数照旧（这一笔改的是「只有数、没有话」）"
+    );
+    assert!(
+        sum_gap.contains("打不开"),
+        "今日汇总必须同时交出「为什么没读到」，否则屏上那两个 0 就是假话: {sum_gap}"
+    );
+
+    std::fs::remove_dir_all(&path).expect("清掉夹具目录");
+    // 撤掉障碍后要重新建一次库：上一次 `init_db` 建的那份文件已经连着目录一起被删了，
+    // 只剩一个空路径。此时"没有这张表"是真·没数据，而我们的读路会照实说"表读不出来"——
+    // 那句在这个前提下是对的（`ensure_pomodoro_db` 的闩落下过就不再来一次），
+    // 所以这一腿要先把它建回来，再验"话说回去了"。
+    init_db().expect("障碍清掉后该能重新建库");
+    let (rows, gap) = get_recent_sessions(10);
+    assert!(gap.is_empty(), "障碍清掉后同一问要立刻恢复说得出来: {gap}");
+    assert!(rows.is_empty(), "障碍清掉后表本来是空的（不是读不出来）");
+}
