@@ -208,7 +208,7 @@ fn the_ledger_outlives_the_instance_it_came_from() {
 /// 只核"调用过 `note_hook_time`"的那把尺子，会把四处全折成一档照样绿。
 #[test]
 fn the_four_sites_pass_their_own_kind_to_the_ledger() {
-    let src = include_str!("../src/plugins/manager.rs");
+    let src = include_str!("../src/plugins/manager/mod.rs");
     for (where_, kind) in [
         ("pub fn refresh_view", "View"),
         ("pub fn plugin_action", "Action"),

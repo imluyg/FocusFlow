@@ -307,7 +307,7 @@ fn the_app_change_chain_has_both_ends_in_production() {
     );
 
     // 取的那一头：GUI 那一拍的 pump 里
-    let mgr = read("src/plugins/manager.rs");
+    let mgr = read("src/plugins/manager/mod.rs");
     let pump = at(&mgr, "pub fn pump_timers(");
     let pump_flat: String = pump.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
