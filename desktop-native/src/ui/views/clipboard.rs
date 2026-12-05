@@ -1,10 +1,13 @@
 //! 剪贴板管理页视图（O1.1 从 `main.rs` 拆出，纯搬家不改逻辑）。
 //!
-//! 历史 / 收藏两档的列表、工具钮与页脚都在这里画；「统计」档仍是 `draw_clipboard_stats`，
-//! 缩略图画的是 `draw_clip_thumb` —— 这两处还留在 `main.rs`，下一步再搬。
+//! 历史 / 收藏两档的列表、工具钮与页脚、`draw_clipboard_stats`（统计档）与
+//! `draw_clip_thumb`（缩略图）都在这里；页面状态仍住在 `clipboard_page.rs`。
 use crate::clipboard_page;
 use crate::ui::widgets::{footer_count, rect};
-use crate::{draw_clip_thumb, draw_clipboard_stats, Ctl, ViewState, P, R_CARD, R_CONTROL};
+use crate::{Ctl, ViewState, P, R_CARD, R_CONTROL};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
 
 pub(crate) fn draw_clipboard_page(
     p: &P<'_>,
@@ -344,5 +347,129 @@ pub(crate) fn draw_clipboard_page(
             &p.fmt.caption,
             &p.br.muted,
         );
+    }
+}
+
+/// 第 8 页：剪贴板管理。列表/模式/多选的状态在 `clipboard_page.rs`，这里只排版。
+/// 把一份已解码的缩略图画进 `r`（等比缩放、居中）。建位图失败就当这一张没有，
+/// 调用方会退回文字徽标 —— 缩略图是加分项，不该让整行画不出来。
+pub(crate) fn draw_clip_thumb(p: &P<'_>, t: &clipboard_page::Thumb, r: D2D_RECT_F) -> bool {
+    if t.w == 0 || t.h == 0 || r.right <= r.left || r.bottom <= r.top {
+        return false;
+    }
+    // D2D 的预乘 alpha：直通会把半透明缩略图画成一圈黑边。
+    let mut bgra = Vec::with_capacity(t.rgba.len());
+    for px in t.rgba.as_chunks::<4>().0 {
+        let a = px[3] as u32;
+        let f = |c: u8| ((c as u32 * a + 127) / 255) as u8;
+        bgra.extend_from_slice(&[f(px[2]), f(px[1]), f(px[0]), a as u8]);
+    }
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    unsafe {
+        let Ok(bmp) = p.rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: t.w,
+                height: t.h,
+            },
+            Some(bgra.as_ptr() as *const core::ffi::c_void),
+            t.w * 4,
+            &props,
+        ) else {
+            return false;
+        };
+        let bw = r.right - r.left;
+        let bh = r.bottom - r.top;
+        let scale = (bw / t.w as f32).min(bh / t.h as f32);
+        let (dw, dh) = (t.w as f32 * scale, t.h as f32 * scale);
+        let dest = D2D_RECT_F {
+            left: r.left + (bw - dw) / 2.0,
+            top: r.top + (bh - dh) / 2.0,
+            right: r.left + (bw + dw) / 2.0,
+            bottom: r.top + (bh + dh) / 2.0,
+        };
+        p.rt.DrawBitmap(
+            &bmp,
+            Some(&dest),
+            1.0,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
+        );
+    }
+    true
+}
+
+pub(crate) fn draw_clipboard_stats(
+    p: &P<'_>,
+    clip: &clipboard_page::ClipPage,
+    lay: clipboard_page::Layout,
+    w: f32,
+) {
+    let Some(s) = &clip.stats else {
+        p.text(
+            "统计读不出来",
+            clipboard_page::empty_text_rect(&lay, w),
+            &p.fmt.body,
+            &p.br.muted,
+        );
+        return;
+    };
+    let lines = [
+        format!("今日复制 {} 次", s.today),
+        format!("最近 {} 天 {} 次", s.window_days, s.window_count),
+        format!(
+            "库里 {} 条（固定 {} 条） · {} {} 次",
+            s.total_items,
+            s.pinned_items,
+            focusflow_core::clipboard::TOTAL_COPIES_LABEL,
+            s.total_copies
+        ),
+    ];
+    let mut y = lay.list_top + 8.0;
+    for line in &lines {
+        p.text(
+            line,
+            rect(lay.pad() + 8.0, y, w - lay.pad() * 2.0 - 16.0, 22.0),
+            &p.fmt.body,
+            &p.br.fg,
+        );
+        y += 26.0;
+    }
+    y += 8.0;
+    p.text(
+        "来源（最近 7 天）",
+        rect(lay.pad() + 8.0, y, w - lay.pad() * 2.0, 20.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    y += 24.0;
+    if s.per_app.is_empty() {
+        p.text(
+            "还没有来源数据",
+            rect(lay.pad() + 8.0, y, w - lay.pad() * 2.0, 20.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+        return;
+    }
+    for (app, count) in &s.per_app {
+        let name = if app.is_empty() { "未知来源" } else { app };
+        p.text(
+            &p.clip(
+                &format!("{name} · {count} 次"),
+                &p.fmt.caption,
+                w - lay.pad() * 2.0 - 16.0,
+            ),
+            rect(lay.pad() + 8.0, y, w - lay.pad() * 2.0 - 16.0, 20.0),
+            &p.fmt.caption,
+            &p.br.fg,
+        );
+        y += 22.0;
     }
 }
