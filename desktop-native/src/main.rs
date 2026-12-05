@@ -17122,7 +17122,7 @@ mod startup_tests {
             !listener[..lcut].contains("plugin_key_event"),
             "每键热路径上又出现了一次 Lua 分发"
         );
-        let writer = include_str!("../../crates/core/src/db/writer.rs").replace("\r\n", "\n");
+        let writer = include_str!("../../crates/core/src/db/writer/mod.rs").replace("\r\n", "\n");
         let wcut = writer.find("#[cfg(test)]").unwrap_or(writer.len());
         assert_eq!(
             writer[..wcut].matches("queue_key_batch(").count(),
