@@ -347,3 +347,139 @@ pub(crate) struct Formats {
     pub(crate) text12_em: IDWriteTextFormat,
     pub(crate) center13: IDWriteTextFormat,
 }
+
+/// 主窗口那一套字号/字重。单列出来是为了让 `text_tier_tests` 能建一份真的来问
+/// `GetFontWeight()` —— 三档字重是本轮观感的骨架，光靠源码里看起来对不对不算数。
+pub(crate) fn build_formats(dw: &IDWriteFactory) -> windows::core::Result<Formats> {
+    Ok(Formats {
+        h1: text_format(dw, 22.0, UI_WEIGHT_EM)?,
+        value: text_format(dw, 25.0, DWRITE_FONT_WEIGHT_BOLD)?,
+        caption: text_format(dw, CAPTION_PT, UI_WEIGHT_REG)?,
+        caption_right: right_format_w(dw, CAPTION_PT, UI_WEIGHT_REG)?,
+        caption_center: center_format_w(dw, CAPTION_PT, UI_WEIGHT_REG)?,
+        nav_item: text_format(dw, SETTINGS_TEXT_PT, UI_WEIGHT_REG)?,
+        body: text_format(dw, BODY_PT, UI_WEIGHT)?,
+        small: text_format(dw, SMALL_PT, UI_WEIGHT)?,
+        right: right_format(dw, SMALL_PT)?,
+        center_small: center_format(dw, SMALL_PT)?,
+        center_tiny: center_format(dw, 9.0)?,
+        tab: center_format(dw, BODY_PT)?,
+        settings_h: text_format(dw, 16.0, DWRITE_FONT_WEIGHT_BOLD)?,
+        row_name: text_format(dw, 15.0, UI_WEIGHT)?,
+        table_name: text_format(dw, BODY_PT, UI_WEIGHT)?,
+        text13: text_format(dw, SETTINGS_TEXT_PT, UI_WEIGHT)?,
+        text13_em: text_format(dw, SETTINGS_TEXT_PT, UI_WEIGHT_EM)?,
+        text12: text_format(dw, SETTINGS_HELP_PT, UI_WEIGHT_REG)?,
+        text12_em: text_format(dw, SETTINGS_HELP_PT, UI_WEIGHT_EM)?,
+        center13: center_format_w(dw, SETTINGS_TEXT_PT, UI_WEIGHT)?,
+    })
+}
+
+/// 量一行文字的实际宽度（DIP）。`P::text` 走 `DrawText`，拿不到度量，所以单独建一次
+/// layout；只给页签下划线用，一次重画最多问一次。建不出来就交回 `None`（退回旧宽度）。
+pub(crate) fn measure_text(dw: &IDWriteFactory, s: &str, f: &IDWriteTextFormat) -> Option<f32> {
+    let u: Vec<u16> = s.encode_utf16().collect();
+    let layout = unsafe { dw.CreateTextLayout(&u, f, f32::MAX, f32::MAX).ok()? };
+    let mut m = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut m).ok()? };
+    Some(m.widthIncludingTrailingWhitespace)
+}
+
+pub(crate) fn text_format(
+    dw: &IDWriteFactory,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> windows::core::Result<IDWriteTextFormat> {
+    unsafe {
+        // 与旧 WebView 的 `--font: "Segoe UI", "Microsoft YaHei", "微软雅黑", sans-serif`
+        // 同一顺序：拉丁字母与数字用 Segoe UI，中文由 DirectWrite 的字体回退落到雅黑。
+        // 原来这里直接写 "Microsoft YaHei UI"，把数字也交给了雅黑 —— 主界面的 14,114、
+        // 图表刻度、表格数字全比旧版粗一档，就是"字体看着不对"的来源。
+        let f = dw.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("zh-cn"),
+        )?;
+        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        Ok(f)
+    }
+}
+
+/// 主窗口所有文字的基准字重。他 2026-10-30 先点了"名字加粗"，看过之后又要**整体**加粗 ⇒
+/// 常规那一档抬到 600。⚠ 雅黑只有 400/700 两档，汉字在 600 上会落到 700（真的粗），
+/// 拉丁字母与数字落在 Segoe UI Semibold 上 —— 两边的"粗"程度本来就不同，这是字体本身的
+/// 限制，不是两种尺子。
+pub(crate) const UI_WEIGHT: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+/// 强调档：比基准再重一级。拉丁字母上看得见差别；汉字两边都是 700，只能靠字号或颜色分。
+pub(crate) const UI_WEIGHT_EM: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT_BOLD;
+/// 次要信息的常规档。三档字重是本轮观感的骨架：
+/// 展示 700（`h1` / `value` / `settings_h`）→ 强档 600（正文、名字、要扫的数字）
+/// → 常规 400（说明、表头、刻度、脚注）。
+///
+/// ⚠ 雅黑只有 400/700 两档：600 的汉字会落到 700，所以"600 与 700"在中文上没有区别，
+/// 层级只能靠 **regular↔strong 这一跳 + 颜色**。次要文字若一律写 600，整屏就是一片同重的粗字。
+pub(crate) const UI_WEIGHT_REG: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT_NORMAL;
+
+/// 设置页值框与正文那一档的字号（`text13` / `center13`），以及说明行那一档（`text12`）。
+///
+/// 说明行的宽度守卫（`data.rs` 的 `every_help_row_fits_before_its_value_box`）现在不再自己
+/// 按字号换算：它拿 `build_formats` 交回的 `text12` 那一档实测宽度，所以字号一改判据跟着改。
+/// 两档还是要单列成常量 —— 这块 UI 不按矩形裁切（`NO_WRAP`、不设 `DWRITE_TRIMMING`），
+/// 说明越宽就照画进右边那颗值框，宽度只许有一把尺子。
+pub(crate) const SETTINGS_TEXT_PT: f32 = 14.0;
+pub(crate) const SETTINGS_HELP_PT: f32 = 13.5;
+/// 次要信息那一档（`caption` / `caption_right` / `caption_center`）的字号。
+///
+/// 列出来是因为排行页摘要那一格的**字符预算**要按它换算。以前那格直接借了
+/// `char_budget`（按 `SETTINGS_HELP_PT` 算）：两档字号不相等，预算与屏上像素就不是
+/// 一把尺子 —— 窄窗口下按"装得下"放行、字照画到胶囊底下。
+pub(crate) const CAPTION_PT: f32 = 13.0;
+/// 正文那一档（`body` / `tab` / `table_name`）的字号。
+///
+/// 与前两档同一个理由：设备名、插件名这类**画在定宽格子里的动态文本**要按这一档算字符
+/// 预算，字号写两遍就等于两把尺子（这块 UI 不按矩形裁切，超出去的字照画）。
+pub(crate) const BODY_PT: f32 = 13.5;
+/// 最小的一档（`small` / `right` / `center_small`）：图上悬停读数吃的是它，
+/// 而那颗气泡只有 150 DIP 宽 —— 预算与字号同样得是同一把尺子。
+pub(crate) const SMALL_PT: f32 = 13.0;
+
+fn right_format(dw: &IDWriteFactory, size: f32) -> windows::core::Result<IDWriteTextFormat> {
+    right_format_w(dw, size, UI_WEIGHT)
+}
+
+fn right_format_w(
+    dw: &IDWriteFactory,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> windows::core::Result<IDWriteTextFormat> {
+    let f = text_format(dw, size, weight)?;
+    unsafe {
+        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+    Ok(f)
+}
+
+fn center_format(dw: &IDWriteFactory, size: f32) -> windows::core::Result<IDWriteTextFormat> {
+    center_format_w(dw, size, UI_WEIGHT)
+}
+
+/// 居中且带字重的一档：设置页那些章（「开」「执行」「没有贴图」）是白字压在饱和底色上，
+/// 400 那一档在这种底色上看着比实际细。
+/// ⚠ 汉字这一侧要留意：雅黑只有 400/700 两档，600 会被就近挑到 700，
+/// 所以"稍微粗一点"只对拉丁字母与数字成立。
+fn center_format_w(
+    dw: &IDWriteFactory,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> windows::core::Result<IDWriteTextFormat> {
+    let f = text_format(dw, size, weight)?;
+    unsafe {
+        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    Ok(f)
+}
