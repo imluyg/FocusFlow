@@ -6852,91 +6852,6 @@ pub(crate) fn goal_strip_rect(w: f32) -> D2D_RECT_F {
     rect(16.0, 204.0, w - 32.0, 46.0)
 }
 
-/// 每日目标条：今日进度 / 连续打卡 / 。
-pub(crate) fn draw_goal_strip(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
-    p.card(r, R_CARD);
-    let pad = 14.0;
-    let Some(g) = &snap.goal else {
-        p.text(
-            "每日目标读不出来（这一轮统计没答上来）",
-            rect(
-                r.left + pad,
-                r.top + 14.0,
-                r.right - r.left - pad * 2.0,
-                18.0,
-            ),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-        return;
-    };
-    let goal = g.goal.max(1);
-    let today = snap.today.max(0);
-    let met = today >= goal;
-
-    p.text(
-        // 这一句只给 150 DIP，进度条从 r.left + pad + 158 起画 —— 七位今日 + 七位目标
-        // 就 ~170 px，数字会压在条子上。夹取留头也留尾，尾巴是那个目标值。
-        &p.clip(
-            &format!(
-                "今日 {} / {}",
-                thousands(today as u64),
-                thousands(goal as u64)
-            ),
-            &p.fmt.body,
-            150.0,
-        ),
-        rect(r.left + pad, r.top + 14.0, 150.0, 18.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-
-    let dots_w = 7.0 * 14.0 + 6.0 * 3.0;
-    let dots_x = r.right - pad - dots_w;
-    let bar_x = r.left + pad + 158.0;
-    // 右边留给「连续打。
-    let bar = rect(bar_x, r.top + 19.0, (dots_x - bar_x - 214.0).max(40.0), 8.0);
-    p.round(bar, R_MICRO, &p.br.grid, None);
-    let pct = (today as f32 / goal as f32).clamp(0.0, 1.0);
-    if pct > 0.0 {
-        p.round(
-            rect(bar.left, bar.top, (bar.right - bar.left) * pct, 8.0),
-            R_MICRO,
-            if met { &p.br.success } else { &p.br.accent },
-            None,
-        );
-    }
-
-    p.text(
-        // 右对齐 ⇒ 越界是往左跑，而左边 8 px 就是进度条：五位数打卡 + 五位数最长就顶到条上。
-        &p.clip(
-            &format!("连续打卡 {} 天 · 近一年最长 {} 天", g.streak, g.best),
-            &p.fmt.caption_right,
-            198.0,
-        ),
-        rect(dots_x - 206.0, r.top + 14.0, 198.0, 18.0),
-        &p.fmt.caption_right,
-        &p.br.muted,
-    );
-
-    // 今天那一格跟着进度条那份读数走（理由见 `goal_dot_states`）：绿条配灰点是屏上自相矛盾。
-    // 今天那一格跟着进度条那份读数走（理由见 `goal_dot_states`）：绿条配灰点是屏上自相矛盾。
-    let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
-    for (i, dmet) in goal_dot_states(g, &today_str, met)
-        .iter()
-        .enumerate()
-        .take(7)
-    {
-        let dot = rect(dots_x + i as f32 * 17.0, r.top + 16.0, 14.0, 14.0);
-        p.round(
-            dot,
-            R_MICRO,
-            if *dmet { &p.br.success } else { &p.br.grid },
-            None,
-        );
-    }
-}
-
 /// 柱顶那个数字要占的那一条带头（与下面画数字的 `- 18.0` 同一份）。
 pub(crate) const WEEKDAY_VALUE_HEADROOM: f32 = 18.0;
 
@@ -8586,58 +8501,6 @@ fn empty_select_note(options: usize) -> Option<&'static str> {
     (options == 0).then_some("没有可选项")
 }
 
-fn draw_select_menu(p: &P<'_>, w: f32, h: f32, sel: &PvSelect) {
-    let (menu, items, start) = select_menu_geom(sel.anchor, sel.options.len(), sel.scroll, w, h);
-    p.overlay_card(menu, R_CONTROL);
-    // 空下拉不许只留一块空白小卡：那一块与"点坏了"在屏上分不开（与图表空数据那条
-    // 「暂无数据」同一个口径）。
-    if let Some(note) = empty_select_note(sel.options.len()) {
-        p.text(
-            &p.clip(note, &p.fmt.caption, menu.right - menu.left - 12.0),
-            rect(
-                menu.left + 6.0,
-                menu.top + 4.0,
-                menu.right - menu.left - 12.0,
-                18.0,
-            ),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-        return;
-    }
-    for (i, ir) in items.iter().enumerate() {
-        let Some((val, label)) = sel.options.get(start + i) else {
-            break;
-        };
-        if *val == sel.value {
-            p.fill(*ir, &p.br.accent_soft);
-        }
-        // 选项文字来自插件（分类名是用户建的，长起来没有边）：不夹就画到菜单外面。
-        p.text(
-            &p.clip(label, &p.fmt.caption, ir.right - ir.left - 12.0),
-            rect(ir.left + 6.0, ir.top + 3.0, ir.right - ir.left - 12.0, 18.0),
-            &p.fmt.caption,
-            &p.br.fg,
-        );
-    }
-    if start > 0 {
-        p.text(
-            "▲",
-            rect(menu.right - 18.0, menu.top + 2.0, 14.0, 12.0),
-            &p.fmt.center_tiny,
-            &p.br.muted,
-        );
-    }
-    if start + items.len() < sel.options.len() {
-        p.text(
-            "▼",
-            rect(menu.right - 18.0, menu.bottom - 14.0, 14.0, 12.0),
-            &p.fmt.center_tiny,
-            &p.br.muted,
-        );
-    }
-}
-
 /// 一个 `modal_form` 的只读视图（借用插件视图里的字段，不复制）。
 struct ModalRef<'a> {
     id: &'a str,
@@ -9100,100 +8963,6 @@ const DETAIL_ERRORS_TOP: f32 = 290.0;
 /// 错误历史那一栏至少装得下一行（16 高 + 2 余量）才画；480 这一档正好放不下。
 fn detail_errors_have_room(card: D2D_RECT_F) -> bool {
     (card.bottom - 8.0) - (card.top + DETAIL_ERRORS_TOP) >= 18.0
-}
-
-/// 卸载确认框：遮罩 + 一张小卡 + 三颗按钮。
-///
-/// 三档结局写在按钮上（保留 / 删除 / 取消）—— 卸载时"问一句"是本方案第 17 步的硬要求，
-/// 而把"删设置"做成默认那一颗是这一族里最常见的误删来源。
-fn draw_uninstall_prompt(p: &P<'_>, w: f32, h: f32, prompt: &UninstallPrompt) {
-    p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
-    let (dialog, buttons) = uninstall_prompt_geometry(w, h);
-    p.overlay_card(dialog, R_MODAL);
-
-    let x = dialog.left + 20.0;
-    let text_w = dialog.right - x - 20.0;
-    p.text(
-        &p.clip(&format!("卸载「{}」？", prompt.name), &p.fmt.body, text_w),
-        rect(x, dialog.top + 16.0, text_w, 22.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-    p.text(
-        // 这两句要**整句画得下**：框内宽 420 px，`NO_WRAP` + 不按矩形裁切，
-        // 夹中间会留下一个没闭合的括号（这一版第一张屏证就是这样）。
-        &p.clip(
-            "插件包会被删除；设置可以留下，也可以一并删掉。",
-            &p.fmt.caption,
-            text_w,
-        ),
-        rect(x, dialog.top + 46.0, text_w, 18.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-    p.text(
-        &p.clip("「一并删除」不可恢复；默认是留下。", &p.fmt.caption, text_w),
-        rect(x, dialog.top + 68.0, text_w, 18.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-
-    let labels = ["卸载，保留设置", "卸载并删除设置", "取消"];
-    for (i, label) in labels.iter().enumerate() {
-        let (bg, fg) = match i {
-            1 => (&p.br.danger, &p.br.white),
-            _ => (&p.br.header, &p.br.fg),
-        };
-        p.round(buttons[i], R_CONTROL, bg, Some(&p.br.border));
-        p.text(label, buttons[i], &p.fmt.center_small, fg);
-    }
-}
-
-/// 「清理 30 天前」确认框：遮罩 + 一张小卡 + 两颗按钮（取消在左，是默认结局）。
-fn draw_cleanup_prompt(p: &P<'_>, w: f32, h: f32) {
-    p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
-    let (dialog, buttons) = cleanup_prompt_geometry(w, h);
-    p.overlay_card(dialog, R_MODAL);
-
-    let x = dialog.left + 20.0;
-    let text_w = dialog.right - x - 20.0;
-    p.text(
-        &p.clip("清理 30 天以前的明细？", &p.fmt.body, text_w),
-        rect(x, dialog.top + 16.0, text_w, 22.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-    p.text(
-        &p.clip(
-            "只删 30 天以前的明细，现在的数据不动。",
-            &p.fmt.caption,
-            text_w,
-        ),
-        rect(x, dialog.top + 46.0, text_w, 18.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-    p.text(
-        &p.clip(
-            "不可撤销；执行前会试着留一份快照，兜不住时状态行会说明。",
-            &p.fmt.caption,
-            text_w,
-        ),
-        rect(x, dialog.top + 68.0, text_w, 18.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-
-    let labels = ["取消", "清理 30 天前"];
-    for (i, label) in labels.iter().enumerate() {
-        let (bg, fg) = if i == 1 {
-            (&p.br.danger, &p.br.white)
-        } else {
-            (&p.br.header, &p.br.fg)
-        };
-        p.round(buttons[i], R_CONTROL, bg, Some(&p.br.border));
-        p.text(label, buttons[i], &p.fmt.center_small, fg);
-    }
 }
 
 /// 左表的几何：画图与命中测试共用同一份，避免两处各算一套坐标。
@@ -15563,9 +15332,8 @@ mod window_say_tests {
         );
 
         // 接线腿：画点那一圈必须吃这个函数，且喂进去的是进度条那份 `met`
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-        let flat: String = src[..cut]
+        // 目标条已经搬到 `ui/views/analytics.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let flat: String = crate::src_scan_util::prod_src()
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .flat_map(|l| l.chars())
@@ -20945,8 +20713,8 @@ mod select_menu_tests {
         );
 
         // 接线：画的那一头用这句空态（函数名在别处出现不算）。
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+        // 画那一处已经搬到 `ui/views/plugins.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod = crate::src_scan_util::prod_src();
         assert!(
             prod.contains("if let Some(note) = empty_select_note(sel.options.len()) {"),
             "空下拉又画成一块空白卡"

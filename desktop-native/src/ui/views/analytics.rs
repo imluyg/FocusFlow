@@ -8,7 +8,7 @@ use crate::ui::widgets::{
     weekday_bar_height,
 };
 use crate::{
-    analytics_content, atab_tabs, chart_card, chart_tip, draw_goal_strip, goal_strip_rect,
+    analytics_content, atab_tabs, chart_card, chart_tip, goal_dot_states, goal_strip_rect,
     heat_keys, line_plot, period_text, Ctl, ViewState, ATABS, P, R_CARD, R_CONTROL, R_MICRO,
     WEEKDAY_VALUE_HEADROOM,
 };
@@ -453,6 +453,91 @@ pub(crate) fn draw_hourly(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Opti
             rect(x + bw / 2.0 - 12.0, plot.bottom + 2.0, 24.0, 14.0),
             &p.fmt.center_small,
             &p.br.muted,
+        );
+    }
+}
+
+/// 每日目标条：今日进度 / 连续打卡 / 。
+pub(crate) fn draw_goal_strip(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
+    p.card(r, R_CARD);
+    let pad = 14.0;
+    let Some(g) = &snap.goal else {
+        p.text(
+            "每日目标读不出来（这一轮统计没答上来）",
+            rect(
+                r.left + pad,
+                r.top + 14.0,
+                r.right - r.left - pad * 2.0,
+                18.0,
+            ),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+        return;
+    };
+    let goal = g.goal.max(1);
+    let today = snap.today.max(0);
+    let met = today >= goal;
+
+    p.text(
+        // 这一句只给 150 DIP，进度条从 r.left + pad + 158 起画 —— 七位今日 + 七位目标
+        // 就 ~170 px，数字会压在条子上。夹取留头也留尾，尾巴是那个目标值。
+        &p.clip(
+            &format!(
+                "今日 {} / {}",
+                thousands(today as u64),
+                thousands(goal as u64)
+            ),
+            &p.fmt.body,
+            150.0,
+        ),
+        rect(r.left + pad, r.top + 14.0, 150.0, 18.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+
+    let dots_w = 7.0 * 14.0 + 6.0 * 3.0;
+    let dots_x = r.right - pad - dots_w;
+    let bar_x = r.left + pad + 158.0;
+    // 右边留给「连续打。
+    let bar = rect(bar_x, r.top + 19.0, (dots_x - bar_x - 214.0).max(40.0), 8.0);
+    p.round(bar, R_MICRO, &p.br.grid, None);
+    let pct = (today as f32 / goal as f32).clamp(0.0, 1.0);
+    if pct > 0.0 {
+        p.round(
+            rect(bar.left, bar.top, (bar.right - bar.left) * pct, 8.0),
+            R_MICRO,
+            if met { &p.br.success } else { &p.br.accent },
+            None,
+        );
+    }
+
+    p.text(
+        // 右对齐 ⇒ 越界是往左跑，而左边 8 px 就是进度条：五位数打卡 + 五位数最长就顶到条上。
+        &p.clip(
+            &format!("连续打卡 {} 天 · 近一年最长 {} 天", g.streak, g.best),
+            &p.fmt.caption_right,
+            198.0,
+        ),
+        rect(dots_x - 206.0, r.top + 14.0, 198.0, 18.0),
+        &p.fmt.caption_right,
+        &p.br.muted,
+    );
+
+    // 今天那一格跟着进度条那份读数走（理由见 `goal_dot_states`）：绿条配灰点是屏上自相矛盾。
+    // 今天那一格跟着进度条那份读数走（理由见 `goal_dot_states`）：绿条配灰点是屏上自相矛盾。
+    let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+    for (i, dmet) in goal_dot_states(g, &today_str, met)
+        .iter()
+        .enumerate()
+        .take(7)
+    {
+        let dot = rect(dots_x + i as f32 * 17.0, r.top + 16.0, 14.0, 14.0);
+        p.round(
+            dot,
+            R_MICRO,
+            if *dmet { &p.br.success } else { &p.br.grid },
+            None,
         );
     }
 }

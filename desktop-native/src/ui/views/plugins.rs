@@ -7,14 +7,15 @@ use crate::ui::widgets::{
     line_tick_value, one_line, plot_width, rect, thousands,
 };
 use crate::{
-    clip_text_lines, content_card, content_top, detail_errors_have_room, detail_uninstall_rect,
-    draw_vscroll, modal_content_cap, modal_field_box, modal_geom, note_tooltip, plugin_chart_plan,
-    plugin_content_clip, plugin_detail_rect, plugin_geom, plugin_grant_rect, plugin_heading,
-    plugin_install_rect, plugin_row_rect, plugin_scroll_visible, plugin_slots, plugin_view_ops,
-    plugin_view_title_rect, pv_field_value_rect, pv_table_row_rect, select_value_rect, ModalRef,
-    POp, PluginRow, PluginSlot, ViewState, DETAIL_ERRORS_TITLE_Y, DETAIL_ERRORS_TOP, DETAIL_ROW_H,
-    DETAIL_TABLE_HEAD_Y, P, PV_TABLE_HEAD_H, PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO,
-    R_MODAL, V_PLUGINS,
+    cleanup_prompt_geometry, clip_text_lines, content_card, content_top, detail_errors_have_room,
+    detail_uninstall_rect, draw_vscroll, empty_select_note, modal_content_cap, modal_field_box,
+    modal_geom, note_tooltip, plugin_chart_plan, plugin_content_clip, plugin_detail_rect,
+    plugin_geom, plugin_grant_rect, plugin_heading, plugin_install_rect, plugin_row_rect,
+    plugin_scroll_visible, plugin_slots, plugin_view_ops, plugin_view_title_rect,
+    pv_field_value_rect, pv_table_row_rect, select_menu_geom, select_value_rect,
+    uninstall_prompt_geometry, ModalRef, POp, PluginRow, PluginSlot, PvSelect, UninstallPrompt,
+    ViewState, DETAIL_ERRORS_TITLE_Y, DETAIL_ERRORS_TOP, DETAIL_ROW_H, DETAIL_TABLE_HEAD_Y, P,
+    PV_TABLE_HEAD_H, PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
 };
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -993,6 +994,152 @@ pub(crate) fn draw_plugin_chart(
             } else {
                 &p.fmt.caption_center
             },
+            &p.br.muted,
+        );
+    }
+}
+
+/// 卸载确认框：遮罩 + 一张小卡 + 三颗按钮。
+///
+/// 三档结局写在按钮上（保留 / 删除 / 取消）—— 卸载时"问一句"是本方案第 17 步的硬要求，
+/// 而把"删设置"做成默认那一颗是这一族里最常见的误删来源。
+pub(crate) fn draw_uninstall_prompt(p: &P<'_>, w: f32, h: f32, prompt: &UninstallPrompt) {
+    p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
+    let (dialog, buttons) = uninstall_prompt_geometry(w, h);
+    p.overlay_card(dialog, R_MODAL);
+
+    let x = dialog.left + 20.0;
+    let text_w = dialog.right - x - 20.0;
+    p.text(
+        &p.clip(&format!("卸载「{}」？", prompt.name), &p.fmt.body, text_w),
+        rect(x, dialog.top + 16.0, text_w, 22.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    p.text(
+        // 这两句要**整句画得下**：框内宽 420 px，`NO_WRAP` + 不按矩形裁切，
+        // 夹中间会留下一个没闭合的括号（这一版第一张屏证就是这样）。
+        &p.clip(
+            "插件包会被删除；设置可以留下，也可以一并删掉。",
+            &p.fmt.caption,
+            text_w,
+        ),
+        rect(x, dialog.top + 46.0, text_w, 18.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    p.text(
+        &p.clip("「一并删除」不可恢复；默认是留下。", &p.fmt.caption, text_w),
+        rect(x, dialog.top + 68.0, text_w, 18.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+
+    let labels = ["卸载，保留设置", "卸载并删除设置", "取消"];
+    for (i, label) in labels.iter().enumerate() {
+        let (bg, fg) = match i {
+            1 => (&p.br.danger, &p.br.white),
+            _ => (&p.br.header, &p.br.fg),
+        };
+        p.round(buttons[i], R_CONTROL, bg, Some(&p.br.border));
+        p.text(label, buttons[i], &p.fmt.center_small, fg);
+    }
+}
+
+/// 「清理 30 天前」确认框：遮罩 + 一张小卡 + 两颗按钮（取消在左，是默认结局）。
+pub(crate) fn draw_cleanup_prompt(p: &P<'_>, w: f32, h: f32) {
+    p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
+    let (dialog, buttons) = cleanup_prompt_geometry(w, h);
+    p.overlay_card(dialog, R_MODAL);
+
+    let x = dialog.left + 20.0;
+    let text_w = dialog.right - x - 20.0;
+    p.text(
+        &p.clip("清理 30 天以前的明细？", &p.fmt.body, text_w),
+        rect(x, dialog.top + 16.0, text_w, 22.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    p.text(
+        &p.clip(
+            "只删 30 天以前的明细，现在的数据不动。",
+            &p.fmt.caption,
+            text_w,
+        ),
+        rect(x, dialog.top + 46.0, text_w, 18.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    p.text(
+        &p.clip(
+            "不可撤销；执行前会试着留一份快照，兜不住时状态行会说明。",
+            &p.fmt.caption,
+            text_w,
+        ),
+        rect(x, dialog.top + 68.0, text_w, 18.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+
+    let labels = ["取消", "清理 30 天前"];
+    for (i, label) in labels.iter().enumerate() {
+        let (bg, fg) = if i == 1 {
+            (&p.br.danger, &p.br.white)
+        } else {
+            (&p.br.header, &p.br.fg)
+        };
+        p.round(buttons[i], R_CONTROL, bg, Some(&p.br.border));
+        p.text(label, buttons[i], &p.fmt.center_small, fg);
+    }
+}
+
+pub(crate) fn draw_select_menu(p: &P<'_>, w: f32, h: f32, sel: &PvSelect) {
+    let (menu, items, start) = select_menu_geom(sel.anchor, sel.options.len(), sel.scroll, w, h);
+    p.overlay_card(menu, R_CONTROL);
+    // 空下拉不许只留一块空白小卡：那一块与"点坏了"在屏上分不开（与图表空数据那条
+    // 「暂无数据」同一个口径）。
+    if let Some(note) = empty_select_note(sel.options.len()) {
+        p.text(
+            &p.clip(note, &p.fmt.caption, menu.right - menu.left - 12.0),
+            rect(
+                menu.left + 6.0,
+                menu.top + 4.0,
+                menu.right - menu.left - 12.0,
+                18.0,
+            ),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+        return;
+    }
+    for (i, ir) in items.iter().enumerate() {
+        let Some((val, label)) = sel.options.get(start + i) else {
+            break;
+        };
+        if *val == sel.value {
+            p.fill(*ir, &p.br.accent_soft);
+        }
+        // 选项文字来自插件（分类名是用户建的，长起来没有边）：不夹就画到菜单外面。
+        p.text(
+            &p.clip(label, &p.fmt.caption, ir.right - ir.left - 12.0),
+            rect(ir.left + 6.0, ir.top + 3.0, ir.right - ir.left - 12.0, 18.0),
+            &p.fmt.caption,
+            &p.br.fg,
+        );
+    }
+    if start > 0 {
+        p.text(
+            "▲",
+            rect(menu.right - 18.0, menu.top + 2.0, 14.0, 12.0),
+            &p.fmt.center_tiny,
+            &p.br.muted,
+        );
+    }
+    if start + items.len() < sel.options.len() {
+        p.text(
+            "▼",
+            rect(menu.right - 18.0, menu.bottom - 14.0, 14.0, 12.0),
+            &p.fmt.center_tiny,
             &p.br.muted,
         );
     }
