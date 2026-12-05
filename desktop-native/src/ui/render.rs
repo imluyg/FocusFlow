@@ -1,6 +1,7 @@
 //! 渲染目标 / 交换链：合成(Comp: D3D11 + DirectComposition) 与 Hwnd 两条路统一到 ID2D1RenderTarget。
 //!
 //! O1.1 PR2 从 main.rs 搬出：纯搬家、不改逻辑（`Target`/`Kind`/`Comp`/`present`/`resize`/`target_bitmap`）。
+use super::theme::*;
 use crate::tracing_note;
 use std::mem::ManuallyDrop;
 use windows::core::*;
@@ -10,6 +11,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
@@ -234,4 +236,114 @@ fn target_bitmap(
         };
         ctx.CreateBitmapFromDxgiSurface(&surface, Some(&props)).ok()
     }
+}
+
+// ===== 绘制资源 =====
+
+pub(crate) struct Brushes {
+    pub(crate) card: ID2D1SolidColorBrush,
+    pub(crate) header: ID2D1SolidColorBrush,
+    pub(crate) border: ID2D1SolidColorBrush,
+    pub(crate) fg: ID2D1SolidColorBrush,
+    pub(crate) muted: ID2D1SolidColorBrush,
+    pub(crate) accent: ID2D1SolidColorBrush,
+    pub(crate) accent_soft: ID2D1SolidColorBrush,
+    pub(crate) grid: ID2D1SolidColorBrush,
+    pub(crate) white: ID2D1SolidColorBrush,
+    /// 达标/周末用的绿色。
+    pub(crate) success: ID2D1SolidColorBrush,
+    /// 弹窗底色**始终不透明**。玻璃模式下 `card` 是半透明的，
+    /// 拿它当弹窗底会把下面的表格文字透出来（旧版 tokens.css 的 --modal-bg 就是为这个单开的）。
+    pub(crate) modal: ID2D1SolidColorBrush,
+    /// 危险/失败用的红色（插件加载失败、开机自启没生效）。
+    pub(crate) danger: ID2D1SolidColorBrush,
+    /// 模态遮罩：压在整屏上的半透明层。
+    pub(crate) overlay: ID2D1SolidColorBrush,
+    /// 卡片落影（按 [`SHADOW_RINGS`] 从内到外各一把）与浮层用的加强版。
+    pub(crate) shadow: Vec<ID2D1SolidColorBrush>,
+    pub(crate) shadow_strong: Vec<ID2D1SolidColorBrush>,
+    pub(crate) highlight: ID2D1SolidColorBrush,
+    pub(crate) zebra: ID2D1SolidColorBrush,
+    pub(crate) row_hover: ID2D1SolidColorBrush,
+    pub(crate) hover: ID2D1SolidColorBrush,
+}
+
+impl Brushes {
+    pub(crate) fn new(rt: &ID2D1RenderTarget, t: &Theme) -> windows::core::Result<Self> {
+        let mk = |c: D2D1_COLOR_F| unsafe { rt.CreateSolidColorBrush(&c, None) };
+        let rings = |k: f32| -> windows::core::Result<Vec<ID2D1SolidColorBrush>> {
+            SHADOW_RINGS
+                .iter()
+                .map(|(_, a)| {
+                    mk(D2D1_COLOR_F {
+                        a: (t.shadow.a * a * k).min(1.0),
+                        ..t.shadow
+                    })
+                })
+                .collect()
+        };
+        Ok(Self {
+            card: mk(t.card)?,
+            header: mk(t.header)?,
+            border: mk(t.border)?,
+            fg: mk(t.fg)?,
+            muted: mk(t.muted)?,
+            accent: mk(t.accent)?,
+            accent_soft: mk(t.accent_soft)?,
+            grid: mk(t.grid)?,
+            white: mk(t.white)?,
+            success: mk(t.success)?,
+            danger: mk(t.danger)?,
+            modal: mk(t.modal)?,
+            overlay: mk(t.overlay)?,
+            shadow: rings(1.0)?,
+            shadow_strong: rings(1.8)?,
+            highlight: mk(t.highlight)?,
+            zebra: mk(t.zebra)?,
+            row_hover: mk(t.row_hover)?,
+            hover: mk(t.hover)?,
+        })
+    }
+}
+
+pub(crate) struct Formats {
+    pub(crate) h1: IDWriteTextFormat,
+    pub(crate) value: IDWriteTextFormat,
+    /// 次要信息的常规档（说明行、表头、脚注、图例、坐标刻度）。三档字重的分工见
+    /// [`UI_WEIGHT_REG`] 那段：这一档是"第二眼才读"的字，与正文拉开的就是粗细本身。
+    pub(crate) caption: IDWriteTextFormat,
+    /// 同上，右对齐（坐标刻度 / 占比列 / 版本号）。
+    pub(crate) caption_right: IDWriteTextFormat,
+    /// 同上，居中（星期标签）。
+    pub(crate) caption_center: IDWriteTextFormat,
+    /// 设置页左侧未选中的分类：与选中项同字号，只差字重与颜色。
+    pub(crate) nav_item: IDWriteTextFormat,
+    pub(crate) body: IDWriteTextFormat,
+    pub(crate) small: IDWriteTextFormat,
+    pub(crate) right: IDWriteTextFormat,
+    pub(crate) center_small: IDWriteTextFormat,
+    /// 键帽上那种小一号的字（窄键放不下 11px）。
+    pub(crate) center_tiny: IDWriteTextFormat,
+    pub(crate) tab: IDWriteTextFormat,
+    /// 设置页专用的一整套，尺寸逐项照旧 WebView `desktop/ui/styles.css`：
+    /// `.ff-h2` 15/700、`.ff-name` 14/600（继承 body 14）、`.ff-desc`/`.ff-foot` 12/400、
+    /// `.ff-nav button` 13/400 且 `.on` 600、`.ff-search` 与 `.ff-item .btn`/`input` 13。
+    /// 三处比旧版再重一档（他 2026-10-28 点的）：按钮那颗章 13/600、页内分组小标题
+    /// 与"要人处理"的状态行 12/600 —— 白字压在饱和底色上时 400 看着比实际细。
+    ///
+    /// 为什么单开一档而不是改 `body`/`small`：那两档主界面、表格、图表刻度都在用，
+    /// 动它们等于把每个版面一起推挤（那些地方是固定矩形，字一大就裁切）。而设置页
+    /// 以前整页借的是 12.5/400 与 11/400 —— 比旧版小一号又细一号，就是"字体还有差距"。
+    pub(crate) settings_h: IDWriteTextFormat,
+    pub(crate) row_name: IDWriteTextFormat,
+    /// 表格里名字那一列（键名 / 应用名 / 设备名 / 分组名）。比正文重一档：他 2026-10-30
+    /// 点的"窗口界面字体都加粗，像键鼠排行的键鼠名、应用排行的应用名"。
+    /// ⚠ 雅黑只有 400/700 两档，SEMI_BOLD(600) 在汉字上会落到 700 —— 这不是 bug，
+    /// 想要"稍微粗一点"只能靠字号或颜色，见 `row_name` 那段注释。
+    pub(crate) table_name: IDWriteTextFormat,
+    pub(crate) text13: IDWriteTextFormat,
+    pub(crate) text13_em: IDWriteTextFormat,
+    pub(crate) text12: IDWriteTextFormat,
+    pub(crate) text12_em: IDWriteTextFormat,
+    pub(crate) center13: IDWriteTextFormat,
 }
