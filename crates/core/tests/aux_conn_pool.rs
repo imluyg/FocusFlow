@@ -121,7 +121,7 @@ fn another_threads_clear_is_honoured_on_next_use() {
 fn all_four_aux_databases_borrow_from_the_pool() {
     // 路径相对 `crates/core`（`CARGO_MANIFEST_DIR` 就是它），不是仓库根
     for (file, opener) in [
-        ("src/accounting.rs", "fn open()"),
+        ("src/accounting/mod.rs", "fn open()"),
         ("src/pomodoro.rs", "fn open_local()"),
         ("src/scheduler/mod.rs", "fn open()"),
         ("src/edge_history.rs", "fn open_local()"),
