@@ -29,6 +29,7 @@ use ui::views::analytics::*;
 use ui::views::board::*;
 use ui::views::detail::*;
 use ui::views::placeholder::*;
+use ui::views::settings::*;
 use ui::views::table::*;
 use ui::widgets::*;
 
@@ -5665,24 +5666,24 @@ impl P<'_> {
 
 // ===== 设置页 =====
 
-struct SettingsGeom {
-    list_top: f32,
-    row_h: f32,
-    max_rows: usize,
+pub(crate) struct SettingsGeom {
+    pub(crate) list_top: f32,
+    pub(crate) row_h: f32,
+    pub(crate) max_rows: usize,
     /// 高级项的值框（两行排版，左边留给中文名与说明）。
-    value_x: f32,
-    value_w: f32,
+    pub(crate) value_x: f32,
+    pub(crate) value_w: f32,
     /// 左侧分类导航与右侧内容区的分界。
-    nav_x: f32,
-    nav_y: f32,
-    nav_w: f32,
-    cat_h: f32,
-    body_left: f32,
+    pub(crate) nav_x: f32,
+    pub(crate) nav_y: f32,
+    pub(crate) nav_w: f32,
+    pub(crate) cat_h: f32,
+    pub(crate) body_left: f32,
 }
 
 /// 设置页里的一行是什么。
 #[derive(Clone, Copy)]
-enum SItem {
+pub(crate) enum SItem {
     /// 分组小标题（不可点）：基础 / 高级设置 / 数据操作。
     Header(&'static str),
     Basic(Basic),
@@ -5691,7 +5692,7 @@ enum SItem {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Basic {
+pub(crate) enum Basic {
     Autostart,
     Collector,
     Pause,
@@ -5707,7 +5708,7 @@ enum Basic {
     WeeklyReport,
 }
 
-fn basic_label(b: Basic) -> &'static str {
+pub(crate) fn basic_label(b: Basic) -> &'static str {
     match b {
         Basic::Autostart => "开机自启",
         Basic::Collector => "采集",
@@ -5726,7 +5727,7 @@ fn basic_label(b: Basic) -> &'static str {
 }
 
 /// 设置页左侧分类（按原生端现有的项收敛成 5 类；悬浮窗只有一行，并入「常规」）。
-const SETTINGS_CATS: [(&str, &str); 5] = [
+pub(crate) const SETTINGS_CATS: [(&str, &str); 5] = [
     ("常规", "启动、采集、主题、悬浮窗"),
     ("热键与截图", "呼出窗口、区域截图"),
     ("目标", "每日目标、上周周报"),
@@ -5813,7 +5814,7 @@ fn setting_cat(section: &str, key: &str) -> usize {
 
 /// 快照里某一行设置的当前值。画面上要说"现在用的是哪个组合"时读它，
 /// 别再自己抄一遍硬编码——抄一次就已经错过一次。
-fn snap_setting(snap: &Snapshot, section: &str, key: &str) -> String {
+pub(crate) fn snap_setting(snap: &Snapshot, section: &str, key: &str) -> String {
     snap.settings
         .iter()
         .find(|r| r.section == section && r.key == key)
@@ -5822,7 +5823,7 @@ fn snap_setting(snap: &Snapshot, section: &str, key: &str) -> String {
 }
 
 /// 当前分类 / 搜索词下要显示的行。
-fn settings_items(snap: &Snapshot, filter: &str, cat: usize) -> Vec<SItem> {
+pub(crate) fn settings_items(snap: &Snapshot, filter: &str, cat: usize) -> Vec<SItem> {
     let f = filter.trim().to_lowercase();
     let searching = !f.is_empty();
     let mut out = Vec::new();
@@ -5879,7 +5880,7 @@ fn settings_items(snap: &Snapshot, filter: &str, cat: usize) -> Vec<SItem> {
     out
 }
 
-fn settings_geom(w: f32, h: f32) -> SettingsGeom {
+pub(crate) fn settings_geom(w: f32, h: f32) -> SettingsGeom {
     let card_top = content_top(V_SETTINGS);
     let list_top = card_top + 52.0;
     // 高级项两行：中文名 + 一句话说明；基础行/操作也跟着这个行高，整页不再挤成一列键名。
@@ -5910,7 +5911,7 @@ fn settings_geom(w: f32, h: f32) -> SettingsGeom {
 ///
 /// 悬停从前只判 `y`：指针压在左边的分类导航上、或落在右侧卡片的边距里，正文那一行
 /// 也会亮起来 —— 亮的区域与点得到的区域不是同一个。宽度与画那一行读同一个表达式。
-fn settings_row_rect(g: &SettingsGeom, w: f32, y: f32) -> D2D_RECT_F {
+pub(crate) fn settings_row_rect(g: &SettingsGeom, w: f32, y: f32) -> D2D_RECT_F {
     rect(g.body_left, y, w - 32.0 - g.body_left, g.row_h - 2.0)
 }
 
@@ -5945,7 +5946,7 @@ fn settings_row_at(
 
 /// 值控件那一格：宽度不同（配置项 150、基础行/操作 80），但右沿统一落在
 /// `value_x + value_w`，同一条值列上不再一前一后。
-fn value_box(g: &SettingsGeom, y: f32, w: f32) -> D2D_RECT_F {
+pub(crate) fn value_box(g: &SettingsGeom, y: f32, w: f32) -> D2D_RECT_F {
     rect(g.value_x + g.value_w - w, y + 9.0, w, 26.0)
 }
 
@@ -5955,7 +5956,7 @@ fn value_box(g: &SettingsGeom, y: f32, w: f32) -> D2D_RECT_F {
 /// 于是 `data_home` 这种一条真实路径（~490 px）会整句画到右边「打开」按钮身上；写死宽度的
 /// 那一侧又让 `clip_middle` 把长路径的尾巴当废物省掉 —— 屏上既看不到真正的家，也分不清字
 /// 压在哪颗按钮上。现在设置行与基础行都按自己那颗值控件的左沿算，宽窄只有一份来源。
-fn settings_note_w(r: D2D_RECT_F, vb_left: f32) -> f32 {
+pub(crate) fn settings_note_w(r: D2D_RECT_F, vb_left: f32) -> f32 {
     (vb_left - (r.left + 12.0) - 18.0).max(120.0)
 }
 
@@ -5967,7 +5968,7 @@ fn settings_note_w(r: D2D_RECT_F, vb_left: f32) -> f32 {
 /// 于是点「导出 CSV」的人屏上看到的是"正在删 30 天以前的明细"——那正是这张表里唯一
 /// 标着「不可撤销」那一档才会说的话；同时三颗钮被 `busy` 灰掉、存盘对话框还开在后台线程，
 /// 人就在这时候强关软件。加一栏 ⇒ 少写一栏编译就不过，话不会再借到别的动作上。
-const ACTIONS: [(&str, &str, &str); 8] = [
+pub(crate) const ACTIONS: [(&str, &str, &str); 8] = [
     ("立即备份", "把年度库各快照一份到 backup/", "正在备份…"),
     ("压缩数据库", "重建年度库，回收空闲页", "正在压缩数据库…"),
     (
@@ -6026,7 +6027,7 @@ fn action_busy_line(which: usize) -> &'static str {
 }
 
 /// 搜索框那块底框（真正的输入是叠在它上面的原生 EDIT，见 `ensure_search_edit`）。
-fn search_box_rect(w: f32) -> D2D_RECT_F {
+pub(crate) fn search_box_rect(w: f32) -> D2D_RECT_F {
     rect(
         w - 16.0 - 16.0 - 260.0,
         content_top(V_SETTINGS) + 10.0,
@@ -6037,7 +6038,7 @@ fn search_box_rect(w: f32) -> D2D_RECT_F {
 
 /// 搜索框的提示文案。由父窗画，但只在控件**没有**焦点时画（见 `draw_settings` 那一处与
 /// `edit_proc` 递回来的焦点位）：那块矩形属于子窗口，两块表面同时往上写就是闪烁。
-const SEARCH_CUE: &str = "搜索设置（名称或段.键）…";
+pub(crate) const SEARCH_CUE: &str = "搜索设置（名称或段.键）…";
 
 /// 叠在底框里的原生 EDIT 的位置与尺寸（物理像素）：底框内缩 8/3，两边各再留 8、上下各留 3。
 ///
@@ -6051,662 +6052,6 @@ fn search_edit_px(sb: D2D_RECT_F, s: f32) -> (i32, i32, i32, i32) {
         ((sb.right - sb.left - 16.0) * s) as i32,
         ((sb.bottom - sb.top - 6.0) * s) as i32,
     )
-}
-
-#[allow(clippy::too_many_arguments)] // 一屏要画的东西就是这些参数；打包成结构体只会让调用点多抄一遍
-fn draw_settings(
-    p: &P<'_>,
-    w: f32,
-    h: f32,
-    snap: &Snapshot,
-    vs: ViewState,
-    status: Option<&str>,
-    busy: bool,
-    filter: &str,
-) {
-    let card = content_card(w, h, content_top(V_SETTINGS));
-    p.card(card, R_CARD);
-    p.text(
-        "设置",
-        rect(card.left + 16.0, card.top + 10.0, 160.0, 24.0),
-        &p.fmt.settings_h,
-        &p.br.fg,
-    );
-    // 这句是标题旁边的说明：顶边比 15/700 的标题低 3 像素，两行才在同一条基线上。
-    p.text(
-        "左侧分类；改动写进 config.ini，标「重启」的项要重启程序",
-        rect(card.left + 66.0, card.top + 13.0, 620.0, 18.0),
-        &p.fmt.text12,
-        &p.br.muted,
-    );
-
-    // 搜索框：底框由这里画，输入由叠在上面的原生 EDIT 负责。提示文案只在**框里没字、
-    // 且控件没拿到焦点**时写：那块矩形归子窗口，焦点一进框，父窗再往上写字就是两块表面
-    // 抢同一批像素 —— 看得见提示、看不见光标，重绘交替时正是"没有用户输入的字时字体闪烁"
-    // 那条报告（2026-11-01 现量：空框连拍 200 帧只有一种画面，打了字之后同一处出现两种，
-    // 说明有焦点时那一层该让给控件）。
-    let sbox = search_box_rect(w);
-    p.round(sbox, R_CONTROL, &p.br.header, Some(&p.br.border));
-    if filter.is_empty() && !vs.search_focused {
-        p.text(
-            SEARCH_CUE,
-            rect(
-                sbox.left + 10.0,
-                sbox.top + 4.0,
-                sbox.right - sbox.left - 20.0,
-                18.0,
-            ),
-            &p.fmt.text13,
-            &p.br.muted,
-        );
-    }
-
-    let g = settings_geom(w, h);
-    let items = settings_items(snap, filter, vs.settings_cat);
-    let count = items.len();
-    let scroll = vs.scroll.min(count.saturating_sub(g.max_rows));
-
-    // 左侧分类导航。
-    for (i, (label, desc)) in SETTINGS_CATS.iter().enumerate() {
-        let nr = rect(
-            g.nav_x,
-            g.nav_y + i as f32 * g.cat_h,
-            g.nav_w,
-            g.cat_h - 4.0,
-        );
-        let active = i == vs.settings_cat;
-        if active {
-            p.round(nr, R_CONTROL, &p.br.accent_soft, None);
-        } else if vs.ctl == Some(Ctl::SetNav(i as u8)) {
-            p.round(nr, R_CONTROL, &p.br.row_hover, None);
-        }
-        p.text(
-            label,
-            rect(
-                nr.left + 12.0,
-                nr.top + 4.0,
-                nr.right - nr.left - 20.0,
-                18.0,
-            ),
-            // 选中的分类加一档字重（旧版 `.ff-nav button.on { font-weight: 600 }`），
-            // 未选中的与正文同档 13/400 —— 以前两者都是 12.5/400，只能靠底色区分。
-            if active {
-                &p.fmt.text13_em
-            } else {
-                &p.fmt.nav_item
-            },
-            if active { &p.br.accent } else { &p.br.fg },
-        );
-        let nav_desc_w = nr.right - nr.left - 20.0;
-        p.text(
-            &p.clip(desc, &p.fmt.caption, nav_desc_w),
-            rect(nr.left + 12.0, nr.top + 23.0, nav_desc_w, 15.0),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-    }
-    p.line(
-        g.body_left - 14.0,
-        g.list_top,
-        g.body_left - 14.0,
-        card.bottom - 40.0,
-        &p.br.grid,
-        1.0,
-    );
-
-    if count == 0 {
-        // 搜索没有命中时从前是一块空白：看不出"没匹配"还是"这一页坏了"。
-        let x = g.body_left + 12.0;
-        let width = (w - 32.0 - x - 12.0).max(120.0);
-        let msg = if filter.trim().is_empty() {
-            "这一分类没有可显示的设置项".to_string()
-        } else {
-            format!("没有匹配「{}」的设置项", filter.trim())
-        };
-        p.text(
-            &p.clip(&msg, &p.fmt.text13_em, width),
-            rect(x, g.list_top + 8.0, width, 20.0),
-            &p.fmt.text13_em,
-            &p.br.muted,
-        );
-        p.text(
-            &p.clip("搜索的是名称、说明、配置键与当前值", &p.fmt.text12, width),
-            rect(x, g.list_top + 32.0, width, 18.0),
-            &p.fmt.text12,
-            &p.br.muted,
-        );
-    }
-
-    for vis in 0..g.max_rows {
-        let idx = scroll + vis;
-        if idx >= count {
-            break;
-        }
-        let y = g.list_top + vis as f32 * g.row_h;
-        let r = settings_row_rect(&g, w, y);
-        // 值控件右沿统一，宽度按行类型；说明列按它自己的左沿算，宽窄只有一份来源。
-        let vb_w = match items[idx] {
-            SItem::Setting(_) => g.value_w,
-            _ => 80.0,
-        };
-        let vb = value_box(&g, y, vb_w);
-        let note_w = settings_note_w(r, vb.left);
-        if vs.sel == Some(idx) {
-            p.round(r, R_CONTROL, &p.br.accent_soft, None);
-        } else if vs.hover == Some(idx) {
-            p.fill(r, &p.br.row_hover);
-        }
-        match items[idx] {
-            SItem::Setting(i) => {
-                let row = &snap.settings[i];
-                // 第一行中文名：分组标题已经在上方，说明行里不再重复「剪贴板 ·」这类前缀。
-                let label_w = (vb.left - (r.left + 12.0) - 20.0).max(160.0);
-                p.text(
-                    &p.clip(row.label, &p.fmt.row_name, label_w),
-                    rect(r.left + 12.0, y + 2.0, label_w, 20.0),
-                    &p.fmt.row_name,
-                    &p.br.fg,
-                );
-                p.text(
-                    &p.clip(row.help, &p.fmt.text12, note_w),
-                    rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                    &p.fmt.text12,
-                    &p.br.muted,
-                );
-
-                if row.kind == 0 {
-                    let on = row.value == "true";
-                    p.round(
-                        vb,
-                        R_CONTROL,
-                        if on { &p.br.success } else { &p.br.grid },
-                        None,
-                    );
-                    p.text(
-                        if on { "开" } else { "关" },
-                        vb,
-                        &p.fmt.center13,
-                        if on { &p.br.white } else { &p.br.muted },
-                    );
-                } else {
-                    let editing = vs.editing == Some(idx);
-                    let capturing = vs.capturing == Some(i);
-                    p.round(
-                        vb,
-                        R_CONTROL,
-                        &p.br.card,
-                        Some(if editing || capturing {
-                            &p.br.accent
-                        } else {
-                            &p.br.border
-                        }),
-                    );
-                    // 热键那几行在值框右沿挂一颗小钮：有值时是「✕」（清空＝这条不注册），
-                    // 空着时是「默认」（把默认组合写回去）。一颗钮两种样子，是因为这两个
-                    // 动作永远不会同时需要。
-                    let btn = hotkey_slot(row.section, row.key).map(|_| hotkey_btn_rect(vb));
-                    let off = row.value.trim().is_empty();
-                    if !editing {
-                        let shown: &str = if capturing {
-                            "请按下组合…"
-                        } else if off {
-                            "（未启用）"
-                        } else {
-                            &row.value
-                        };
-                        // 值框是定宽（150 DIP 再减按钮那一颗），而里面吃的是 config.ini 里
-                        // 那一行的原文：`[app_stats] exclude` 就是"进程名逗号分隔"，五个进程
-                        // 名 ~380 px 压进 ~96-134 px 的格子，越出去的字直接盖到右边那句说明上。
-                        let val_w = vb.right - vb.left - if btn.is_some() { 54.0 } else { 16.0 };
-                        p.text(
-                            &p.clip(shown, &p.fmt.text13, val_w),
-                            rect(vb.left + 8.0, vb.top, val_w, vb.bottom - vb.top),
-                            &p.fmt.text13,
-                            if capturing {
-                                &p.br.accent
-                            } else if off {
-                                &p.br.muted
-                            } else {
-                                &p.br.fg
-                            },
-                        );
-                    }
-                    if let Some(b) = btn {
-                        p.round(
-                            b,
-                            R_MICRO,
-                            if off { &p.br.accent } else { &p.br.header },
-                            Some(&p.br.border),
-                        );
-                        p.text(
-                            if off { "默认" } else { "✕" },
-                            b,
-                            &p.fmt.center13,
-                            if off { &p.br.white } else { &p.br.fg },
-                        );
-                    }
-                }
-                // 热键那行还要说清"配了但没挂上"：值框里只有他配的那一串，看不出被谁占了。
-                let hk_note = hotkey_slot(row.section, row.key)
-                    .filter(|slot| !row.value.trim().is_empty() && !vs.hotkey_live[*slot])
-                    .map(|_| "这条没注册上");
-                let (note, warn) = hk_note.map(|n| (n, true)).unwrap_or((
-                    if row.live == "改完立即生效" {
-                        ""
-                    } else {
-                        row.live
-                    },
-                    false,
-                ));
-                if !note.is_empty() {
-                    // 这一句放在值框左边、按实测宽度右对齐：从前画在 `vb.right + 14`，
-                    // 960/1200 宽下都伸到窗口外，等于白写。
-                    let cap = (vb.left - (r.left + 12.0) - 16.0).max(60.0);
-                    let shown = p.clip(note, &p.fmt.caption, cap);
-                    let tw = p.measure(&shown, &p.fmt.caption).unwrap_or(cap).min(cap);
-                    p.text(
-                        &shown,
-                        rect(vb.left - 12.0 - tw, y + 13.0, tw, 16.0),
-                        &p.fmt.caption,
-                        if warn { &p.br.danger } else { &p.br.muted },
-                    );
-                }
-            }
-            SItem::Header(title) => {
-                // 分组小标题：以前借 11/400 的灰字，跟它下面那些行的说明几乎分不出来，
-                // 扫一眼看不出这里是分组的起点。
-                p.text(
-                    title,
-                    rect(r.left + 12.0, y + 12.0, 360.0, 18.0),
-                    &p.fmt.text12_em,
-                    &p.br.muted,
-                );
-                p.line(
-                    r.left + 12.0,
-                    y + g.row_h - 1.0,
-                    r.right - 12.0,
-                    y + g.row_h - 1.0,
-                    &p.br.grid,
-                    1.0,
-                );
-            }
-            SItem::Basic(b) => {
-                p.text(
-                    basic_label(b),
-                    rect(r.left + 12.0, y + 2.0, 240.0, 20.0),
-                    &p.fmt.row_name,
-                    &p.br.fg,
-                );
-                match b {
-                    Basic::Autostart => {
-                        let on = snap.autostart;
-                        p.round(
-                            vb,
-                            R_CONTROL,
-                            if on { &p.br.success } else { &p.br.grid },
-                            None,
-                        );
-                        p.text(
-                            if on { "开" } else { "关" },
-                            vb,
-                            &p.fmt.center13,
-                            if on { &p.br.white } else { &p.br.muted },
-                        );
-                        p.text(
-                            &p.clip("改完立即生效（现读启动文件夹）", &p.fmt.text12, note_w),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    // 采集：默认关；打开就是全局键鼠监听（设置页那一行是唯一的入口）。
-                    Basic::Collector => {
-                        let on = vs.collector_on;
-                        let legacy = on && collect::legacy_running();
-                        p.round(
-                            vb,
-                            R_CONTROL,
-                            if on { &p.br.success } else { &p.br.grid },
-                            None,
-                        );
-                        p.text(
-                            if on { "已启用" } else { "未启用" },
-                            vb,
-                            &p.fmt.center13,
-                            if on { &p.br.white } else { &p.br.muted },
-                        );
-                        p.text(
-                            &p.clip(
-                                if legacy {
-                                    // 双计是"数字会悄悄翻倍"的那种错，必须钉在这一行上；
-                                    // 底部状态行会被别的操作覆盖掉。
-                                    "检测到旧版 FocusFlow.exe 也在采集：两处相加会让数字翻倍，只留一个"
-                                } else if on {
-                                    "全局键鼠监听已开；停用后要重启才彻底退出（[collector] enabled）"
-                                } else {
-                                    "已关闭；点一下开始采集（全局键鼠，只存本机）"
-                                },
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            if legacy { &p.br.danger } else { &p.br.muted },
-                        );
-                    }
-                    Basic::Pause => {
-                        let (label, bg, fg) = if !vs.collector_on {
-                            ("—", &p.br.grid, &p.br.muted)
-                        } else if vs.collector_paused {
-                            ("已暂停", &p.br.accent, &p.br.white)
-                        } else {
-                            ("采集中", &p.br.success, &p.br.white)
-                        };
-                        p.round(vb, R_CONTROL, bg, None);
-                        p.text(label, vb, &p.fmt.center13, fg);
-                        p.text(
-                            &p.clip(
-                                if !vs.collector_on {
-                                    "采集没启用，暂停无从谈起"
-                                } else if vs.collector_paused {
-                                    "已暂停；点一下继续（键鼠与设备计数一起恢复）"
-                                } else {
-                                    "点一下暂停：键鼠与设备计数一起停，不写配置、重启即恢复"
-                                },
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::Hotkey => {
-                        let on = vs.hotkey_on;
-                        p.round(
-                            vb,
-                            R_CONTROL,
-                            if on { &p.br.success } else { &p.br.grid },
-                            None,
-                        );
-                        p.text(
-                            if on { "开" } else { "关" },
-                            vb,
-                            &p.fmt.center13,
-                            if on { &p.br.white } else { &p.br.muted },
-                        );
-                        // 三个组合名不在这儿再摆一遍：下面各条就是它们，字号变大后这条
-                        // 会顶到右边那颗「开」按钮上。
-                        p.text(
-                            &p.clip(
-                                "总开关：开 = 注册下面各条；关 = 一条都不占用",
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::Snip => {
-                        p.round(vb, R_CONTROL, &p.br.accent, None);
-                        p.text("进标注", vb, &p.fmt.center13, &p.br.white);
-                        let annotate = snap_setting(snap, "hotkey", "snip_annotate");
-                        p.text(
-                            // 组合键是 config.ini 里那一行的原文（手改成什么样都收），
-                            // 而这一句的尾巴"框好之后 Enter 或 Ctrl+S 出图"才是要点。
-                            &p.clip(
-                                &format!("等于按热键 {annotate}；框好之后 Enter 或 Ctrl+S 出图"),
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::SnipQuick => {
-                        p.round(vb, R_CONTROL, &p.br.accent, None);
-                        p.text("松手即存", vb, &p.fmt.center13, &p.br.white);
-                        let snip = snap_setting(snap, "hotkey", "snip");
-                        p.text(
-                            &p.clip(
-                                &format!(
-                                    "等于按热键 {snip}；PNG 存 data/screenshots，同时复制到剪贴板"
-                                ),
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::SnipPin => {
-                        p.round(vb, R_CONTROL, &p.br.accent, None);
-                        p.text("并贴图", vb, &p.fmt.center13, &p.br.white);
-                        let snip_pin = snap_setting(snap, "hotkey", "snip_pin");
-                        p.text(
-                            &p.clip(
-                                &format!(
-                                    "等于按热键 {snip_pin}；框选松手即贴到桌面（同时存 PNG、进剪贴板），不能标注"
-                                ),
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::ClosePins => {
-                        let n = vs.pin_count;
-                        p.round(
-                            vb,
-                            R_CONTROL,
-                            if n == 0 { &p.br.grid } else { &p.br.accent },
-                            None,
-                        );
-                        p.text(
-                            if n == 0 { "没有贴图" } else { "关掉" },
-                            vb,
-                            &p.fmt.center13,
-                            if n == 0 { &p.br.muted } else { &p.br.white },
-                        );
-                        p.text(
-                            &p.clip(
-                                &format!(
-                                    "现在开着 {n} 张；拖动挪位、滚轮缩放、Esc/右键关单张（不另存）"
-                                ),
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::Floating => {
-                        let on = vs.floating_on;
-                        p.round(
-                            vb,
-                            R_CONTROL,
-                            if on { &p.br.success } else { &p.br.grid },
-                            None,
-                        );
-                        p.text(
-                            if on { "显示" } else { "隐藏" },
-                            vb,
-                            &p.fmt.center13,
-                            if on { &p.br.white } else { &p.br.muted },
-                        );
-                        p.text(
-                            &p.clip(
-                                "拖到哪记哪；双击卡片叫回主窗口（[floating] 段）",
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::Board => {
-                        let on = vs.board_on;
-                        p.round(
-                            vb,
-                            R_CONTROL,
-                            if on { &p.br.success } else { &p.br.grid },
-                            None,
-                        );
-                        p.text(
-                            if on { "显示" } else { "隐藏" },
-                            vb,
-                            &p.fmt.center13,
-                            if on { &p.br.white } else { &p.br.muted },
-                        );
-                        p.text(
-                            &p.clip(
-                                "关＝顶部少这一页，启动落在键鼠排行（[gui] show_board）",
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::Theme => {
-                        let dark = vs.dark;
-                        p.round(
-                            vb,
-                            R_CONTROL,
-                            if dark { &p.br.header } else { &p.br.accent },
-                            Some(&p.br.border),
-                        );
-                        p.text(
-                            if dark { "深色" } else { "浅色" },
-                            vb,
-                            &p.fmt.center13,
-                            &p.br.fg,
-                        );
-                        p.text(
-                            &p.clip(
-                                "点一下切换；配色照 tokens.css 的两套令牌（[gui] theme）",
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::WeeklyReport => {
-                        p.round(vb, R_CONTROL, &p.br.accent, None);
-                        p.text("生成", vb, &p.fmt.center13, &p.br.white);
-                        p.text(
-                            &p.clip(
-                                "汇总上周一~周日写到 data/reports/weekly-YYYY-MM-DD.md，缺了启动时补",
-                                &p.fmt.text12,
-                                note_w,
-                            ),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                    Basic::DataDir => {
-                        p.round(vb, R_CONTROL, &p.br.header, Some(&p.br.border));
-                        p.text("打开", vb, &p.fmt.center13, &p.br.fg);
-                        let dir_line = if snap.pending_move.is_empty() {
-                            format!(
-                                "{}（改目录要用下面的「更改数据文件夹」，重启后生效）",
-                                snap.data_home
-                            )
-                        } else {
-                            // 安排过但还没重启：这句话就是"为什么现在还在旧目录"的读数。
-                            format!(
-                                "现在：{}｜已安排搬到：{}（重启后执行，重启前请留着旧目录）",
-                                snap.data_home, snap.pending_move
-                            )
-                        };
-                        p.text(
-                            &p.clip(&dir_line, &p.fmt.text12, note_w),
-                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                            &p.fmt.text12,
-                            &p.br.muted,
-                        );
-                    }
-                }
-            }
-            SItem::Action(a) => {
-                // 数据操作行：左边是名字，右边一颗「执行」按钮，再右边一句后果说明。
-                let (label, desc, _) = ACTIONS[a];
-                p.text(
-                    label,
-                    rect(r.left + 12.0, y + 2.0, 240.0, 20.0),
-                    &p.fmt.row_name,
-                    &p.br.fg,
-                );
-                let enabled = !busy;
-                p.round(
-                    vb,
-                    6.0,
-                    if enabled { &p.br.accent } else { &p.br.grid },
-                    None,
-                );
-                p.text(
-                    if busy { "…" } else { "执行" },
-                    vb,
-                    &p.fmt.center13,
-                    if enabled { &p.br.white } else { &p.br.muted },
-                );
-                p.text(
-                    &p.clip(desc, &p.fmt.text12, note_w),
-                    rect(r.left + 12.0, y + 23.0, note_w, 17.0),
-                    &p.fmt.text12,
-                    &p.br.muted,
-                );
-            }
-        }
-    }
-
-    // 状态行
-    if let Some(line) = status {
-        // 哪些行算"要人处理"只写在 `status_is_warning` 一处，这里不抄第二份判据
-        let warn = status_is_warning(line);
-        // 预算按**这一格有多宽**算：搬迁没成那一句里有两个完整路径，实测能一路画到窗口
-        // 外面（DrawText 不按矩形裁切），而句尾恰恰是"搬到哪"这件事本身。
-        let status_w = card.right - card.left - 32.0;
-        // "要人处理"那一句除了换颜色，还加一档字重：底部这一行平时是背景信息，
-        // 红字加粗才是"现在就得看一眼"。夹取问的也是这一档自己：加粗比常规宽，
-        // 按常规档量会放行屏上真装不下的字。
-        let status_fmt = if warn {
-            &p.fmt.text12_em
-        } else {
-            &p.fmt.text12
-        };
-        let line = p.clip(line, status_fmt, status_w);
-        p.text(
-            &line,
-            rect(card.left + 16.0, card.bottom - 26.0, status_w, 18.0),
-            status_fmt,
-            if warn { &p.br.danger } else { &p.br.muted },
-        );
-    }
-
-    draw_vscroll(
-        p,
-        rect(
-            card.right - 11.0,
-            g.list_top,
-            6.0,
-            g.max_rows as f32 * g.row_h,
-        ),
-        count,
-        g.max_rows,
-        scroll,
-    );
 }
 
 // ===== 设备详情弹层 =====
@@ -6905,7 +6250,7 @@ pub(crate) fn content_top(view: usize) -> f32 {
     }
 }
 
-fn content_card(w: f32, h: f32, top: f32) -> D2D_RECT_F {
+pub(crate) fn content_card(w: f32, h: f32, top: f32) -> D2D_RECT_F {
     rect(16.0, top, w - 32.0, h - top - 16.0)
 }
 
@@ -12768,7 +12113,7 @@ fn combo_check(raw: &str, others: &[(&str, &str)]) -> Option<String> {
 /// 这一行是不是热键绑定之一；是的话返回它在 `COMBO_KEYS` 里的下标
 /// （0＝唤出、1＝松手即存、2＝并贴图、3＝进标注、4＝剪贴板）。画、命中、读数三处都问这一个函数，
 /// 免得"哪几行有小钮"这件事在三个地方各写一遍名单。
-fn hotkey_slot(section: &str, key: &str) -> Option<usize> {
+pub(crate) fn hotkey_slot(section: &str, key: &str) -> Option<usize> {
     if section != "hotkey" {
         return None;
     }
@@ -12777,7 +12122,7 @@ fn hotkey_slot(section: &str, key: &str) -> Option<usize> {
 
 /// 值框右沿那颗小钮的位置。**画与命中共用这一份**：两处各算一遍迟早漂开，
 /// 而漂开的症状是"看得见却点不到"或"点 A 改的是 B"。
-fn hotkey_btn_rect(vb: D2D_RECT_F) -> D2D_RECT_F {
+pub(crate) fn hotkey_btn_rect(vb: D2D_RECT_F) -> D2D_RECT_F {
     rect(vb.right - 40.0, vb.top + 1.0, 34.0, 24.0)
 }
 
@@ -13131,7 +12476,7 @@ fn clip_text_lines(p: &P<'_>, text: &str, f: &IDWriteTextFormat, width: f32, max
 /// 另外这几类也必须算：一条热键没注册上、以及截图那句"没存盘 / 图没编出来 / 剪贴板没进去"。
 /// 这些都要人去做点什么，用灰字画出来会被当成普通回执掠过去——旧 Webview 版给热键失败
 /// 就是红色的那一档。
-fn status_is_warning(line: &str) -> bool {
+pub(crate) fn status_is_warning(line: &str) -> bool {
     line.starts_with("注意")
         // 失败是这一类的主形状：备份/导出/导入/清理/压缩/开机自启/插件授权……
         // 一处一处列前缀会漏掉后来新增的动作；"失败"这两个字在回执里没有成功含义。
@@ -17123,8 +16468,8 @@ mod settings_type_tests {
         );
         assert!(!hit(r, 20.0, g.list_top + 5.0), "卡片左边距里不该亮");
         // 画 / 悬停 / 点击三处读同一个函数。
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+        // 画那一行已经搬到 `ui/views/settings.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod = crate::src_scan_util::prod_src();
         // 画那一行仍读同一个矩形；悬停与点击共用 `settings_row_at`（两处，少一处就是又分家）。
         assert!(
             prod.contains("let r = settings_row_rect(&g, w, y);"),
@@ -17268,17 +16613,13 @@ mod settings_type_tests {
     /// 只在屏上看得见，所以拿源码范围钉住。
     #[test]
     fn the_settings_page_draws_with_its_own_scale() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
+        // 整页已搬到 `ui/views/settings.rs`（O1.1）：扫这个文件本身，别再拿 `main.rs`
+        // 的范围按"下一个 fn"去切 —— 那里的下一个函数已经是别人了。
+        let src = include_str!("ui/views/settings.rs").replace("\r\n", "\n");
         let from = src
             .find("fn draw_settings(")
             .expect("设置页的绘制入口找不到了");
-        let rest = &src[from..];
-        let to = from
-            + rest[1..]
-                .find("\nfn ")
-                .map(|i| i + 1)
-                .expect("设置页的终点（下一个函数）找不到了");
-        let page = &src[from..to];
+        let page = &src[from..];
         for slot in ["settings_h", "row_name", "text12", "text13_em", "center13"] {
             let wired = ["&p.fmt.", slot].concat();
             assert!(page.contains(wired.as_str()), "这一档没接上：{wired}");
@@ -20854,9 +20195,8 @@ mod clip_tests {
     /// 矩形是**同一个宽度**（写死一个常数的话，窗口拖窄就又顶出去了）。
     #[test]
     fn the_two_long_text_rows_are_clipped_to_their_own_box() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-        let prod: String = src[..cut]
+        // 设置页的绘制已搬到 `ui/views/settings.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod: String = crate::src_scan_util::prod_src()
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
@@ -21256,9 +20596,11 @@ mod clip_tests {
     /// （2026-11-01 用 `search_geom_probe.ps1` + 连拍抓屏现量）。所以这里钉的是**角色从哪儿取**。
     #[test]
     fn the_hint_yields_the_box_to_the_control_that_owns_it() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-        let flat: String = src[..cut].chars().filter(|c| !c.is_whitespace()).collect();
+        // 提示字现在画在 `ui/views/settings.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let flat: String = crate::src_scan_util::prod_src()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         assert!(
             flat.contains("iffilter.is_empty()&&!vs.search_focused"),
             "父窗又无条件把提示字画进控件的矩形里了：有焦点时就是闪烁"
@@ -24326,6 +23668,7 @@ mod src_scan_util {
             include_str!("ui/views/board.rs"),
             include_str!("ui/views/detail.rs"),
             include_str!("ui/views/analytics.rs"),
+            include_str!("ui/views/settings.rs"),
             include_str!("ui/views/table.rs"),
         ] {
             out.push_str(&f.replace("\r\n", "\n"));
