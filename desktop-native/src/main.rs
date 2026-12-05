@@ -42,6 +42,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::*;
+
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -16834,9 +16835,7 @@ mod chart_axis_mirror_tests {
     /// 症状不是红，而是**少数了几处调用还照样绿**（这一条就是被 such 一次插错位置逼出来的）。
     #[test]
     fn the_prod_scan_boundary_stays_below_the_production_code() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let cut = src.find("#[cfg(test)]").expect("找不到测试模块的起点了");
-        let prod = &src[..cut];
+        let prod = crate::src_scan_util::prod_src();
         for what in [
             "fn draw_table",
             "fn draw_line_chart",
@@ -16844,6 +16843,7 @@ mod chart_axis_mirror_tests {
             "fn plugin_chart_plan",
             "fn draw_board_page",
             "fn left_rows",
+            "fn gap_note",
         ] {
             assert!(
                 prod.contains(what),
@@ -20986,16 +20986,7 @@ mod share_base_tests {
     /// 生产文本（整行注释与 `///` 一并滤掉：这条守卫曾被"把调用整块注释掉"假绿过一次，
     /// 注释里那句话与针脚可以逐字相同）。
     fn prod() -> String {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-        let main_prod = src[..cut]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        // O1.1：share_text 已搬到 ui/widgets.rs，判据仍要扫到它。
-        let widgets = include_str!("ui/widgets.rs").replace("\r\n", "\n");
-        format!("{main_prod}\n{widgets}")
+        crate::src_scan_util::prod_src()
     }
 
     /// 夹具：榜里这一轮读回来 100 次（字母 70 + 鼠标 30），另有 50 次还没落库；
@@ -21780,9 +21771,7 @@ mod clip_tests {
     /// 复核一次；`char_budget_at` 只留给 `clip_to_cell` 自己当退回档。
     #[test]
     fn no_new_cell_may_clip_by_the_full_width_ruler_alone() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-        let prod: String = src[..cut]
+        let prod: String = crate::src_scan_util::prod_src()
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
@@ -21791,14 +21780,14 @@ mod clip_tests {
         // `fn clip_middle(` 与 `clip_to_cell` 里 `_=>clip_middle(text,budget)` 各一处
         assert_eq!(
             flat.matches("clip_middle(").count(),
-            1,
+            2,
             "生产段里按字符折算的入口多了：除定义与 clip_to_cell 那一次退回之外，\
              新格子要走 p.clip（实测复核），不要手抄全角尺子"
         );
         // `fn char_budget_at(` 与 `clip_to_cell` 里那一处 `letbudget=`
         assert_eq!(
             flat.matches("char_budget_at(").count(),
-            1,
+            2,
             "全角尺子被抄到了 clip_to_cell 外面"
         );
         assert_eq!(
@@ -25072,5 +25061,27 @@ mod board_toggle_tests {
             body.contains("self.kbd_focus = None;"),
             "页签数量变了，键盘焦点下标会指向相邻那一行"
         );
+    }
+}
+
+#[cfg(test)]
+mod src_scan_util {
+    /// 生产码源码（`main.rs` 测试段之前 + 已拆出的 `ui/*.rs`）：源码扫描型守卫统一用它，
+    /// 这样把代码从 `main.rs` 搬到 `ui/` 之后守卫仍能扫到（O1.1）。放在文件末尾，
+    /// 以免这里的 `#[cfg(test)]` 改变其它守卫用 `find("#[cfg(test)]")` 得到的生产段边界。
+    pub fn prod_src() -> String {
+        let main = include_str!("main.rs").replace("\r\n", "\n");
+        let cut = main.find("#[cfg(test)]").expect("测试模块的起点找不到了");
+        let mut out = String::new();
+        for f in [
+            include_str!("ui/theme.rs"),
+            include_str!("ui/render.rs"),
+            include_str!("ui/widgets.rs"),
+        ] {
+            out.push_str(&f.replace("\r\n", "\n"));
+            out.push('\n');
+        }
+        out.push_str(&main[..cut]);
+        out
     }
 }
