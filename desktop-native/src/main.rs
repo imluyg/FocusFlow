@@ -29,6 +29,7 @@ use ui::views::analytics::*;
 use ui::views::board::*;
 use ui::views::detail::*;
 use ui::views::placeholder::*;
+use ui::views::plugins::*;
 use ui::views::settings::*;
 use ui::views::table::*;
 use ui::widgets::*;
@@ -190,48 +191,48 @@ static MAIN_MAXIMIZE_ON_SHOW: std::sync::atomic::AtomicBool =
 
 /// 插件页的一行。
 #[derive(Clone, Debug)]
-struct PluginRow {
-    name: String,
-    desc: String,
-    version: String,
-    author: String,
+pub(crate) struct PluginRow {
+    pub(crate) name: String,
+    pub(crate) desc: String,
+    pub(crate) version: String,
+    pub(crate) author: String,
     /// 文件名（不含扩展名）：启用状态的持久化标识。
-    stem: String,
-    enabled: bool,
-    loaded: bool,
-    error: Option<String>,
+    pub(crate) stem: String,
+    pub(crate) enabled: bool,
+    pub(crate) loaded: bool,
+    pub(crate) error: Option<String>,
     /// 出自内置那一处目录 = 画在「内置模块」那一栏。身份读的是 core 交回的
     /// `DiscoveredPlugin.source`（位置说了算，不看脚本自己写的常量）。
-    builtin: bool,
+    pub(crate) builtin: bool,
     /// 常驻标签（内置由位置强制，用户装的认自己声明的 `PLUGIN_LIFECYCLE`）。
-    resident: bool,
+    pub(crate) resident: bool,
     /// 声明那一格的原料：`PLUGIN_API` / `PLUGIN_PERMISSIONS` / `PLUGIN_REFRESH_MS` /
     /// `PLUGIN_MIN_APP`，以及这一份 `state.json` 的占用与最近一次写不进去的原因。
-    api: u32,
-    permissions: usize,
+    pub(crate) api: u32,
+    pub(crate) permissions: usize,
     /// 声明的那几项权限的名字（要点授权的插件必须让用户**看得见要点什么**，
     /// 只报"权限 2 项"等于让人闭着眼睛点同意）。
-    permission_names: Vec<String>,
+    pub(crate) permission_names: Vec<String>,
     /// 授权那一头的结论，core 算好的那一份（页面不许自己再判一次）。
-    grant_note: String,
+    pub(crate) grant_note: String,
     /// 需不需要用户点一颗「授权」：只有「没授权过」与「权限变了」这两档给按钮。
-    needs_grant: bool,
+    pub(crate) needs_grant: bool,
     /// 这一格的面板被慢熔断降频了（方案 3.9 那一列「该插件较慢」）。
     ///
     /// 读的是 core 那份账本，页面不自己数耗时：两处各数一遍就会出现"页面上没标、
     /// 而它其实已经每秒只刷一次"这种说不清的落差。
-    slow: bool,
+    pub(crate) slow: bool,
     /// 这一格**为什么没活着**（`panel` 那一档在等面板、常驻额度排到了队尾）。
-    note: Option<String>,
-    refresh_ms: u64,
-    min_app: String,
-    store_bytes: Option<usize>,
-    store_error: Option<String>,
+    pub(crate) note: Option<String>,
+    pub(crate) refresh_ms: u64,
+    pub(crate) min_app: String,
+    pub(crate) store_bytes: Option<usize>,
+    pub(crate) store_error: Option<String>,
     /// 这一格的耗时与历史那一句话（core 的台账算好的那一份）。
     ///
     /// `None` = 什么都没跑过，页面上**不画这一格**；画一句"还没有记录"进每一行，
     /// 就是把"没轮到它跑"与"跑过且没问题"折成同一句的那种噪声。
-    health: Option<String>,
+    pub(crate) health: Option<String>,
 }
 
 impl PluginRow {
@@ -240,7 +241,7 @@ impl PluginRow {
     /// 只列**与缺省不同**的那些（`API 1`、`面板`、`0ms`、空权限都不出声），
     /// 于是随包那五个一字未改的脚本这一格是空的 —— 屏上不会多出五排没人看得懂的小字。
     /// 每一项都读 core 交回的那份清单，不是在这里再算一遍。
-    fn declaration(&self) -> String {
+    pub(crate) fn declaration(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.resident {
             parts.push("常驻".to_string());
@@ -284,7 +285,7 @@ impl PluginRow {
     /// 四种结局各有各的话，顺序不能反：加载失败 > 存储写不进去 > 启用了却没加载上 > 简介。
     /// `store_error` 这一句从前只在日志里，屏上一片安静 —— 用户以为插件存成功了，
     /// 重启才发现那一份没落盘（去抖那一头失败时唯一的通知就是这一格）。
-    fn second_line(&self) -> (String, bool) {
+    pub(crate) fn second_line(&self) -> (String, bool) {
         if let Some(e) = &self.error {
             (format!("加载失败：{}", one_line(e, 72)), true)
         } else if let Some(w) = &self.store_error {
@@ -320,7 +321,7 @@ struct UninstallPrompt {
 
 /// 插件页那一列从上到下的一格。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PluginSlot {
+pub(crate) enum PluginSlot {
     /// 分栏表头（`扩展插件` 那一栏在没有条目时不画表头，见 [`plugin_slots`]）
     Header(&'static str),
     /// 第 N 行（下标指进 `&[PluginRow]`，命中与开关都按它算）
@@ -333,7 +334,7 @@ enum PluginSlot {
 /// 滚轮上限），三处都要知道"第 vis 格上有没有表头"。表头占一格行高，
 /// 一屏能装的行数因此比原来少两格 —— 三处各算各的话，症状就是"点开关点到隔壁那一行"。
 /// 分组只按 `builtin` 那一位切（= core 的 `source`），不看名字里有没有"内置"。
-fn plugin_slots(rows: &[PluginRow]) -> Vec<PluginSlot> {
+pub(crate) fn plugin_slots(rows: &[PluginRow]) -> Vec<PluginSlot> {
     let mut out: Vec<PluginSlot> = Vec::with_capacity(rows.len() + 2);
     for (group, title) in [(true, "内置模块"), (false, "扩展插件")] {
         let ids: Vec<usize> = (0..rows.len())
@@ -9497,7 +9498,7 @@ fn draw_plugin_modal(p: &P<'_>, w: f32, h: f32, m: &ModalRef<'_>) {
 /// ⚠ 第三个读数 `max_rows` 数的是**格子**（表头 + 行），不是行数 —— 两栏分组之后
 /// 一屏能装的行数少了最多两格。三个读者（画 / 悬停 / 点击 / 滚轮上限）都必须按
 /// [`plugin_slots`] 的那张表来数，各数各的就会"亮一行、点另一行"。
-fn plugin_geom(_w: f32, h: f32) -> (f32, f32, usize) {
+pub(crate) fn plugin_geom(_w: f32, h: f32) -> (f32, f32, usize) {
     let list_top = content_top(V_PLUGINS) + 44.0;
     let row_h = 46.0;
     let max_rows = ((((h - 32.0) - list_top) / row_h).floor() as usize).max(1);
@@ -9509,7 +9510,7 @@ fn plugin_geom(_w: f32, h: f32) -> (f32, f32, usize) {
 /// 三个读者共用这一份：从前悬停只判 `y`，指针落在卡片左右 16px 的边距里也会亮起
 /// 那一行 —— "亮的区域"与"点得到的区域"不是同一个。左右边界由卡片的内边距决定
 /// （卡片从 16 起、内容再缩 16），与 [`plugin_geom`] 的纵向几何各管一维。
-fn plugin_row_rect(w: f32, y: f32, row_h: f32) -> D2D_RECT_F {
+pub(crate) fn plugin_row_rect(w: f32, y: f32, row_h: f32) -> D2D_RECT_F {
     rect(32.0, y, w - 64.0, row_h - 4.0)
 }
 
@@ -9549,7 +9550,7 @@ fn plugin_list_row_at(
 /// 两处各写一遍是本仓反复出现过的那类缺陷：画在 A、命中在 B ⇒ 屏上有一颗看得见的按钮
 /// 点下去没反应，而没有任何一条用例说得清它为什么不动。摆在启用开关**左边**，
 /// 同一行同一高度，用户视线不用跳。
-fn plugin_grant_rect(row_right: f32, y: f32) -> D2D_RECT_F {
+pub(crate) fn plugin_grant_rect(row_right: f32, y: f32) -> D2D_RECT_F {
     rect(row_right - 76.0 - 66.0, y + 9.0, 58.0, 24.0)
 }
 
@@ -9560,12 +9561,12 @@ fn plugin_grant_rect(row_right: f32, y: f32) -> D2D_RECT_F {
 /// 授权要办"留的一个固定读法。
 ///
 /// 它也是这一页最左边的那颗按钮，第二行正文的宽度按它的左沿收（见 `draw_plugins`）。
-fn plugin_detail_rect(row_right: f32, y: f32) -> D2D_RECT_F {
+pub(crate) fn plugin_detail_rect(row_right: f32, y: f32) -> D2D_RECT_F {
     rect(row_right - 76.0 - 66.0 - 66.0, y + 9.0, 58.0, 24.0)
 }
 
 /// 插件页右上角的「安装插件包…」按钮。画与命中读同一个表达式。
-fn plugin_install_rect(card: D2D_RECT_F) -> D2D_RECT_F {
+pub(crate) fn plugin_install_rect(card: D2D_RECT_F) -> D2D_RECT_F {
     rect(card.right - 16.0 - 132.0, card.top + 8.0, 132.0, 26.0)
 }
 
@@ -9669,218 +9670,12 @@ fn uninstall_line(
     }
 }
 
-fn draw_plugins(
-    p: &P<'_>,
-    w: f32,
-    h: f32,
-    rows: &[PluginRow],
-    err: Option<&str>,
-    vs: ViewState,
-    tip: &mut Option<(String, D2D_RECT_F)>,
-) {
-    let card = content_card(w, h, content_top(V_PLUGINS));
-    p.card(card, R_CARD);
-    p.text(
-        "插件",
-        rect(card.left + 16.0, card.top + 12.0, 80.0, 22.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-    // 这一行说的必须是清单真正来自的那几处：抄一份"内置 + 数据目录"的字面量，
-    // 用户开着回滚开关时就会照屏上那个目录放插件、放下去不加载。
-    let dirs = focusflow_core::paths::plugin_scan_dirs(
-        focusflow_core::config::instance().get_bool("plugins", "legacy_layout", false),
-    )
-    .iter()
-    .map(|d| d.display().to_string())
-    .collect::<Vec<_>>()
-    .join(" / ");
-    let cap_mb =
-        focusflow_core::plugins::manager::memory_limit_mb(focusflow_core::config::instance())
-            as u64;
-    // 这一格的宽度：左边让给「插件」那两个字，右边让给安装按钮（148 + 12 的缝）。
-    // 目录路径的尾巴才是"到底在哪儿"，所以 `p.clip` 夹中间、两头都留。
-    let heading_w = card.right - card.left - 32.0 - 58.0 - 160.0;
-    p.text(
-        &p.clip(
-            &plugin_heading(rows, cap_mb, &dirs),
-            &p.fmt.caption,
-            heading_w,
-        ),
-        rect(card.left + 58.0, card.top + 15.0, heading_w, 18.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-    // 安装入口的按钮位置固定在这一页右上角：与命中读同一份几何。
-    let install = plugin_install_rect(card);
-    p.round(install, R_CONTROL, &p.br.header, Some(&p.br.border));
-    p.text("安装插件包…", install, &p.fmt.center_small, &p.br.fg);
-
-    if let Some(e) = err {
-        p.text(
-            &p.clip(
-                &format!("插件目录读不出来：{e}"),
-                &p.fmt.caption,
-                card.right - card.left - 32.0,
-            ),
-            rect(
-                card.left + 16.0,
-                card.top + 36.0,
-                card.right - card.left - 32.0,
-                18.0,
-            ),
-            &p.fmt.caption,
-            &p.br.danger,
-        );
-        return;
-    }
-
-    let (list_top, row_h, max_rows) = plugin_geom(w, h);
-    // 一列格子 = 两栏表头 + 各行（[`plugin_slots`]）。滚动与命中都按**格子**走，
-    // 而 `vs.sel` / `vs.hover` 记的还是行号 —— 表头不能被选中，也不该顶掉一行的名额。
-    let slots = plugin_slots(rows);
-    let scroll = vs.scroll.min(slots.len().saturating_sub(max_rows));
-    for vis in 0..max_rows {
-        let Some(slot) = slots.get(scroll + vis) else {
-            break;
-        };
-        let y = list_top + vis as f32 * row_h;
-        let idx = match slot {
-            PluginSlot::Header(title) => {
-                p.text(
-                    title,
-                    rect(
-                        card.left + 16.0,
-                        y + 4.0,
-                        card.right - card.left - 32.0,
-                        18.0,
-                    ),
-                    &p.fmt.caption,
-                    &p.br.muted,
-                );
-                continue;
-            }
-            PluginSlot::Row(i) => *i,
-        };
-        let row = &rows[idx];
-        let r = plugin_row_rect(w, y, row_h);
-        if vs.sel == Some(idx) {
-            p.round(r, R_CONTROL, &p.br.accent_soft, None);
-        } else if vs.hover == Some(idx) {
-            p.fill(r, &p.br.row_hover);
-        }
-        let name_cell = rect(r.left + 8.0, y + 5.0, 240.0, 18.0);
-        let clipped = p.clip(&row.name, &p.fmt.body, 240.0);
-        note_tooltip(tip, vs, name_cell, &row.name, clipped != row.name);
-        p.text(&clipped, name_cell, &p.fmt.body, &p.br.fg);
-        p.text(
-            &p.clip(
-                &format!("v{} · {}", row.version, row.author),
-                &p.fmt.caption,
-                260.0,
-            ),
-            rect(r.left + 250.0, y + 7.0, 260.0, 16.0),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-        // 声明那一格：宽度与画它的矩形取同一个表达式（这一页的字体全是 NO_WRAP，
-        // 而 `DrawText` 不按矩形裁切 —— 不夹就是画到窗口外）。右边留的是**最左那颗
-        // 按钮**（详情）的左沿，不是开关的左沿：留成 92 时这一段会画到按钮底下。
-        let decl_w = r.right - (r.left + 520.0) - 216.0;
-        let decl = row.declaration();
-        if !decl.is_empty() && decl_w > 20.0 {
-            p.text(
-                &p.clip(&decl, &p.fmt.caption, decl_w),
-                rect(r.left + 520.0, y + 7.0, decl_w, 16.0),
-                &p.fmt.caption,
-                &p.br.muted,
-            );
-        }
-        // 启用开关（只画；命中在 on_click 里用同一份几何）
-        let vb = rect(r.right - 76.0, y + 9.0, 60.0, 24.0);
-        p.round(
-            vb,
-            R_CONTROL,
-            if row.enabled {
-                &p.br.success
-            } else {
-                &p.br.grid
-            },
-            None,
-        );
-        p.text(
-            if row.enabled { "开" } else { "关" },
-            vb,
-            &p.fmt.center_small,
-            if row.enabled {
-                &p.br.white
-            } else {
-                &p.br.muted
-            },
-        );
-        // 「授权」那颗只在真需要点的那两档出现（没授权过 / 权限变了）：给内置模块或
-        // 已经授权过的插件画一颗点了没用的按钮，是这一页最容易让人怀疑"是不是坏了"的东西。
-        if row.needs_grant {
-            let gb = plugin_grant_rect(r.right, y);
-            p.round(gb, R_CONTROL, &p.br.danger, None);
-            p.text("授权", gb, &p.fmt.center_small, &p.br.white);
-        }
-        // 「详情」每一行都有：四类钩子的耗时与错误历史只在那一页看得到，而它不加载插件
-        // （读的是台账与清单），所以给停用/加载失败的格子也留一条入口。
-        let db = plugin_detail_rect(r.right, y);
-        p.round(db, R_CONTROL, &p.br.header, Some(&p.br.border));
-        p.text("详情", db, &p.fmt.center_small, &p.br.fg);
-        // 第二行：坏消息说坏消息，否则说它是什么。
-        // 分支收在 [`PluginRow::second_line`] 里（这一格与画它的矩形取同一个宽度表达式）——
-        // `one_line` 那个 72 是"多少个字符"，不是"这一格装得下多少"：72 个汉字约 900 px，
-        // 比格子宽一倍，所以夹取必须按 desc_w 算。
-        // 第二行与声明那一格共用同一条右界（最左那颗按钮的左沿）：只留开关那 92 的话，
-        // 一句长原因会画到「详情」「授权」两颗按钮底下 —— 这一条在加详情那颗时就该并进来。
-        let desc_w = r.right - r.left - 216.0;
-        let (line, bad) = row.second_line();
-        p.text(
-            &p.clip(&line, &p.fmt.caption, desc_w),
-            rect(r.left + 8.0, y + 23.0, desc_w, 16.0),
-            &p.fmt.caption,
-            if bad { &p.br.danger } else { &p.br.muted },
-        );
-    }
-
-    draw_vscroll(
-        p,
-        rect(w - 32.0 - 11.0, list_top, 6.0, max_rows as f32 * row_h),
-        slots.len(),
-        max_rows,
-        scroll,
-    );
-
-    if rows.is_empty() {
-        p.text(
-            // 说的是**用户能写的那一格**：内置那一处随包发布、也不该由用户改。
-            // 具体路径页顶那一行已经印着（与清单同一把尺子 `plugin_scan_dirs`），
-            // 这一句只指方向，别在这里抄第二份路径。
-            &p.clip(
-                // 两条入口都说出来：右上角那颗按钮是"装进来的包"，`.lua` 是"手放的脚本"。
-                &format!(
-                    "还没有插件：点右上角安装插件包，或把一个 .lua 放进 {}",
-                    focusflow_core::paths::plugins_user_dir().display()
-                ),
-                &p.fmt.center_small,
-                card.right - card.left,
-            ),
-            rect(card.left, card.top + 120.0, card.right - card.left, 20.0),
-            &p.fmt.center_small,
-            &p.br.muted,
-        );
-    }
-}
-
 /// 插件页顶上那句话：「N 个 · 已加载 M 个常驻（每格内存上限 X MB）· 目录 …」。
 ///
 /// 只报**数得清**的两样：常驻里**真装上了**的个数，与每格的配置上限。**不印合计占用** ——
 /// mlua 只有 `set_memory_limit`、没有"这个 VM 此刻占多少"的读数；按进程私有字节摊出来的
 /// 那个数不是每插件的事实，拿它当读数等于把估算印成测量（方案 ADR-10）。
-fn plugin_heading(rows: &[PluginRow], cap_mb: u64, dirs: &str) -> String {
+pub(crate) fn plugin_heading(rows: &[PluginRow], cap_mb: u64, dirs: &str) -> String {
     let residents = rows.iter().filter(|r| r.resident && r.loaded).count();
     format!(
         "{} 个 · 已加载 {residents} 个常驻（每格内存上限 {cap_mb} MB） · 目录 {dirs}",
@@ -21579,11 +21374,8 @@ mod plugin_page_tests {
     /// 按钮的几何只有一份：画它的这一头与点它的那一头共用同一个函数（命中条件也是同一句）。
     #[test]
     fn the_grant_button_geometry_is_not_copied() {
-        let code = include_str!("../src/main.rs").replace("\r\n", "\n");
-        let at = code
-            .find("mod plugin_page_tests {")
-            .expect("插件页那一套用例的模块起点找不到了");
-        let prod = &code[..at];
+        // 画那一处已经搬到 `ui/views/plugins.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod = crate::src_scan_util::prod_src();
         assert_eq!(
             prod.matches("fn plugin_grant_rect(").count(),
             1,
@@ -21606,11 +21398,8 @@ mod plugin_page_tests {
     /// 计数固定成 3（定义 + 画 + 命中），多出来的一处就是有人抄了第二份几何。
     #[test]
     fn the_detail_button_is_drawn_and_hit_from_one_expression() {
-        let code = include_str!("../src/main.rs").replace("\r\n", "\n");
-        let at = code
-            .find("mod plugin_page_tests {")
-            .expect("插件页那一套用例的模块起点找不到了");
-        let prod = &code[..at];
+        // 画那一处已经搬到 `ui/views/plugins.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod = crate::src_scan_util::prod_src();
         assert_eq!(
             prod.matches("fn plugin_detail_rect(").count(),
             1,
@@ -21706,11 +21495,8 @@ mod plugin_page_tests {
     /// 用户点「取消」落到的可能是「卸载并删除设置」。
     #[test]
     fn the_install_and_uninstall_buttons_have_one_geometry() {
-        let code = include_str!("../src/main.rs").replace("\r\n", "\n");
-        let at = code
-            .find("mod plugin_page_tests {")
-            .expect("插件页那一套用例的模块起点找不到了");
-        let prod = &code[..at];
+        // 画那一处已经搬到 `ui/views/plugins.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod = crate::src_scan_util::prod_src();
         for (name, head, want) in [
             ("plugin_install_rect", "fn plugin_install_rect(", 4),
             ("detail_uninstall_rect", "fn detail_uninstall_rect(", 4),
@@ -22089,8 +21875,8 @@ mod plugin_page_tests {
     /// 只查函数名在不在会被注释顶班。
     #[test]
     fn every_plugin_page_consumer_reads_the_same_slot_table() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+        // 画这一页已经搬到 `ui/views/plugins.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod = crate::src_scan_util::prod_src();
         let code: String = prod
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -22136,8 +21922,8 @@ mod plugin_page_tests {
         assert!(!hit(r, 100.0, 300.0 + row_h - 3.0), "行间空档不归这一行");
 
         // 画 / 悬停 / 点击三处读同一个函数，不是各写一套坐标。
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+        // 画这一页已经搬到 `ui/views/plugins.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod = crate::src_scan_util::prod_src();
         for needle in [
             "let r = plugin_row_rect(w, y, row_h);",
             "let row_rect = plugin_row_rect(w, y0, row_h);",
@@ -22301,8 +22087,8 @@ mod plugin_page_tests {
     /// 实际只有 4096；写 0 时说 0、VM 是 1 —— 两处各说一套。
     #[test]
     fn the_plugin_page_takes_the_memory_cap_from_core() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+        // 画这一页已经搬到 `ui/views/plugins.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod = crate::src_scan_util::prod_src();
         assert!(
             prod.contains("plugins::manager::memory_limit_mb("),
             "页面没读 core 那个上限（自己 parse 一份就是两套账）"
@@ -23363,8 +23149,8 @@ mod ux_polish_tests {
     /// 键盘与右键复制的接线：光有函数名不算，得真的挂在消息循环上。
     #[test]
     fn keyboard_and_copy_are_wired_to_the_message_loop() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+        // 画这一页已经搬到 `ui/views/plugins.rs`（O1.1）：扫生产码要用 `prod_src()`。
+        let prod = crate::src_scan_util::prod_src();
         for needle in [
             "app.handle_nav_key(hwnd, w.0)",
             "app.focus_search(hwnd)",
@@ -23665,6 +23451,7 @@ mod src_scan_util {
             include_str!("ui/widgets.rs"),
             include_str!("ui/views/mod.rs"),
             include_str!("ui/views/placeholder.rs"),
+            include_str!("ui/views/plugins.rs"),
             include_str!("ui/views/board.rs"),
             include_str!("ui/views/detail.rs"),
             include_str!("ui/views/analytics.rs"),

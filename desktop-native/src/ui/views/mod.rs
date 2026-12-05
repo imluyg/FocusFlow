@@ -3,5 +3,6 @@ pub mod analytics;
 pub mod board;
 pub mod detail;
 pub mod placeholder;
+pub mod plugins;
 pub mod settings;
 pub mod table;
