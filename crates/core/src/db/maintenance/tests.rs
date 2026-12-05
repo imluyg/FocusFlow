@@ -1,7 +1,8 @@
+use super::reset::*;
 use super::*;
 
-/// 生产码源码：`mod.rs` + `archive.rs` + `backup.rs` + `cleanup.rs` 拼起来（O1.2 把归档域、
-/// 备份/轮转/指纹、清理/VACUUM 这几大块分文件拆出去了）。
+/// 生产码源码：`mod.rs` + `archive.rs` + `backup.rs` + `cleanup.rs` + `reset.rs` 拼起来
+/// （O1.2 把归档域、备份/轮转/指纹、清理/VACUUM、重置/自愈这几大块分文件拆出去了）。
 ///
 /// 两个文件都在 `#[cfg(test)]` 之前收尾，所以各切一刀再拼 —— 扫描口径与拆分前那份
 /// 单文件完全一致（拆分前是"整份文件切在 `#[cfg(test)]`"）。
@@ -12,6 +13,7 @@ fn prod_src() -> String {
         include_str!("archive.rs"),
         include_str!("backup.rs"),
         include_str!("cleanup.rs"),
+        include_str!("reset.rs"),
     ] {
         let s = f.replace("\r\n", "\n");
         let cut = s.find("#[cfg(test)]").unwrap_or(s.len());
