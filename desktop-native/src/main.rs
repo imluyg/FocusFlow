@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ui::render::*;
 use ui::theme::*;
+use ui::views::analytics::*;
 use ui::views::board::*;
 use ui::views::detail::*;
 use ui::views::placeholder::*;
@@ -6819,7 +6820,7 @@ pub(crate) struct ViewState {
     view: usize,
     /// 看板页签这一帧出不出（App 里的运行时镜像；画页签与命中同一份）。
     board_on: bool,
-    atab: usize,
+    pub(crate) atab: usize,
     rank_tab: usize,
     rank_filter: usize,
     scroll: usize,
@@ -6838,8 +6839,8 @@ pub(crate) struct ViewState {
     editing: Option<usize>,
     /// 按下录入开着的那条热键（`settings` 下标）；那一行的值框要改成"请按下组合…"。
     capturing: Option<usize>,
-    heat_hover: Option<usize>,
-    chart_hover: Option<usize>,
+    pub(crate) heat_hover: Option<usize>,
+    pub(crate) chart_hover: Option<usize>,
     /// 全局热键此刻是否真的注册着（不是配置键，是运行时状态）。
     hotkey_on: bool,
     /// 各条绑定各自注册上了没有，顺序同 `COMBO_KEYS`
@@ -7450,9 +7451,9 @@ fn nav_step(view: usize, dir: isize, show_board: bool) -> usize {
 }
 
 /// 活跃分析页的子页签（趋势 / 小时 / 星期 / 热力）。
-const ATABS: [&str; 4] = ["趋势", "小时", "星期", "热力"];
+pub(crate) const ATABS: [&str; 4] = ["趋势", "小时", "星期", "热力"];
 
-fn atab_tabs() -> [D2D_RECT_F; 4] {
+pub(crate) fn atab_tabs() -> [D2D_RECT_F; 4] {
     let mut out = [rect(0.0, 0.0, 0.0, 0.0); 4];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = rect(16.0 + i as f32 * 68.0, 258.0, 64.0, 24.0);
@@ -7495,17 +7496,17 @@ fn draw_dashboard(
 }
 
 /// 活跃分析页的内容区（子页签下面那一大块）。
-fn analytics_content(w: f32, h: f32) -> D2D_RECT_F {
+pub(crate) fn analytics_content(w: f32, h: f32) -> D2D_RECT_F {
     rect(16.0, 292.0, w - 32.0, h - 292.0 - 16.0)
 }
 
 /// 每日目标条的位置（分析页顶部）。
-fn goal_strip_rect(w: f32) -> D2D_RECT_F {
+pub(crate) fn goal_strip_rect(w: f32) -> D2D_RECT_F {
     rect(16.0, 204.0, w - 32.0, 46.0)
 }
 
 /// 每日目标条：今日进度 / 连续打卡 / 。
-fn draw_goal_strip(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
+pub(crate) fn draw_goal_strip(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
     p.card(r, R_CARD);
     let pad = 14.0;
     let Some(g) = &snap.goal else {
@@ -7589,55 +7590,11 @@ fn draw_goal_strip(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
     }
 }
 
-/// 活跃分析页：四个子页。
-fn draw_analytics(p: &P<'_>, w: f32, h: f32, snap: &Snapshot, vs: ViewState) {
-    draw_goal_strip(p, goal_strip_rect(w), snap);
-    let m = 16.0;
-    for (i, label) in ATABS.iter().enumerate() {
-        let r = atab_tabs()[i];
-        let active = vs.atab == i;
-        if active {
-            p.round(r, R_CONTROL, &p.br.accent, None);
-        } else {
-            p.round(r, R_CONTROL, &p.br.card, Some(&p.br.border));
-            if vs.ctl == Some(Ctl::ATab(i as u8)) {
-                p.round(r, R_CONTROL, &p.br.hover, None);
-            }
-        }
-        p.text(
-            label,
-            rect(r.left, r.top, r.right - r.left, r.bottom - r.top),
-            &p.fmt.tab,
-            if active { &p.br.white } else { &p.br.muted },
-        );
-    }
-
-    let content = analytics_content(w, h);
-    match vs.atab {
-        0 => {
-            // 趋势图：与排行页右侧那张同一个画函数，这里只是给它整块宽度。
-            draw_line_chart(p, chart_card(content), snap, vs.chart_hover);
-        }
-        1 => {
-            draw_hourly(p, chart_card(content), snap, vs.chart_hover);
-        }
-        2 => {
-            // 星期分布不接悬停：那七根的数本来就已经印在每根柱顶上了，压上去再读一遍
-            // 是装饰，不是读数。
-            draw_weekday(p, chart_card(content), snap);
-        }
-        _ => {
-            draw_heat(p, content, snap, vs.heat_hover);
-        }
-    }
-    let _ = m;
-}
-
 /// 柱顶那个数字要占的那一条带头（与下面画数字的 `- 18.0` 同一份）。
 pub(crate) const WEEKDAY_VALUE_HEADROOM: f32 = 18.0;
 
 /// 星期分布。
-fn draw_weekday(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
+pub(crate) fn draw_weekday(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
     p.card(r, R_CARD);
     let pad = 16.0;
     p.text(
@@ -7873,7 +7830,7 @@ fn heat_keys() -> Vec<HeatKey> {
     out
 }
 
-fn draw_heat(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
+pub(crate) fn draw_heat(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
     p.card(r, R_CARD);
     p.text(
         "键盘热力",
@@ -12608,7 +12565,7 @@ fn table_footer_text(snap: &Snapshot, lane: &str, tab: usize) -> String {
 }
 
 /// 分析页那张图卡：画图与命中测试算的是同一个矩形，两边不许各摆一份数字。
-fn chart_card(content: D2D_RECT_F) -> D2D_RECT_F {
+pub(crate) fn chart_card(content: D2D_RECT_F) -> D2D_RECT_F {
     // 固定 300 只在窗口够高时才成立：最小窗口（960×480 DIP）下内容区只有 172 高，
     // 照画 300 会把卡片和柱/点一起伸到窗口下面。高度跟随内容区，上限仍是 300。
     let h = (content.bottom - content.top).clamp(0.0, 300.0);
@@ -12779,7 +12736,7 @@ fn draw_plugin_chart(p: &P<'_>, r: D2D_RECT_F, kind: &str, labels: &[String], po
     }
 }
 
-fn draw_line_chart(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
+pub(crate) fn draw_line_chart(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
     p.card(r, R_CARD);
     let pad = 12.0;
     p.text(
@@ -12902,7 +12859,7 @@ fn draw_line_chart(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usiz
     }
 }
 
-fn draw_hourly(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
+pub(crate) fn draw_hourly(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
     p.card(r, R_CARD);
     let pad = 12.0;
     p.text(
@@ -17124,9 +17081,7 @@ mod chart_hover_tests {
     /// 漏撤的那一屏会亮着一格谁都没指的读数 —— 那比没有读数更糟。
     #[test]
     fn the_hover_state_reaches_the_draw_and_is_reset_wherever_it_cannot_apply() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-        let prod = src[..cut]
+        let prod: String = crate::src_scan_util::prod_src()
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
@@ -24795,6 +24750,7 @@ mod src_scan_util {
             include_str!("ui/views/placeholder.rs"),
             include_str!("ui/views/board.rs"),
             include_str!("ui/views/detail.rs"),
+            include_str!("ui/views/analytics.rs"),
         ] {
             out.push_str(&f.replace("\r\n", "\n"));
             out.push('\n');
