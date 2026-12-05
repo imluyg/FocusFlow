@@ -1,12 +1,16 @@
 use super::*;
 
-/// 生产码源码：`mod.rs` 与 `backup.rs` 两段拼起来（O1.2 把备份/轮转/指纹那一大块拆出去了）。
+/// 生产码源码：`mod.rs` + `archive.rs` + `backup.rs` 拼起来（O1.2 把归档域、备份/轮转/指纹那一大块拆出去了）。
 ///
 /// 两个文件都在 `#[cfg(test)]` 之前收尾，所以各切一刀再拼 —— 扫描口径与拆分前那份
 /// 单文件完全一致（拆分前是"整份文件切在 `#[cfg(test)]`"）。
 fn prod_src() -> String {
     let mut out = String::new();
-    for f in [include_str!("mod.rs"), include_str!("backup.rs")] {
+    for f in [
+        include_str!("mod.rs"),
+        include_str!("archive.rs"),
+        include_str!("backup.rs"),
+    ] {
         let s = f.replace("\r\n", "\n");
         let cut = s.find("#[cfg(test)]").unwrap_or(s.len());
         out.push_str(&s[..cut]);
@@ -460,7 +464,12 @@ fn post_commit_cleanup_does_not_retract_a_committed_archive() {
         .find("fn archive_year_range(")
         .expect("归档函数找不到了");
     let rest = &prod[at..];
-    let end = rest.find("\nfn ").expect("归档函数之后没有顶层函数了");
+    // O1.2 拆分后归档函数在 `archive.rs` 里且已升为 `pub(crate) fn`：两种行首都认。
+    let end = ["\nfn ", "\npub(crate) fn "]
+        .iter()
+        .filter_map(|m| rest.find(m))
+        .min()
+        .expect("归档函数之后没有顶层函数了");
     let body = &rest[..end];
     let commit_at = body.find("\"COMMIT;\"").expect("那次提交不见了");
     let after = &body[commit_at..];
