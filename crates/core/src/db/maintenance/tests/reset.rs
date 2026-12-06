@@ -1,0 +1,418 @@
+#![allow(unused_imports)]
+
+use super::super::reset::*;
+use super::super::*;
+use super::support::*;
+
+/// 启动自愈：不一致的天必须被修好，且体检阶段只读。
+#[test]
+fn heal_detects_before_writing_and_repairs_mismatch() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("heal");
+
+    let year = chrono::Local::now().year();
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        // 一致的一天
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (1, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO key_counts (date_key, key_name, count) VALUES (1, 'A', 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (1, 9, 10)",
+            [],
+        )
+        .unwrap();
+        // 不一致的一天：daily=99 但明细只有 4
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (2, 99)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO key_counts (date_key, key_name, count) VALUES (2, 'A', 4)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (2, 9, 4)",
+            [],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+
+    // 体检阶段：只读地发现第 2 天不一致
+    {
+        let ro = connection::open_ro(&path).unwrap();
+        let d = daily_inconsistency(&ro);
+        assert!(d.has_daily_mismatch, "应检出 daily 与明细不一致");
+        assert_eq!(d.hourly_mismatch_days, vec![2], "只有第 2 天 hourly 偏差");
+    }
+
+    heal_daily_consistency();
+
+    let conn = connection::open_ro(&path).unwrap();
+    let day1: i64 = conn
+        .query_row("SELECT count FROM daily_counts WHERE date_key=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let day2: i64 = conn
+        .query_row("SELECT count FROM daily_counts WHERE date_key=2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(day1, 10, "一致的天不应被改动");
+    assert_eq!(day2, 4, "不一致的天应被重算为 Σkey_counts");
+    let sum2: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count),0) FROM hourly_counts WHERE date_key=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sum2, 4, "Σhourly 应被对齐到 daily");
+    drop(conn);
+
+    // 再跑一次：已经没有可修的东西
+    {
+        let ro = connection::open_ro(&path).unwrap();
+        let d = daily_inconsistency(&ro);
+        assert!(!d.has_daily_mismatch);
+        assert!(d.hourly_mismatch_days.is_empty());
+    }
+}
+
+#[test]
+fn heal_preserves_days_without_key_detail() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("heal_aggregate_only");
+    let year = chrono::Local::now().year();
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (1, 99)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (1, 9, 99)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let ro = connection::open_ro(&path).unwrap();
+        let d = daily_inconsistency(&ro);
+        assert!(
+            !d.has_daily_mismatch,
+            "整个库没有按键明细时，不能把 daily 当成残留偏差"
+        );
+    }
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (2, 99)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO key_counts (date_key, key_name, count) VALUES (2, 'A', 4)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (2, 9, 4)",
+            [],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    heal_daily_consistency();
+
+    let conn = connection::open_ro(&path).unwrap();
+    let legacy: i64 = conn
+        .query_row("SELECT count FROM daily_counts WHERE date_key=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let repaired: i64 = conn
+        .query_row("SELECT count FROM daily_counts WHERE date_key=2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(legacy, 99, "没有按键明细的旧聚合日必须原样保留");
+    assert_eq!(repaired, 4, "确有按键明细的偏差日仍按明细重算");
+}
+
+/// 「今天没有这个按键」时删除不该付快照；真删了则要快照，且
+/// key_counts / daily_counts / hourly_counts 三方必须一起归零。
+#[test]
+fn delete_key_today_skips_snapshot_when_nothing_to_delete() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("delkey_snap");
+
+    let year = Local::now().year();
+    let today_dk = queries::day_key_of_date(Local::now().date_naive());
+    {
+        let conn = connection::open_rw(&paths::year_db_path(year)).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO key_counts (date_key, key_name, count) VALUES (?1, 'A', 6)",
+            [today_dk],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (?1, 6)",
+            [today_dk],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (?1, 9, 6)",
+            [today_dk],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+
+    assert_eq!(delete_key_today("Ghost"), 0);
+    assert_eq!(backup_db_count(), 0, "什么都没删掉却写了一整套快照");
+
+    assert_eq!(delete_key_today("A"), 6);
+    assert!(backup_db_count() >= 1, "真的删除后必须留下执行前快照");
+    let conn = connection::open_rw(&paths::year_db_path(year)).unwrap();
+    let daily: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM daily_counts",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let hourly: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM hourly_counts",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let keys: i64 = conn
+        .query_row("SELECT COUNT(*) FROM key_counts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        (keys, daily, hourly),
+        (0, 0, 0),
+        "三方应一起归零（Σhourly == daily == key_counts）"
+    );
+}
+
+/// 钉住一条不变量：`key_log` 的行数**读不出来**时，本轮既不迁移也不删表、返回 0。
+///
+/// 修的是"两种状态并成一件"（`.unwrap_or(0)` 把"未知"折成"空表"，而紧接着那条
+/// 分支就是 `DROP TABLE`）。**但这条用例不是区分性的**：注入取证 INJ-38 把
+/// `.map_err(..)?` 换回 `.unwrap_or(0)` 之后它仍然绿 —— 因为让 `COUNT(*)` 失败的那
+/// 批坏页同样让 `DROP TABLE` 失败，表其实没被删掉。所以：
+/// - 子代理报的"一次坏页就把仅存的旧明细连表删掉"在这台机器上**不成立**，严重性已降级；
+/// - 这条用例真正钉住的是另一头：以后有人把这支改成"读不出来也照删"或"当成迁移成功"，
+///   它会红。长路径损坏下"读不出与删不掉同源"这件事记在 §二十。
+///
+/// 夹具配方与 `queries.rs::available_years_keeps_dbs_whose_pages_are_corrupt`
+/// 同族，但**只坏文件后半段**：`key_log` 是最后建的表，它的页在文件尾部，
+/// 这样六张聚合表的页还活着 ⇒ 能证明"库打得开、聚合表读得出、只有 key_log 读不出"，
+/// 而不是整个文件都是垃圾（那种情况会在 `ensure_schema` 之前就 Err，
+/// 用例照不出这一支，属于假绿）。
+#[test]
+fn unreadable_key_log_is_not_treated_as_empty_and_dropped() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("migrate_corrupt");
+    let year = 2027i32;
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        // 聚合表先占住前面的页
+        for k in 1..2001i64 {
+            conn.execute(
+                "INSERT INTO daily_counts (date_key, count, seconds) VALUES (?1, 1, 1)",
+                [k],
+            )
+            .unwrap();
+        }
+        connection::ensure_staging_table(&conn).unwrap();
+        for k in 1..8001i64 {
+            conn.execute(
+                "INSERT INTO key_log (key_name, timestamp) VALUES (?1, ?2)",
+                rusqlite::params![format!("K{k}"), 1_700_000_000 + k],
+            )
+            .unwrap();
+        }
+        let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
+    }
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+    }
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() > 4096 * 40, "夹具太小，key_log 没铺到文件尾部");
+    let cut = bytes.len() / 2;
+    for b in bytes.iter_mut().skip(cut) {
+        *b = 0xA5;
+    }
+    std::fs::write(&path, &bytes).unwrap();
+
+    // ―― 先证明夹具真的落在"打得开、聚合表读得出、只有 key_log 读不出"这一族 ――
+    assert!(
+        connection::table_exists_readonly(&path, "key_log"),
+        "前提：sqlite_master 在第 1 页，表登记必须还在"
+    );
+    let conn = connection::open_rw(&path).expect("库头合法，连接该打得开");
+    connection::ensure_schema(&conn, year).expect("前提：ensure_schema 必须走得通");
+    let daily_ok: i64 = conn
+        .query_row("SELECT COUNT(*) FROM daily_counts", [], |r| r.get(0))
+        .expect("前提：聚合表那半边要读得出来");
+    assert!(daily_ok > 0, "前提：daily_counts 有行，实得 {daily_ok}");
+    assert!(
+        conn.query_row("SELECT COUNT(*) FROM key_log", [], |r| r.get::<_, i64>(0))
+            .is_err(),
+        "夹具没坏到 key_log：这条用例什么也没钉住"
+    );
+    drop(conn);
+
+    // ―― 断言：读不出来时不许把表删掉 ――
+    let n = migrate_v2_file(&path, year);
+    assert_eq!(n, 0, "读不出来的那一支不能报成「迁了几条」");
+    assert!(
+        connection::table_exists_readonly(&path, "key_log"),
+        "COUNT 读不出来被当成空表 ⇒ key_log 被 DROP 掉了，那份旧明细从此不会再被迁移"
+    );
+}
+
+/// 回归：一致性体检的两条探测以前写成 `.is_ok()` 与 `.unwrap_or_default()`，
+/// 于是"读不出来"与"确实没有偏差"是同一个答案 ⇒ 坏库每轮体检都报"健康"，
+/// 自愈从此不再经过它，而且一句错都不报。
+///
+/// 现在 `Inconsistency` 多一条 `probe_errors`：探测没做成必须单独说出来
+/// （`heal_daily_consistency` 据此跳过该年并打 `error`，而不是当成健康）。
+/// 这条用例点的是纯探测函数本身 —— 日志面没有无头断言可用，能把"三种结局分开"
+/// 的只有这个返回值。
+#[test]
+fn inconsistency_probe_separates_read_failure_from_healthy() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("heal_probe");
+    let year = 2027i32;
+    let path = paths::year_db_path(year);
+    let conn = connection::open_rw(&path).unwrap();
+    connection::ensure_schema(&conn, year).unwrap();
+    conn.execute(
+        "INSERT INTO daily_counts (date_key, count, seconds) VALUES (5, 4, 40)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO key_counts (date_key, key_name, count) VALUES (5, 'A', 4)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO hourly_counts (date_key, hour, count) VALUES (5, 9, 4)",
+        [],
+    )
+    .unwrap();
+
+    // 反向腿先走：三张表齐、数据一致 ⇒ 是"健康"，且没有探测错误
+    let ok = daily_inconsistency(&conn);
+    assert!(!ok.has_daily_mismatch, "数据本就一致，不该报偏差");
+    assert!(ok.hourly_mismatch_days.is_empty());
+    assert!(
+        ok.probe_errors.is_empty(),
+        "健康库不该有探测错误: {:?}",
+        ok.probe_errors
+    );
+
+    // 第二条探测的表没了 ⇒ 不能当成"没有偏差的一天"
+    conn.execute("DROP TABLE hourly_counts", []).unwrap();
+    let bad = daily_inconsistency(&conn);
+    assert!(
+        !bad.probe_errors.is_empty(),
+        "hourly_counts 读不出来必须记一条探测错误"
+    );
+    assert!(
+        bad.hourly_mismatch_days.is_empty(),
+        "探不出来时不该给出天数: {:?}",
+        bad.hourly_mismatch_days
+    );
+
+    // 第一条探测的表也没了 ⇒ 两条各记一条（不是一条盖过另一条）
+    conn.execute("DROP TABLE daily_counts", []).unwrap();
+    let worse = daily_inconsistency(&conn);
+    assert_eq!(
+        worse.probe_errors.len(),
+        2,
+        "两条探测都读不出来时要有两条话: {:?}",
+        worse.probe_errors
+    );
+}
+
+/// 逐行解码失败也属于"体检没做成"：原先 `rows.flatten()` 把坏行丢掉，
+/// 那几天不进清单、`probe_errors` 还是空 —— 自愈于是把坏库报成健康。
+#[test]
+fn a_mismatch_row_that_cannot_be_decoded_is_a_failed_probe_not_health() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE daily_counts (date_key, count);
+         CREATE TABLE key_counts (date_key, key_name, count);
+         CREATE TABLE hourly_counts (date_key, hour, count);
+         INSERT INTO daily_counts VALUES ('不是数字', 5);
+         INSERT INTO key_counts VALUES ('不是数字', 'A', 5);
+         INSERT INTO hourly_counts VALUES ('不是数字', 3, 1);",
+    )
+    .unwrap();
+    let d = daily_inconsistency(&conn);
+    assert!(
+        d.hourly_mismatch_days.is_empty(),
+        "解码失败时不该交出一份天数清单"
+    );
+    assert!(
+        !d.probe_errors.is_empty(),
+        "逐行读不出来必须记一条探测错误，不能当成健康（旧 flatten 会静默丢掉）"
+    );
+}
+
+/// 年度库清单读不出来时，一致性自愈要**说出来**，不能静默当成「都健康」。
+///
+/// 旧写法用的是 `available_years()`（它把 `read_dir` 的失败折成 `[]`），于是数据目录
+/// 出问题的那一轮什么都不修、一行日志都没有；而同一个函数里每一把库级失败都会
+/// error!（「体检没做成不能当成健康」）—— 坏在枚举那一步时反而最安静。
+#[test]
+fn heal_daily_consistency_says_so_when_the_year_list_cannot_be_read() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("heal_list_fail");
+    // 夹具：把数据目录的位置占成一个普通文件 ⇒ `read_dir` 必失败
+    //（与 `--reset` 那笔端到端跑过的同款形状）
+    let data = paths::data_dir();
+    // 先把它清掉：隔离目录里这个路径可能已经是个空目录（上一句才建的），
+    // 而往一个已存在的目录上写会得到 PermissionDenied，不是夹具想要的形状。
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::write(&data, "这不是目录").expect("占住数据目录的位置");
+    queries::invalidate_years_cache();
+    assert!(
+        queries::try_available_years().is_err(),
+        "前提：年度库清单要真的读不出来",
+    );
+
+    let ((), logs) = crate::logger::capture_logs(heal_daily_consistency);
+    assert!(
+        logs.iter().any(|l| l.contains("年度库列不出来")),
+        "读不出清单要出声，不能静默停摆（这一轮本来会修的偏差就没人管了）: {logs:?}",
+    );
+}
