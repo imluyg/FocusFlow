@@ -17181,7 +17181,7 @@ mod startup_tests {
     /// 再留 `true` 就等于让每个新装用户第一次打开只看得见托盘图标。
     #[test]
     fn a_new_install_shows_the_window() {
-        let cfg = include_str!("../../crates/core/src/config.rs").replace("\r\n", "\n");
+        let cfg = include_str!("../../crates/core/src/config/mod.rs").replace("\r\n", "\n");
         assert!(
             cfg.contains(r#"("start_to_tray", "false")"#),
             "默认值又翻回 true 了：新装用户第一次打开只看得见托盘"
