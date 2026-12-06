@@ -320,7 +320,7 @@ fn the_app_change_chain_has_both_ends_in_production() {
     );
 
     // Lua 那一层认这一种事件（不认的话插件写 on("app_change") 只会得到一句"只认…"）
-    let host = read("src/plugins/host.rs");
+    let host = read("src/plugins/host/mod.rs");
     let host_flat: String = host.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         host_flat.contains("\"app_change\"=>Kind::AppChange"),

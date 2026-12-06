@@ -361,7 +361,7 @@ fn the_records_column_does_not_void_what_the_declared_one_read() {
 /// "没读到"印成"暂无子分类" —— 这一族的病状从来都在最后一环，不在判据里。
 #[test]
 fn the_gap_reaches_the_panel_that_prints_the_claim() {
-    let wired = include_str!("../plugins/host.rs").replace("\r\n", "\n");
+    let wired = include_str!("../plugins/host/mod.rs").replace("\r\n", "\n");
     assert!(
         wired.contains("accounting::subcategories_readout(&cat)"),
         "插件那一路又回到只拿清单、丢掉原因的 get_subcategories"
@@ -759,7 +759,7 @@ fn the_category_type_says_which_question_it_answered() {
     );
 
     // 形状腿：宿主给插件的那条通道必须把原因一起交出去（只回一个字符串就等于又折一次）
-    let src = include_str!("../plugins/host.rs").replace("\r\n", "\n");
+    let src = include_str!("../plugins/host/mod.rs").replace("\r\n", "\n");
     let at = src
         .find("let acc_cat_type = lua.create_function")
         .expect("accounting_category_type 的注册处找不到了（判据要跟着改）");

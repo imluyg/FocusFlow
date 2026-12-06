@@ -2880,7 +2880,7 @@ mod tests {
             panel.contains(r#"list_msg = "没更新 #" .. tostring(editing_id) .. "：" .. reason"#),
             "拒因要上屏，不能只进日志"
         );
-        let host = include_str!("../src/plugins/host.rs");
+        let host = include_str!("../src/plugins/host/mod.rs");
         assert!(
             host.contains("accounting::update_expense_outcome(id, &e)"),
             "宿主那层要走交出原因的函数，不是只要结论的 update_expense"
@@ -2904,7 +2904,7 @@ mod tests {
             panel.contains("这一条已经不在了（可能刚被删掉）"),
             "没有这一条与读不出来要分得开"
         );
-        let host = include_str!("../src/plugins/host.rs");
+        let host = include_str!("../src/plugins/host/mod.rs");
         assert!(
             host.contains("accounting::get_expense_readout(id)"),
             "宿主那层要走交回原因的那条读数"
