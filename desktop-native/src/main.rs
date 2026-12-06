@@ -17116,7 +17116,7 @@ mod startup_tests {
             prod.contains("load_plugins_at_startup()"),
             "启动即加载退回了进插件页才建管理器"
         );
-        let listener = include_str!("../../crates/core/src/listener.rs").replace("\r\n", "\n");
+        let listener = include_str!("../../crates/core/src/listener/mod.rs").replace("\r\n", "\n");
         let lcut = listener.find("#[cfg(test)]").unwrap_or(listener.len());
         assert!(
             !listener[..lcut].contains("plugin_key_event"),
