@@ -11,8 +11,11 @@ use super::support::*;
 /// 就是这么补上的，内嵌两处漏了半边）。
 #[test]
 fn nested_widget_failures_are_never_silent() {
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：`skip_nested_widget` 的定义已抽到 `lua_parse.rs`，两个调用点在 `mod.rs` 的 impl 里，
+    // 所以这里把两处生产源码拼起来扫（口径与拆分前"整份文件"一致）。
+    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
+    src.push_str(&include_str!("../lua_parse.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     assert_eq!(
         prod.match_indices("skip_nested_widget(").count(),
         3,

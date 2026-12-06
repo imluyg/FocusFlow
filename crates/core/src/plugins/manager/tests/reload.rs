@@ -469,8 +469,9 @@ fn a_plugin_whose_metadata_cannot_be_read_is_not_reported_deleted() {
 /// 这条只能钉调用形态（一次线程要跑 2 秒一轮，用例里等不到）。
 #[test]
 fn the_unreadable_notice_is_keyed_per_directory() {
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：`hot_reload_loop`/`hot_reload_round`/`scan_plugin_mtimes` 已抽到 `hot_reload.rs`。
+    let src = include_str!("../hot_reload.rs").replace("\r\n", "\n");
+    let prod = &src[..];
     let loop_body = &prod[prod
         .find("fn hot_reload_loop(")
         .expect("热重载线程的本体找不到了")
