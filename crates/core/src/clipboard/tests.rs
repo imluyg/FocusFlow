@@ -1,6 +1,8 @@
 use super::*;
 // 孤儿清扫搬进 sweep 后不再经父模块的 use 露出来：测试直接按子模块路径取。
 use super::sweep::sweep_orphan_images;
+// 这两个是 cfg(test) 专用、只给用例用的入口，不参与父模块的 re-export。
+use super::guard::{note_capture_ok, reset_clear_sequence_for_test};
 
 fn row(id: i64, byte_len: i64, pinned: bool, copied_at: i64) -> TrimRow {
     TrimRow {
@@ -327,7 +329,7 @@ fn pause_is_session_only_and_expires() {
     pause_for(3600);
     assert!(is_paused(), "暂停一小时之内应当算暂停");
     assert!(pause_until_ms() > now_ms());
-    PAUSED_UNTIL_MS.store(0, Ordering::Release);
+    super::guard::PAUSED_UNTIL_MS.store(0, std::sync::atomic::Ordering::Release);
     assert!(!is_paused(), "清掉之后立刻恢复记录");
     assert_eq!(pause_until_ms(), 0);
     // 「恢复记录」那条出口：暂停之后再点它，必须立刻回到未暂停。
@@ -510,7 +512,7 @@ fn a_failed_clear_does_not_discard_queued_items() {
     assert!(clear_unpinned().is_err(), "夹具前提：清空必须失败");
     conn.execute_batch("DROP TRIGGER reject_clear;").unwrap();
     assert_eq!(
-        CLEARED_CAPTURE_START.load(std::sync::atomic::Ordering::Acquire),
+        super::guard::CLEARED_CAPTURE_START.load(std::sync::atomic::Ordering::Acquire),
         0,
         "失败的清空不许落界：否则队列里那些清空前的旧件会被一起丢掉"
     );

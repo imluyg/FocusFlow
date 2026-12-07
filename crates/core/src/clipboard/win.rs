@@ -85,9 +85,9 @@ impl Captured {
         // 两条都按"清空"处理，各自的由来见 `super::capture_is_cleared` 的注释。
         let cleared = super::capture_is_cleared(
             self.capture_start(),
-            super::CLEARED_CAPTURE_START.load(std::sync::atomic::Ordering::Acquire),
+            super::guard::CLEARED_CAPTURE_START.load(std::sync::atomic::Ordering::Acquire),
             self.clipboard_sequence(),
-            super::CLEARED_CLIPBOARD_SEQUENCE.load(std::sync::atomic::Ordering::Acquire),
+            super::guard::CLEARED_CLIPBOARD_SEQUENCE.load(std::sync::atomic::Ordering::Acquire),
         );
         if cleared {
             return Ok(super::IngestOutcome::Skipped(super::SkipReason::Cleared));
