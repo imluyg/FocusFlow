@@ -141,8 +141,11 @@ fn a_typo_in_instruction_limit_does_not_disable_the_guard() {
 
     // 接线：旧的那句 clamp 不许回来。needle 用拼接 —— 上面那个函数的**注释里
     // 就写着这串原文**，直接当字面量会先匹配到说明文字，把判据变成自己盯自己。
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：`arm_instruction_budget`（`instruction_budget_from` 的唯一用点）已抽到 `core.rs`，生产段拼起来扫。
+    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("../core.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     let old_clamp = format!("clamp(0, {} as i64)", "u32::MAX");
     assert!(
         !prod.contains(old_clamp.as_str()),

@@ -536,6 +536,7 @@ fn every_recycle_path_releases_the_whole_roster() {
     let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
     src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
     src.push_str(&include_str!("../lifecycle.rs").replace("\r\n", "\n"));
+    src.push_str(&include_str!("../core.rs").replace("\r\n", "\n"));
     let src = src.as_str();
     let call = ["resources::release_all", "(&o"].concat();
     let call_stem = ["resources::release_all", "(&s"].concat();
