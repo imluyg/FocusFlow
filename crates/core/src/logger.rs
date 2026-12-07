@@ -82,6 +82,17 @@ pub(crate) fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String
     "unknown panic".to_string()
 }
 
+/// panic 时的可见提示（桌面端注册；core 不直接碰 Win32）。
+///
+/// 只在会 abort 的非测试构建里用得到：日志之外还得有个人话出口，否则用户只看到
+/// 窗口/托盘突然消失；测试构建里 hook 不弹框（一个用例 panic 之后进程还要继续跑）。
+static PANIC_NOTIFIER: Mutex<Option<fn(&str)>> = Mutex::new(None);
+
+/// 注册 panic 弹窗；`None` = 注销（测试或非 GUI 宿主）。
+pub fn set_panic_notifier(notifier: Option<fn(&str)>) {
+    *PANIC_NOTIFIER.lock().unwrap_or_else(|e| e.into_inner()) = notifier;
+}
+
 /// 安装全局 panic hook：未捕获的 panic 记录为 critical 日志，
 /// 并在进程终止前把未落库增量写入恢复文件（下次启动回放，见 db::writer）。
 pub fn install_panic_hook() {
@@ -102,7 +113,19 @@ pub fn install_panic_hook() {
         // 进程还要继续跑完其余用例，而 guard 一 drop 之后整个进程的日志就静默死了
         // （`shutdown_flushes_and_is_repeatable` 那类读日志文件的用例会因此偶发红）。
         #[cfg(not(test))]
-        flush_before_abort();
+        {
+            flush_before_abort();
+            // 日志之外再给一次「人话」：abort 下这一帧之后进程就没了。
+            // 取不到锁就放弃 —— 少一个框，也比在 panic 路径上挂死好。
+            let notice = format!(
+                "FocusFlow 遇到内部错误，需要关闭。\n\n{payload}\n位置：{location}\n\n详情已写入 logs/ 目录。"
+            );
+            if let Ok(slot) = PANIC_NOTIFIER.try_lock() {
+                if let Some(notify) = *slot {
+                    notify(&notice);
+                }
+            }
+        }
     }));
 }
 

@@ -993,6 +993,7 @@ impl App {
         // 同名调用是幂等的（它重复装 panic hook 也只是换成同一套）。
         focusflow_core::logger::init_logging();
         focusflow_core::logger::install_panic_hook();
+        focusflow_core::logger::set_panic_notifier(Some(show_panic_notice));
         // 采集按 `[collector] enabled`（默认开）：它一起来就是全局键鼠钩子。
         // 打开时这里先起采集，再读第一份快照 —— 这样「今日」从第一帧
         // 就带着未落库增量（否则首帧会少一截）。
@@ -12931,6 +12932,21 @@ fn tray_icon_image() -> std::result::Result<Icon, String> {
     let path =
         app_icon_file().ok_or_else(|| "镜像资源与 assets/focusflow.ico 都没读到".to_string())?;
     Icon::from_path(path, Some((side, side))).map_err(|e| format!("{e}"))
+}
+
+/// panic hook 的可见出口：进程只剩最后一口气时，至少让用户知道发生了什么。
+///
+/// 不挂父窗口：panic 可能发生在窗口还没建好、或已经销毁的时候。
+fn show_panic_notice(text: &str) {
+    let text = windows::core::HSTRING::from(text);
+    unsafe {
+        MessageBoxW(
+            None,
+            windows::core::PCWSTR(text.as_ptr()),
+            w!("FocusFlow 遇到内部错误"),
+            MESSAGEBOX_STYLE(MB_OK.0 | MB_ICONERROR.0),
+        );
+    }
 }
 
 fn main() -> windows::core::Result<()> {
