@@ -861,10 +861,11 @@ fn the_native_latch_is_driven_by_the_load_result() {
 /// 两条都必须把"读不出来"交出去，合计仍是三个消费点。
 #[test]
 fn no_caller_folds_an_unreadable_plugin_dir_back_into_empty() {
-    // O1.2：授权的消费点 `grant_plugin` 已抽到 `auth.rs`，生产段拼起来扫。
+    // O1.2：授权的消费点 `grant_plugin` 已抽到 `auth.rs`、发现域在 `discover.rs`，生产段拼起来扫。
     let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
     src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
     src.push_str(&include_str!("../auth.rs").replace("\r\n", "\n"));
+    src.push_str(&include_str!("../discover.rs").replace("\r\n", "\n"));
     let prod = &src[..];
     let flat: String = prod
         .lines()
@@ -996,8 +997,11 @@ fn an_unreadable_directory_is_not_reported_as_a_missing_file() {
     }
 
     // 接线：`set_enabled` 走的必须就是这个函数（判据写在源码里，行为用例碰不得配置）
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：`set_enabled` 与 `plugin_dirs` 已抽到 `discover.rs`，生产段拼起来扫。
+    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("../discover.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     assert_eq!(
         prod.match_indices("missing_plugin_reason(").count(),
         2,

@@ -9,8 +9,11 @@ use super::support::*;
 /// 或者把迁移偷偷变成移动，行为用例可能照样绿（夹具刚好都在），而产品语义已经换了。
 #[test]
 fn the_two_dirs_are_the_only_things_the_new_layout_reads() {
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：发现域（目录/清单/元数据）已抽到 `discover.rs`，生产段拼起来扫。
+    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("../discover.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     let flat: String = prod
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
