@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 
+use super::super::device_detail::registered_kind;
 use super::super::*;
 use super::support::*;
 

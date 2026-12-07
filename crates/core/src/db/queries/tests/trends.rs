@@ -711,8 +711,11 @@ fn a_rank_reading_separates_cannot_read_from_no_data() {
 
 #[test]
 fn the_rank_readings_do_not_fold_a_broken_page_into_a_short_list() {
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：`device_ids_of_identity_checked`/`device_date_series` 已抽到 `../device_detail.rs`，生产段拼起来扫。
+    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("../device_detail.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     for header in [
         "fn query_stats_in_conn(",
         "fn query_apps_in_conn(",
