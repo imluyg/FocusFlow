@@ -208,10 +208,11 @@ fn the_ledger_outlives_the_instance_it_came_from() {
 /// 只核"调用过 `note_hook_time`"的那把尺子，会把四处全折成一档照样绿。
 #[test]
 fn the_four_sites_pass_their_own_kind_to_the_ledger() {
-    // O1.2：`refresh_view` 已随视图域抽到 `view.rs`，把两处生产源码拼起来扫
-    // （口径与拆分前「整份文件」一致）。
+    // O1.2：`refresh_view` 已抽到 `view.rs`、`fire_hook` 已抽到 `hooks.rs`，把三处生产
+    // 源码拼起来扫（口径与拆分前「整份文件」一致）。
     let mut src = String::from(include_str!("../src/plugins/manager/mod.rs"));
     src.push_str(include_str!("../src/plugins/manager/view.rs"));
+    src.push_str(include_str!("../src/plugins/manager/hooks.rs"));
     for (where_, kind) in [
         ("pub fn refresh_view", "View"),
         ("pub fn plugin_action", "Action"),

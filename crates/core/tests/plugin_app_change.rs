@@ -306,8 +306,8 @@ fn the_app_change_chain_has_both_ends_in_production() {
         "关掉统计之后件口里那份旧名字还会被投给插件"
     );
 
-    // 取的那一头：GUI 那一拍的 pump 里
-    let mgr = read("src/plugins/manager/mod.rs");
+    // 取的那一头：GUI 那一拍的 pump 里（O1.2：`pump_timers` 已抽到 `hooks.rs`）
+    let mgr = read("src/plugins/manager/hooks.rs");
     let pump = at(&mgr, "pub fn pump_timers(");
     let pump_flat: String = pump.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
