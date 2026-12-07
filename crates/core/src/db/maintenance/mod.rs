@@ -20,6 +20,7 @@ use crate::paths;
 
 mod archive;
 mod backup;
+mod backup_verify;
 mod cleanup;
 mod reset;
 
@@ -41,6 +42,7 @@ pub use reset::{delete_key_today, heal_daily_consistency, reset_all_data};
 use archive::*;
 use backup::*;
 pub(crate) use backup::{aux_db_name, collect_dir_entries};
+use backup_verify::*;
 use cleanup::*;
 
 /// 年度库中的全部按天数据表（列名统一，date_key 均为本地天数序号）。
