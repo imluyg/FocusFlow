@@ -861,8 +861,11 @@ fn the_native_latch_is_driven_by_the_load_result() {
 /// 两条都必须把"读不出来"交出去，合计仍是三个消费点。
 #[test]
 fn no_caller_folds_an_unreadable_plugin_dir_back_into_empty() {
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：授权的消费点 `grant_plugin` 已抽到 `auth.rs`，生产段拼起来扫。
+    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("../auth.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     let flat: String = prod
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
