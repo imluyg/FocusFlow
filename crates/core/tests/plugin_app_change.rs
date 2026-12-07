@@ -324,6 +324,8 @@ fn the_app_change_chain_has_both_ends_in_production() {
     // 所以两处一起扫 —— 只扫 mod.rs 的话这条会变成永远找不到锚点的假红。
     let mut host = read("src/plugins/host/mod.rs");
     host.push_str(&read("src/plugins/host/timer_api.rs"));
+    // 权限闸（`guard(key, tostring(name))` 那一句）后来也拆了，一起扫。
+    host.push_str(&read("src/plugins/host/permission_guard.rs"));
     let host_flat: String = host.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         host_flat.contains("\"app_change\"=>Kind::AppChange"),
