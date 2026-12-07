@@ -248,8 +248,8 @@ fn the_year_db_presence_question_can_also_say_it_cannot_tell() {
     // （榜／设备／时间窗口／当日小时）。判据留在调用方就只剩"它调了谁"，
     // 抽掉的那半边反而没人守 —— 探针＝把 `Ok(false) => SkipAbsent` 那一臂删掉，
     // 这条与 `a_missing_year_db_is_an_answer_not_a_refusal` 一起红。
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let src = super::support::prod_src();
+    let prod = &src[..];
     let at = prod.find("fn gate_year(").expect("gate_year 找不到了");
     let raw = &prod[at..at + prod[at..].find("\n}").expect("函数体切不出来")];
     // 先摘注释行：这一段自己的说明文字里就写着 `path.exists()`，带着它判"不许再用"

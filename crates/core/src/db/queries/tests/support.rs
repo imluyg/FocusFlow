@@ -2,6 +2,26 @@
 
 use super::super::*;
 
+/// 生产码源码：`mod.rs` + 各子模块拼起来（O1.2 把年限、聚合、区间、设备等大块分文件拆出去了）。
+///
+/// 每份文件都在自己的 `#[cfg(test)]` 之前切一刀再拼 —— 扫描口径与拆分前那份单文件完全一致
+/// （拆分前就是"整份文件切在 `#[cfg(test)]`"）。新拆出一个文件时，这里和它下面的扫描型
+/// 用例都必须跟着加，否则守卫会漏扫（拆完不补 = 判据守着一份已经搬空的文件）。
+pub(super) fn prod_src() -> String {
+    let mut out = String::new();
+    for f in [
+        include_str!("../mod.rs"),
+        include_str!("../device_detail.rs"),
+        include_str!("../years.rs"),
+    ] {
+        let s = f.replace("\r\n", "\n");
+        let cut = s.find("#[cfg(test)]").unwrap_or(s.len());
+        out.push_str(&s[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
 /// 上面那些"库头合法、页坏"夹具的守门人：`rows.flatten()` 一旦回到取行处，
 /// 榜会短一截、趋势全是 0，而交回的数组看起来是"读全了"。
 ///

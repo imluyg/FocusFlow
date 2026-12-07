@@ -56,9 +56,7 @@ fn clamp_query_days_bounds_everything() {
 #[test]
 fn the_device_detail_rank_read_keeps_the_unreadable_gaps() {
     // O1.2：设备详情整段已抽到 `../device_detail.rs`，生产段拼起来扫。
-    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
-    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
-    src.push_str(&include_str!("../device_detail.rs").replace("\r\n", "\n"));
+    let src = super::support::prod_src();
     let prod = &src[..];
     let at = prod
         .find("pub fn get_device_detail(")
@@ -297,9 +295,7 @@ fn device_detail_reports_periods_and_trend() {
 #[test]
 fn the_device_detail_readers_ask_the_three_state_rulers() {
     // O1.2：设备详情整段已抽到 `../device_detail.rs`，生产段拼起来扫。
-    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
-    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
-    src.push_str(&include_str!("../device_detail.rs").replace("\r\n", "\n"));
+    let src = super::support::prod_src();
     let prod = &src[..];
     for header in ["fn device_date_series(", "fn registered_kind("] {
         let at = prod

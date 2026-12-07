@@ -244,7 +244,7 @@ fn one_day_window_ends_today_not_yesterday() {
 /// 昨天一整天的数当成"今日"。纯函数用例在 writer.rs，这条钉调用点。
 #[test]
 fn get_today_count_uses_the_day_checked_cache() {
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
+    let src = super::support::prod_src();
     let at = src
         .find("pub fn get_today_count")
         .expect("get_today_count 找不到了");
@@ -712,9 +712,7 @@ fn a_rank_reading_separates_cannot_read_from_no_data() {
 #[test]
 fn the_rank_readings_do_not_fold_a_broken_page_into_a_short_list() {
     // O1.2：`device_ids_of_identity_checked`/`device_date_series` 已抽到 `../device_detail.rs`，生产段拼起来扫。
-    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
-    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
-    src.push_str(&include_str!("../device_detail.rs").replace("\r\n", "\n"));
+    let src = super::support::prod_src();
     let prod = &src[..];
     for header in [
         "fn query_stats_in_conn(",
@@ -752,8 +750,8 @@ fn the_rank_readings_do_not_fold_a_broken_page_into_a_short_list() {
 /// 打不开／扫到坏页三臂）。留这条是为了把"问不出＝没有"那次回退挡在编译之外。
 #[test]
 fn the_window_readers_ask_the_three_state_table_ruler() {
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    let src = super::support::prod_src();
+    let prod = &src[..];
     for header in [
         "fn query_daily_window_in_conn(",
         "fn query_hourly_window_in_conn(",
@@ -1254,9 +1252,8 @@ fn hourly_totals_sum_the_window_and_ignore_out_of_range_hours() {
 /// 后面紧跟着 `truncate`）。少一份手抄，就少一处没人认领的分叉。
 #[test]
 fn the_core_boards_use_the_one_comparator() {
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let cut = src.find("#[cfg(test)]").expect("测试模块的起点找不到了");
-    let prod = &src[..cut];
+    let src = super::support::prod_src();
+    let prod = &src[..];
     // 针要拼出来，否则这条用例自己的字面量会被它正在查的样式数进去。
     let hand_tuple = [".cmp(&a.", "1).then_with"].concat();
     let hand_struct = [".cmp(&a.count)", ".then_with"].concat();
