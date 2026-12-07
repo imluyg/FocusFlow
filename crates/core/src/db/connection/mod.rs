@@ -156,9 +156,9 @@ pub fn open_rw(path: &Path) -> anyhow::Result<Connection> {
 /// 这条腿数的是**执行条数**，不是估算。
 ///
 /// ⚠ 这把尺子的边界写在这里，是为了不让「没数到」被读成「没执行」：
-/// `rusqlite::Connection::trace` 走 SQLite 的 `sqlite3_trace`，一条语句要**跑到结束**
-/// 才出声，而且钩子只挂在 [`open_ro`] 开出来的那些连接上 ⇒ 这里数的是
-/// 「只读连接上跑完的语句」。写连接（[`open_rw`]）与写线程每批那几组 UPSERT
+/// `rusqlite 0.41` 起改用 `Connection::trace_v2(SQLITE_TRACE_STMT)`：语句**开始执行**
+/// 时出声（v1 的 `sqlite3_trace` 是跑完才出声；0.41 已删 v1 接口），钩子仍只挂在
+/// [`open_ro`] 开出来的那些连接上 ⇒ 这里数的是「只读连接上开始执行的语句」。写连接（[`open_rw`]）与写线程每批那几组 UPSERT
 /// 一律不在这一格里；`column_presence` 那种把 `pragma_table_info` 写进 `SELECT`
 /// 里的形态落在「数据」档，不在「PRAGMA」档。
 #[cfg(feature = "test-utils")]
@@ -173,7 +173,7 @@ pub mod stmt_meter {
     /// 其余：真正取数据的那批
     static DATA: AtomicU64 = AtomicU64::new(0);
 
-    /// 挂上去的回调必须是裸 `fn`（rusqlite 的签名不允许捕获环境），所以只能写全局。
+    /// 挂上去的回调不许捕获环境（rusqlite 的签名要求 `Send + 'static`），所以计数只能写全局。
     pub(super) fn on_sql(sql: &str) {
         if sql.contains("sqlite_master") {
             PRESENCE.fetch_add(1, Ordering::Relaxed);
@@ -215,7 +215,14 @@ pub fn open_ro(path: &Path) -> anyhow::Result<Connection> {
     // 摆在 `cache_size` 那句之前 ⇒ 那条 PRAGMA 被数进来，「PRAGMA」这一档就成了
     // 「这一轮新开了几条只读连接」的读数（池命中时不开连接、不出 PRAGMA）。
     #[cfg(feature = "test-utils")]
-    conn.trace(Some(stmt_meter::on_sql));
+    conn.trace_v2(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|ev: rusqlite::trace::TraceEvent<'_>| {
+            if let rusqlite::trace::TraceEvent::Stmt(_, sql) = ev {
+                stmt_meter::on_sql(sql);
+            }
+        }),
+    )?;
     conn.busy_timeout(std::time::Duration::from_secs(15))?;
     // 只读连接用较小的页缓存（默认约 2MB，聚合表查询无需大缓存）
     conn.pragma_update(None, "cache_size", -1024)?; // 1MB

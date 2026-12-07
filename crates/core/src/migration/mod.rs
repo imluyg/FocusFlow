@@ -180,7 +180,11 @@ fn backup_sqlite_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
         src,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    src_conn.backup(rusqlite::DatabaseName::Main, dst, None)?;
+    src_conn.backup(
+        rusqlite::MAIN_DB,
+        dst,
+        None::<fn(rusqlite::backup::Progress)>,
+    )?;
     Ok(())
 }
 

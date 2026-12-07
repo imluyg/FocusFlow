@@ -27,7 +27,7 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 anyhow.workspace = true
 
 # SQLite（bundled 编译，无需系统库）
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 
 # 开机自启（Windows 注册表/启动文件夹）
 winreg = "0.56"
