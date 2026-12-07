@@ -1,5 +1,6 @@
 // 产品形态是 GUI：不要控制台窗口。
 #![windows_subsystem = "windows"]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! FocusFlow 原生主界面 —— 原型（P0 平台 + P1a 合成渲染 + P1b 表格交互）
 //! 不引入任何 UI 框架：窗口用 `CreateWindowExW`、界面 D3D11/D2D、文字 DirectWrite。

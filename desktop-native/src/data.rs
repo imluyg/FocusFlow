@@ -630,7 +630,9 @@ where
         }
         last = Some((stats, before.min(after)));
     }
-    last.expect("tries.max(1) 至少跑过一次")
+    // `tries.max(1)` 保证循环至少跑一次；这里仍不用 `expect`：UI 路径不 panic。
+    // 万一日后 `tries` 的语义被改坏，就退回一份空账（下一拍自会补齐），而不是整进程 abort。
+    last.unwrap_or_default()
 }
 
 pub fn load(period: i64) -> Snapshot {
@@ -1520,5 +1522,20 @@ mod chart_window_tests {
             body.contains("today_unreadable: today_why.is_some()"),
             "今日数读没读全没跟着那一问走：卡片会把读不动的今日念成 0"
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_pair_tests {
+    use super::*;
+
+    /// `tries = 0` 在语义上不该出现（调用点固定传 3），但哪怕被改成 0 也不许 panic：
+    /// `panic = "abort"` 下一次参数笔误就是整进程闪退。`max(1)` 保证至少配一次。
+    #[test]
+    fn a_zero_try_pairing_still_pairs_once_and_never_panics() {
+        let (stats, pending) = pair_pending_with_stats(|| 7, queries::RankTotals::default, 0);
+        assert_eq!(pending, 7, "tries=0 也要按 max(1) 至少配一次");
+        assert_eq!(stats.total, 0);
+        assert!(stats.rows.is_empty());
     }
 }
