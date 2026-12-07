@@ -76,10 +76,14 @@ fn the_today_totals_sql_has_exactly_one_copy() {
     // "测试模块的起点找不到了"红掉，代码其实好好的。本场就是这么红的 —— 我自己一次
     // `git stash` 往返把文件 checkout 成 CRLF，两条守卫立刻红，**在干净 HEAD 上同样红**
     // （那就是"与改动无关"的现量证据）。
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src
-        .find("#[cfg(test)]\nmod tests")
-        .expect("测试模块的起点找不到了")];
+    // O1.2：`today_landed_totals` 等恢复函数已抽到 `recovery.rs`，生产段拼起来扫。
+    let mut src = include_str!("mod.rs").replace("\r\n", "\n");
+    src.truncate(
+        src.find("#[cfg(test)]\nmod tests")
+            .expect("测试模块的起点找不到了"),
+    );
+    src.push_str(&include_str!("recovery.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     for needle in [
         "COALESCE(SUM(count), 0)",
         "COALESCE(SUM(seconds), 0)",
@@ -302,8 +306,11 @@ fn record_resets_today_count_on_day_change() {
 fn both_reanchors_set_the_day_key_before_the_baselines() {
     // 行尾归一（理由同 `the_today_totals_sql_has_exactly_one_copy` 里那段）：
     // 下面的 `stop` 是 `"\n}\n"` 与 `"\n    }\n"`，两个都跨行，CRLF 的树上一条都对不上。
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：`reanchor_today` 已抽到 `recovery.rs`，生产段拼起来扫。
+    let mut src = include_str!("mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("recovery.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     for (head, stop) in [
         ("fn reanchor_today(", "\n}\n"),
         ("pub fn recompute_today_totals(", "\n    }\n"),
