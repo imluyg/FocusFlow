@@ -15,6 +15,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI 上不要增量产物：没有"逐次编辑"这回事，增量文件只会把缓存撑大、命中率拉低。
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   check:
@@ -28,16 +30,31 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Cache cargo
+      # 只缓存 registry/git（几十 MB、key 稳定）；**不再缓存整份 target**：
+      # 本地实测一次 cargo test --workspace --no-run 后 target 有 4.05 GB，
+      # 上传/下载比省下的 87 s 编译还慢，而且 GitHub 缓存是按仓库 10 GB LRU 的。
+      # 编译产物改由 sccache 按"对象"复用（见下），跨 PR 也能命中。
+      - name: Cache cargo registry
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-1.98.1-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-registry-1.98.1-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-1.98.1-
+            ${{ runner.os }}-cargo-registry-1.98.1-
+
+      # 官方 action：装 sccache + 把 GHA 缓存后端要的 ACTIONS_RESULTS_URL/ACTIONS_RUNTIME_TOKEN
+      # 导出给后续步骤，并在 post 里自动打命中率注解。
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Enable sccache
+        shell: pwsh
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> $env:GITHUB_ENV
+          echo "SCCACHE_GHA_ENABLED=true" >> $env:GITHUB_ENV
+          echo "SCCACHE_CACHE_SIZE=2G" >> $env:GITHUB_ENV
 
       - name: Format check
         run: cargo fmt --all --check
@@ -47,6 +64,13 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked
+
+      # action 会设 SCCACHE_PATH（也可能把 sccache 放进 PATH）：两种都兼容，统计步不许把 build 弄红。
+      - name: sccache stats
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:SCCACHE_PATH) { & $env:SCCACHE_PATH --show-stats } else { sccache --show-stats }
 
   # GUI acceptance: needs an interactive desktop + the probe fixtures. Hosted runners do not
   # guarantee either, so this job is opt-in (workflow_dispatch + repo variable) and expects a
