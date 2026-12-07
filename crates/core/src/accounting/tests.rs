@@ -1444,8 +1444,11 @@ fn monthly_summary_reads_through_the_detail_ruler_instead_of_its_own_copy() {
 
     // 形状腿：这一路只许转读那个共用口。注释会被自己的说明文字喂绿，所以先切函数体、
     // 再摘掉注释行，最后数它有没有第二次自己开库、自己发 SQL。
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：`monthly_summary` 已抽到 `report.rs`，生产段拼起来扫。
+    let mut src = include_str!("mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("report.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     let at = prod
         .find("pub fn monthly_summary(")
         .expect("月度汇总函数找不到了");
