@@ -31,6 +31,8 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    # 单实例互斥体按用户 SID 命名：ConvertSidToStringSidW 在 Authorization 子模块。
+    "Win32_Security_Authorization",
     # 剪贴板（截图后直接能粘贴）：OpenClipboard/SetClipboardData + GlobalAlloc。
     "Win32_System_DataExchange",
     "Win32_System_Memory",

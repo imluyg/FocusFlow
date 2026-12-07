@@ -68,8 +68,10 @@ use windows::Win32::Graphics::Gdi::{
     FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 // WM_MOUSELEAVE 在 UI::Controls 下（不在 WindowsAndMessaging）：写成裸名字会被当成
 // 匹配任意值的绑定，把后面的滚轮/右键/Esc/关窗分支全变成不可达。
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
@@ -10740,39 +10742,98 @@ unsafe fn bring_to_front(hwnd: HWND) {
 }
 
 /// 一个实例只留一个：抢不到互斥体就把已有窗口叫出来，自己退出。
+///
+/// 名字按**当前用户 SID** 分开（`Global\\FocusFlow.Native.P0.<SID>`）：同一台机器上
+/// 另一个用户开着的实例不该把这一位拦掉 —— 旧名是全局的，多用户下会互相误判。
+/// `Global\\` 在受限会话/沙箱里可能建不出来（没有 SeCreateGlobalPrivilege），这时回退到
+/// 本会话命名空间 `Local\\`；两处都失败才放弃单实例保护（照常启动并留一条日志）。
 fn already_running() -> Option<HANDLE> {
-    let handle = match unsafe { CreateMutexW(None, true, w!("Global\\FocusFlow.Native.P0")) } {
-        Ok(h) => h,
-        Err(e) => {
-            // 受限令牌/沙箱里互斥体可能建不出来。原先 `.ok()?` 会让进程一声不响地退出：
-            // 没有窗口、没有托盘、也没有一句话。建不出来就放弃单实例保护，照常启动。
-            tracing_note(&format!("单实例互斥体创建失败：{e}（本次不做单实例保护）"));
-            return Some(HANDLE::default());
+    let sid = current_user_sid_string();
+    let mut why = String::new();
+    for scope in ["Global", "Local"] {
+        let name = instance_mutex_name(scope, sid.as_deref());
+        let wide = HSTRING::from(name.as_str());
+        match unsafe { CreateMutexW(None, true, PCWSTR(wide.as_ptr())) } {
+            Ok(handle) => {
+                // GetLastError 必须紧跟着读：中间任何一次 Win32 调用都可能把它改写。
+                if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                    wake_existing_instance();
+                    return None;
+                }
+                return Some(handle);
+            }
+            Err(e) => why = format!("{name}: {e}"),
         }
-    };
-    // GetLastError 必须紧跟着读：中间任何一。
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if let Ok(existing) = unsafe { FindWindowW(CLASS_NAME, None) } {
-            if !existing.is_invalid() {
-                // 跨进程只投消息：唤窗那一步读的是本进程的 App 指针，
-                // 新进程里解引用就是野指针（见 `WM_SECOND_INSTANCE` 的注释）。
-                let mut pid = 0u32;
-                unsafe { GetWindowThreadProcessId(existing, Some(&mut pid)) };
-                if pid != 0 {
-                    let _ = unsafe { AllowSetForegroundWindow(pid) };
-                }
-                if unsafe { PostMessageW(Some(existing), WM_SECOND_INSTANCE, WPARAM(0), LPARAM(0)) }
-                    .is_err()
-                {
-                    // UIPI 挡住消息时至少把窗口显示出来；是否能抢到前台由系统决定。
-                    let _ = unsafe { ShowWindow(existing, SW_SHOW) };
-                    let _ = unsafe { SetForegroundWindow(existing) };
-                }
+    }
+    tracing_note(&format!(
+        "单实例互斥体创建失败：{why}（本次不做单实例保护）"
+    ));
+    Some(HANDLE::default())
+}
+
+/// 互斥体名字：带当前用户 SID；SID 拿不到就退回不带后缀的旧名（行为与旧版一致）。
+fn instance_mutex_name(scope: &str, sid: Option<&str>) -> String {
+    match sid {
+        Some(sid) => format!("{scope}\\FocusFlow.Native.P0.{sid}"),
+        None => format!("{scope}\\FocusFlow.Native.P0"),
+    }
+}
+
+/// 第二个实例：把已有窗口叫到前台，然后自己退出。
+fn wake_existing_instance() {
+    if let Ok(existing) = unsafe { FindWindowW(CLASS_NAME, None) } {
+        if !existing.is_invalid() {
+            // 跨进程只投消息：唤窗那一步读的是本进程的 App 指针，
+            // 新进程里解引用就是野指针（见 `WM_SECOND_INSTANCE` 的注释）。
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(existing, Some(&mut pid)) };
+            if pid != 0 {
+                let _ = unsafe { AllowSetForegroundWindow(pid) };
+            }
+            if unsafe { PostMessageW(Some(existing), WM_SECOND_INSTANCE, WPARAM(0), LPARAM(0)) }
+                .is_err()
+            {
+                // UIPI 挡住消息时至少把窗口显示出来；是否能抢到前台由系统决定。
+                let _ = unsafe { ShowWindow(existing, SW_SHOW) };
+                let _ = unsafe { SetForegroundWindow(existing) };
             }
         }
-        return None;
     }
-    Some(handle)
+}
+
+/// 当前进程用户的 SID 字符串（`S-1-5-21-…`）。拿不到就 `None`。
+fn current_user_sid_string() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        if len == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let got = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            len,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        got.ok()?;
+        // `Vec<u8>` 只保证按 1 对齐，`TOKEN_USER` 需要指针对齐：按未对齐读，避免 UB。
+        let user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
+        let mut wide = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut wide).ok()?;
+        let mut n = 0usize;
+        while *wide.0.add(n) != 0 {
+            n += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide.0, n));
+        let _ = LocalFree(Some(HLOCAL(wide.0 as *mut _)));
+        Some(text)
+    }
 }
 
 // ===== 小工具 =====
@@ -21263,7 +21324,17 @@ mod instance_and_tray_tests {
         let start = prod
             .find("fn already_running() -> Option<HANDLE>")
             .expect("already_running 不见了");
-        let body = &prod[start..start + prod[start..].find("\n}").expect("函数体没收尾")];
+        // O2.3：唤窗那一半拆成了 `wake_existing_instance`，判据要覆盖两个函数体。
+        let wake = start
+            + prod[start..]
+                .find("fn wake_existing_instance()")
+                .expect("wake_existing_instance 不见了");
+        let wake_end = wake
+            + prod[wake..]
+                .find("\n}\n")
+                .expect("wake_existing_instance 函数体没收尾")
+            + 3;
+        let body = &prod[start..wake_end];
         assert!(
             body.contains("WM_SECOND_INSTANCE"),
             "新进程没有投唤窗消息：又回到跨进程调 bring_to_front 了"
@@ -21554,5 +21625,29 @@ mod src_scan_util {
         }
         out.push_str(&main[..cut]);
         out
+    }
+}
+
+#[cfg(test)]
+mod single_instance_tests {
+    use super::*;
+
+    /// 多用户/受限会话的名字口径：有 SID 时按用户分开，拿不到 SID 时退回旧名。
+    #[test]
+    fn the_instance_mutex_name_is_scoped_by_user_sid() {
+        let sid = "S-1-5-21-1111-2222-3333-1001";
+        assert_eq!(
+            instance_mutex_name("Global", Some(sid)),
+            format!("Global\\FocusFlow.Native.P0.{sid}")
+        );
+        assert_eq!(
+            instance_mutex_name("Local", Some(sid)),
+            format!("Local\\FocusFlow.Native.P0.{sid}")
+        );
+        assert_eq!(
+            instance_mutex_name("Global", None),
+            "Global\\FocusFlow.Native.P0",
+            "SID 拿不到时退回旧名，行为与旧版一致"
+        );
     }
 }
