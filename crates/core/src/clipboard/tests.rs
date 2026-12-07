@@ -1,4 +1,6 @@
 use super::*;
+// 孤儿清扫搬进 sweep 后不再经父模块的 use 露出来：测试直接按子模块路径取。
+use super::sweep::sweep_orphan_images;
 
 fn row(id: i64, byte_len: i64, pinned: bool, copied_at: i64) -> TrimRow {
     TrimRow {
