@@ -264,8 +264,9 @@ fn an_undeletable_plaintext_copy_is_named_not_swallowed() {
 /// 在本次运行里再没有任何出口。这条钉的是"别回到 `let _ =`"。
 #[test]
 fn the_legacy_copy_cleanup_uses_the_reporting_remover() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.rfind("#[cfg(test)]").expect("测试模块起点找不到了")];
+    // O1.2：清扫函数已抽到 `temp_copy.rs`（该文件没有测试模块，整份都是生产段）。
+    let src = include_str!("temp_copy.rs").replace("\r\n", "\n");
+    let prod = &src[..];
     let start = prod
         .find("fn cleanup_stale_copies_once")
         .expect("cleanup_stale_copies_once 不见了");
