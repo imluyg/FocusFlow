@@ -2370,8 +2370,11 @@ fn a_whitelist_refusal_says_the_config_needs_a_restart() {
 /// 系统目录放文件，测试里不该那么做。所以第二个出口用形状钉住。
 #[test]
 fn both_whitelist_refusals_share_the_same_hint() {
-    let src = include_str!("mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // O1.2：白名单与提示常量已抽到 `target.rs`，生产段拼起来扫。
+    let mut src = include_str!("mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("target.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     assert_eq!(
         prod.match_indices("{ALLOW_EXTRA_HINT}").count(),
         2,
