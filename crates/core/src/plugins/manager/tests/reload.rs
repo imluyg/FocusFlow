@@ -866,6 +866,7 @@ fn no_caller_folds_an_unreadable_plugin_dir_back_into_empty() {
     src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
     src.push_str(&include_str!("../auth.rs").replace("\r\n", "\n"));
     src.push_str(&include_str!("../discover.rs").replace("\r\n", "\n"));
+    src.push_str(&include_str!("../lifecycle.rs").replace("\r\n", "\n"));
     let prod = &src[..];
     let flat: String = prod
         .lines()
