@@ -1,14 +1,25 @@
 # FocusFlow CI：格式、lint、测试（Windows 环境，含 Windows 专属依赖）。
+# 基础检查在 push/PR 上跑；GUI 验收冒烟默认不跑（需要交互桌面）——
+# 用 workflow_dispatch + 仓库变量 RUN_GUI_ACCEPTANCE=1 在 self-hosted Windows runner 上手动开启。
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   check:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -24,14 +35,48 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-cargo-1.98.1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-1.98.1-
 
       - name: Format check
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+  # GUI acceptance: needs an interactive desktop + the probe fixtures. Hosted runners do not
+  # guarantee either, so this job is opt-in (workflow_dispatch + repo variable) and expects a
+  # self-hosted Windows runner registered with the [self-hosted, windows] labels.
+  acceptance-smoke:
+    if: github.event_name == 'workflow_dispatch' && vars.RUN_GUI_ACCEPTANCE == '1'
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+
+      - name: Build release
+        run: cargo build --release --locked -p focusflow-native
+
+      - name: Acceptance smoke (smoke + singleinstance + minsize)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/accept/accept-smoke.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/accept/accept-singleinstance.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/accept/accept-minsize.ps1
+
+      - name: Upload acceptance artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-smoke-logs
+          path: target/accept/**
+          if-no-files-found: ignore

@@ -342,12 +342,31 @@ function Start-App([string]$Exe, [string]$AppDir, [string]$WorkDir, [hashtable]$
 # process list is only a hint about who holds it, and an empty list with a taken mutex is a
 # different story than a free mutex.
 # Console output on purpose: Write-Output would land in the caller's $h = Wait-Window result.
-$script:InstanceMutex = 'Global\FocusFlow.Native.P0'
+# O2.3: the app scopes the mutex by the current user's SID (Global, then Local as a fallback);
+# a fixed global name here would read "free" while an instance is running and turn a blocker
+# into a misleading "exited for another reason".
+$script:InstanceMutexes = @()
+try {
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    # Build the two names into variables first: inside @(...), "a" + $b is parsed as two
+    # array elements by Windows PowerShell 5.1 (verified), which would silently probe the
+    # bare prefix and the SID separately.
+    $globalName = 'Global\FocusFlow.Native.P0.' + $sid
+    $localName = 'Local\FocusFlow.Native.P0.' + $sid
+    $script:InstanceMutexes = @($globalName, $localName)
+} catch {
+    $script:InstanceMutexes = @('Global\FocusFlow.Native.P0')
+}
 
 function Get-Blocker() {
-    $state = [FF]::MutexState($script:InstanceMutex)
+    $state = 'free'
+    $held = ''
+    foreach ($name in $script:InstanceMutexes) {
+        $s = [FF]::MutexState($name)
+        if ($s -ne 'free') { $state = $s; $held = $name; break }
+    }
     if ($state -ne 'taken') {
-        return 'mutex=' + $state + ' (nothing else holds it, so the app exited for another reason)'
+        return 'mutex=' + $state + ' (' + ($script:InstanceMutexes -join ', ') + '; nothing else holds it, so the app exited for another reason)'
     }
     $full = ''
     if ($script:LastExe) { $full = [IO.Path]::GetFullPath($script:LastExe) }
@@ -355,7 +374,7 @@ function Get-Blocker() {
         Where-Object { $_.Path -and (-not $full -or [IO.Path]::GetFullPath($_.Path) -ne $full) })
     $who = ($others | ForEach-Object { 'pid=' + $_.Id + ' exe=' + $_.Path }) -join '; '
     if (-not $who) { $who = 'no FocusFlow process readable by this user (elevated? another session?)' }
-    return 'mutex=taken; likely holder: ' + $who
+    return 'mutex=taken (' + $held + '); likely holder: ' + $who
 }
 
 function Wait-Window([int]$ProcessId, [string]$Class = 'FocusFlowNativeD2D', [int]$TimeoutMs = 15000) {

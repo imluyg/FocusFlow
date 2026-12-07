@@ -64,7 +64,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\accept\accept-instal
 | `accept-install.ps1` | 插件包的页面安装/卸载：自己用 `focusflow-plugin pack` 打夹具包（读手只认 STORED zip）→ 点「安装插件包…」→ 包落进 `data/plugins/`、`meta.json` 的 `content_hash` 与包字节逐字对上 → 行上「详情」打开详情页 → 「卸载…」过确认框 → 「删除设置」→ 包与 `plugins/state/<stem>/` 都没了。前置：`cargo build --release -p focusflow-plugin-tool` | 17 项 |
 
 > **跑之前先看有没有别的原生实例在跑**：`already_running()` 抢的是
-> `Global\FocusFlow.Native.P0` 这个互斥体，抢不到就把已有窗口叫出来自己退出 ——
+> `Global\FocusFlow.Native.P0.<当前用户 SID>`（受限会话回退 `Local\` 同名）这个互斥体，抢不到就把已有窗口叫出来自己退出 ——
 > 症状是每个脚本第一条 `main window appears` 就 FAIL、`focusflow.log` 一个字都没有。
 > 现在这条不再需要人查：窗口等不到时脚本会先打一行
 > `BLOCKER another instance holds the single-instance mutex: pid=… exe=…`，把占着的进程点名。
