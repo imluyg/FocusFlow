@@ -756,9 +756,12 @@ fn a_key_hook_that_is_not_a_function_says_so() {
         "这一支同样要出声: {logs:?}"
     );
 
-    // 形状腿：四个出口各有归属，谁被摘掉都要红
-    let src = include_str!("../mod.rs").replace("\r\n", "\n");
-    let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
+    // 形状腿：四个出口各有归属，谁被摘掉都要红。
+    // O1.2：`plugin_key_event`/`note_key_hook_failure` 已抽到 `events.rs`，生产段拼起来扫。
+    let mut src = include_str!("../mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("../events.rs").replace("\r\n", "\n"));
+    let prod = &src[..];
     let flat: String = prod
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
