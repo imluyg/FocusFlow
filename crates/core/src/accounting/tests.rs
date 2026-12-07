@@ -36,6 +36,7 @@ fn normalize_date_filter_pads_and_rejects_junk() {
     assert_eq!(norm("2026-2-30"), None, "数字都对但日子不存在");
     assert_eq!(norm("昨天"), None, "认不出来必须报出来");
 }
+use super::schema::*;
 use super::*;
 
 /// 「几年几天」按日历周年，不按 365 天一块切。
