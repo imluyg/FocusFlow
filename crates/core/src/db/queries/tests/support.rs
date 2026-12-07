@@ -13,6 +13,7 @@ pub(super) fn prod_src() -> String {
         include_str!("../mod.rs"),
         include_str!("../device_detail.rs"),
         include_str!("../years.rs"),
+        include_str!("../aggregates.rs"),
     ] {
         let s = f.replace("\r\n", "\n");
         let cut = s.find("#[cfg(test)]").unwrap_or(s.len());
