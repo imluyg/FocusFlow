@@ -319,8 +319,11 @@ fn the_app_change_chain_has_both_ends_in_production() {
         "取到了名字却不按格分发 = 订了的插件也收不到"
     );
 
-    // Lua 那一层认这一种事件（不认的话插件写 on("app_change") 只会得到一句"只认…"）
-    let host = read("src/plugins/host/mod.rs");
+    // Lua 那一层认这一种事件（不认的话插件写 on("app_change") 只会得到一句"只认…"）。
+    // 装配那一段（every/after/on/cancel 与 arm 的 kind 分派）已在 O1.2 拆到 `timer_api.rs`，
+    // 所以两处一起扫 —— 只扫 mod.rs 的话这条会变成永远找不到锚点的假红。
+    let mut host = read("src/plugins/host/mod.rs");
+    host.push_str(&read("src/plugins/host/timer_api.rs"));
     let host_flat: String = host.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         host_flat.contains("\"app_change\"=>Kind::AppChange"),
