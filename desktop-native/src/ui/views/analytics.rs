@@ -40,21 +40,24 @@ pub(crate) fn draw_analytics(p: &P<'_>, w: f32, h: f32, snap: &Snapshot, vs: Vie
     }
 
     let content = analytics_content(w, h);
+    // 四张图读**同一个**矩形（`chart_card`）。热力板从前自己拿整块 `content`，
+    // 与另外三张各走各的 ⇒ 默认窗口下切子页签时卡片高度从 300 跳到 552。
+    let card = chart_card(content);
     match vs.atab {
         0 => {
             // 趋势图：与排行页右侧那张同一个画函数，这里只是给它整块宽度。
-            draw_line_chart(p, chart_card(content), snap, vs.chart_hover);
+            draw_line_chart(p, card, snap, vs.chart_hover);
         }
         1 => {
-            draw_hourly(p, chart_card(content), snap, vs.chart_hover);
+            draw_hourly(p, card, snap, vs.chart_hover);
         }
         2 => {
             // 星期分布不接悬停：那七根的数本来就已经印在每根柱顶上了，压上去再读一遍
             // 是装饰，不是读数。
-            draw_weekday(p, chart_card(content), snap);
+            draw_weekday(p, card, snap);
         }
         _ => {
-            draw_heat(p, content, snap, vs.heat_hover);
+            draw_heat(p, card, snap, vs.heat_hover);
         }
     }
     let _ = m;

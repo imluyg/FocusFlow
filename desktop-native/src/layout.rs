@@ -389,11 +389,19 @@ pub(crate) fn restore_button(g: &TableGeom, y: f32) -> D2D_RECT_F {
 }
 
 /// 分析页那张图卡：画图与命中测试算的是同一个矩形，两边不许各摆一份数字。
+///
+/// **撑满内容区，不设上限。** 从前这里压着 300 这一刀，而热力板那一档从来没走这个函数、
+/// 直接用整块内容区 —— 于是默认窗口（1200×860，内容区 552 高）下，趋势/小时/星期三张图只有
+/// 300 高、底下空着 252px，切到「热力」时整张卡片从 300 跳到 552。
+/// 四张图现在读同一份矩形：卡片跟着窗口走，矮窗口（960×480，内容区只有 172）也照旧不会
+/// 伸到窗口下面 —— 那条保障由"高度取内容区自己"给出，不再靠一个写死的上限。
 pub(crate) fn chart_card(content: D2D_RECT_F) -> D2D_RECT_F {
-    // 固定 300 只在窗口够高时才成立：最小窗口（960×480 DIP）下内容区只有 172 高，
-    // 照画 300 会把卡片和柱/点一起伸到窗口下面。高度跟随内容区，上限仍是 300。
-    let h = (content.bottom - content.top).clamp(0.0, 300.0);
-    rect(content.left, content.top, content.right - content.left, h)
+    rect(
+        content.left,
+        content.top,
+        content.right - content.left,
+        (content.bottom - content.top).max(0.0),
+    )
 }
 
 /// 趋势图的绘图区：卡片之内、标题与坐标字之外。

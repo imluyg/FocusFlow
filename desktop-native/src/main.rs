@@ -9237,13 +9237,31 @@ mod min_size_layout_tests {
         );
     }
 
-    /// 分析页图表卡跟随内容高度：960×480 下内容只有 172 高，不许再画 300。
+    /// 分析页四张图读同一份矩形：矮窗口下不许伸到窗口下面，高窗口下四张一样高。
+    ///
+    /// 从前 `chart_card` 压着 300 这一刀，而热力板自己拿整块内容区 —— 默认窗口（内容区 552 高）
+    /// 下前三张只有 300、切到热力跳到 552。这条现在钉的是**四张一致**：任何一个再长出自己
+    /// 那一套高度，这里就红。
     #[test]
     fn the_chart_card_never_exceeds_the_content_band() {
         let short = chart_card(rect(16.0, 292.0, 928.0, 172.0));
-        assert_eq!(short.bottom - short.top, 172.0);
+        assert_eq!(
+            short.bottom - short.top,
+            172.0,
+            "矮窗口下卡片就是内容区那么高"
+        );
         let tall = chart_card(rect(16.0, 292.0, 928.0, 860.0));
-        assert_eq!(tall.bottom - tall.top, 300.0, "高窗口仍用满 300");
+        assert_eq!(tall.bottom - tall.top, 860.0, "高窗口下卡片撑满内容区");
+        // 四张图与命中测试读的是同一个函数：热力板也必须走它，不许自己拿 `content`。
+        let src = crate::src_scan_util::prod_src();
+        assert!(
+            src.contains("draw_heat(p, card, snap, vs.heat_hover)"),
+            "热力板又绕开 chart_card 自己拿内容区了"
+        );
+        assert!(
+            !src.contains("draw_heat(p, content, snap, vs.heat_hover)"),
+            "热力板绕开 chart_card：四张图的卡片高度会再次分家"
+        );
     }
 
     /// 插件详情的错误历史在 480/520 下没有位置，改为并在顶部说明里报条数。

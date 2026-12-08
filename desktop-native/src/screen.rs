@@ -400,8 +400,13 @@ pub(crate) fn draw_screen(
                 &p.fmt.caption,
                 &p.br.muted,
             );
+            // 主数字与下面那行副标题同一条尺子：都是 `NO_WRAP` 的 DrawText，窗口拖窄时不会
+            // 自己省略，而是照画到隔壁那张卡上（本仓那句"动态文本必须自己带长度上界"）。
+            // 看板那四格 KPI 一直是这么夹的，这五张卡的主数字从前漏了 —— 数字是这一屏里
+            // 唯一能长到十几位的东西（`thousands` 带千分位逗号）。预算与画它的矩形取同一个
+            // 宽度表达式 `cw - 24.0`，两处不许各写各的数。
             p.text(
-                value,
+                &p.clip(value, &p.fmt.value, cw - 24.0),
                 rect(cx + 12.0, r.top + 26.0, cw - 24.0, 30.0),
                 &p.fmt.value,
                 &p.br.fg,
