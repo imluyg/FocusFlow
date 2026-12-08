@@ -20,8 +20,10 @@ impl App {
         let ops = Arc::clone(&self.ops);
         let hwnd_val = hwnd.0 as isize;
         // 导出要在后台线程里拼文件，先把这一份快照拷出来。
+        // 拷的是 `Arc`（抬一下引用计数）：后台线程拿到的是**那一刻**的那一份，
+        // 之后 UI 线程整体换掉内层 `Arc` 也不会改到它。
         let snap_data = if which >= 3 {
-            self.snap.lock().ok().map(|s| s.clone())
+            self.snap.lock().ok().map(|s| Arc::clone(&s))
         } else {
             None
         };

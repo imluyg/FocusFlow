@@ -72,6 +72,7 @@ pub struct Theme {
 }
 
 /// 一个主题的两档：玻璃（Mica 可用）与不透明（材质不可用）。
+#[derive(Clone, Copy)]
 pub struct Tokens {
     pub dark: bool,
     pub glass: Theme,

@@ -490,8 +490,17 @@ struct App {
     br: Option<Brushes>,
     /// 现有的 `br` 是按哪套主题、哪个玻璃档建的：`[gui] theme` 一改就要重建。
     br_pick: Option<(String, bool)>,
+    /// 与 `br` 同一批算出来的那套令牌（深浅 + 两档）。
+    ///
+    /// `draw` 每帧都要一份 `&Theme`（清屏色、图表按强度叠色都读它），而 `tokens_for`
+    /// 每次要现算两套 `Theme`。它与画刷同生共死 —— 画刷重建时一起换，平常直接读。
+    tokens: Option<Tokens>,
     fmt: Formats,
-    snap: Arc<Mutex<Snapshot>>,
+    /// 当前这一轮读回来的快照。里面再套一层 `Arc` 是为了**画图那一头不用深拷贝**：
+    /// `draw` 每帧都要一份 `&Snapshot`（鼠标每动一下就整窗重绘一次），而这一份里有
+    /// rank/apps/devices/daily/settings 几百个 `String` —— 逐帧 clone 是一帧里最贵的
+    /// 一笔。写侧（快照线程与 `refresh_now`）整体换掉内层 `Arc`，读侧只抬引用计数。
+    snap: Arc<Mutex<Arc<Snapshot>>>,
     tray: Option<TrayIcon>,
     /// 必须持有，否则注册的热键会在 drop 时被撤销。
     #[allow(dead_code)]

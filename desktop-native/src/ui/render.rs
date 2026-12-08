@@ -266,7 +266,18 @@ pub(crate) struct Brushes {
     pub(crate) zebra: ID2D1SolidColorBrush,
     pub(crate) row_hover: ID2D1SolidColorBrush,
     pub(crate) hover: ID2D1SolidColorBrush,
+    /// 现调笔（图表柱 / 热力块按强度叠 alpha）的缓存，键是颜色四个分量的位模式。
+    ///
+    /// 画刷是绑在渲染目标上的设备资源，所以这份缓存跟着 `Brushes` 一起生灭 ——
+    /// 目标重建、主题换了它自然就没了，不会拿旧设备的刷子去画新目标。
+    /// 上限 [`TINT_CACHE_MAX`]：热力板的 alpha 是连续的，换一批数据就换一批颜色，
+    /// 不封顶会长成一份没人回收的清单。
+    pub(crate) tint: std::cell::RefCell<Vec<([u32; 4], ID2D1SolidColorBrush)>>,
 }
+
+/// 现调笔缓存的条数上限。热力板 96 键 + 图例 5 档 + 小时图 24 根柱，一帧用得到的
+/// 颜色远在这条线下面；撞到上限就整份清空重来（宁可多建一次，也不留无界的清单）。
+pub(crate) const TINT_CACHE_MAX: usize = 512;
 
 impl Brushes {
     pub(crate) fn new(rt: &ID2D1RenderTarget, t: &Theme) -> windows::core::Result<Self> {
@@ -302,6 +313,7 @@ impl Brushes {
             zebra: mk(t.zebra)?,
             row_hover: mk(t.row_hover)?,
             hover: mk(t.hover)?,
+            tint: std::cell::RefCell::new(Vec::new()),
         })
     }
 }
@@ -375,14 +387,37 @@ pub(crate) fn build_formats(dw: &IDWriteFactory) -> windows::core::Result<Format
     })
 }
 
+/// 把 `s` 编成 UTF-16 交给 `f` 用：短串走栈上缓冲，长串才落到堆上。
+///
+/// 为什么要有这一层：`P::text` 与 `measure_text` 一帧里要被调几百次（表格每一格、图表
+/// 每个刻度、设置页每一行），而 DirectWrite 只收 `&[u16]` —— 逐次
+/// `encode_utf16().collect::<Vec<u16>>()` 是这块 UI 最密的一处小分配。
+/// 按**字节数**判长度：UTF-16 单元数不会超过字节数，所以 `s.len() <= CAP` 时一定装得下。
+pub(crate) fn with_utf16<R>(s: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    const CAP: usize = 128;
+    if s.len() <= CAP {
+        let mut buf = [0u16; CAP];
+        let mut n = 0;
+        for ch in s.encode_utf16() {
+            buf[n] = ch;
+            n += 1;
+        }
+        f(&buf[..n])
+    } else {
+        let v: Vec<u16> = s.encode_utf16().collect();
+        f(&v)
+    }
+}
+
 /// 量一行文字的实际宽度（DIP）。`P::text` 走 `DrawText`，拿不到度量，所以单独建一次
 /// layout；只给页签下划线用，一次重画最多问一次。建不出来就交回 `None`（退回旧宽度）。
 pub(crate) fn measure_text(dw: &IDWriteFactory, s: &str, f: &IDWriteTextFormat) -> Option<f32> {
-    let u: Vec<u16> = s.encode_utf16().collect();
-    let layout = unsafe { dw.CreateTextLayout(&u, f, f32::MAX, f32::MAX).ok()? };
-    let mut m = DWRITE_TEXT_METRICS::default();
-    unsafe { layout.GetMetrics(&mut m).ok()? };
-    Some(m.widthIncludingTrailingWhitespace)
+    with_utf16(s, |u| unsafe {
+        let layout = dw.CreateTextLayout(u, f, f32::MAX, f32::MAX).ok()?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut m).ok()?;
+        Some(m.widthIncludingTrailingWhitespace)
+    })
 }
 
 pub(crate) fn text_format(

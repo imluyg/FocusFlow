@@ -56,7 +56,7 @@ impl App {
         let snap_gen = Arc::new(AtomicU64::new(0));
         let first = data::load(-1);
         publish_floating(&first);
-        let snap = Arc::new(Mutex::new(first));
+        let snap = Arc::new(Mutex::new(Arc::new(first)));
 
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -232,6 +232,9 @@ impl App {
                             floating::refresh();
                             if let Ok(mut g) = s.lock() {
                                 if gen.load(std::sync::atomic::Ordering::Relaxed) == gen_at_load {
+                                    // 就地补两格：`make_mut` 只在画图那一头恰好也握着一份时
+                                    // 才真拷贝（那一头一帧就放掉），平常是零成本。
+                                    let g = Arc::make_mut(&mut *g);
                                     g.today = thin.today;
                                     g.today_app_seconds = thin.today_app_seconds;
                                 }
@@ -278,7 +281,7 @@ impl App {
                                 gen_at_load,
                                 gen.load(std::sync::atomic::Ordering::Relaxed),
                             ) {
-                                *g = next;
+                                *g = Arc::new(next);
                                 stored = true;
                             }
                         }
@@ -313,6 +316,7 @@ impl App {
                 target: None,
                 br: None,
                 br_pick: None,
+                tokens: None,
                 fmt,
                 snap,
                 tray,
@@ -470,6 +474,7 @@ impl App {
             Ok(br) => {
                 self.br = Some(br);
                 self.br_pick = Some((name.to_string(), self.glass));
+                self.tokens = Some(tokens);
                 // EDIT 的底色/文字色跟着同一套令牌走：它不吃 D2D，只能重建 GDI 刷子。
                 let (bg_r, bg_g, bg_b) = pal.edit_bg;
                 let (fg_r, fg_g, fg_b) = pal.edit_fg;
@@ -503,20 +508,30 @@ impl App {
         self.target = None;
         self.br = None;
         self.br_pick = None;
+        self.tokens = None;
         self.glass = false;
     }
 
     pub(crate) fn draw(&mut self, hwnd: HWND) {
         self.ensure_target(hwnd);
+        // 配置每帧问一次：设置页里改主题必须**当下**生效，不能靠"下次重建时才发现"。
+        // 贵的那一半（`tokens_for` 现算两套 `Theme`）已经跟着画刷缓存起来了。
         let name = theme_name();
         self.ensure_brushes(&name);
-        let tokens = tokens_for(&name);
+        let Some(tokens) = self.tokens.as_ref() else {
+            return;
+        };
         let pal = tokens.pick(self.glass);
         let Some(t) = self.target.as_ref() else {
             return;
         };
         let Some(br) = self.br.as_ref() else { return };
-        let snap = self.snap.lock().map(|s| s.clone()).unwrap_or_default();
+        // 只抬引用计数，不再逐帧深拷贝那几百个 `String`（这一份一帧里要读几十次）。
+        let snap = self
+            .snap
+            .lock()
+            .map(|s| Arc::clone(&s))
+            .unwrap_or_else(|_| Arc::new(Snapshot::default()));
 
         let size = unsafe { t.rt.GetSize() };
         // 页面底就是主题里的 `--page-bottom`：玻璃档带 alpha，让 Mica 的壁纸透出来。
@@ -690,8 +705,21 @@ impl P<'_> {
     }
 
     /// 现调一支笔（图表柱、热力块要按强度改 alpha）。建失败就当这一块不画，不 panic。
+    ///
+    /// 同一个颜色只建一次：热力板一帧要 96 支、小时图 24 支，而它们跨帧是同一批颜色 ——
+    /// 缓存放在 `Brushes` 里（跟着渲染目标与主题一起生灭），这里只查表。
     pub(crate) fn brush(&self, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
-        unsafe { self.rt.CreateSolidColorBrush(&c, None).ok() }
+        let key = [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()];
+        if let Some(hit) = self.br.tint.borrow().iter().find(|(k, _)| *k == key) {
+            return Some(hit.1.clone());
+        }
+        let made = unsafe { self.rt.CreateSolidColorBrush(&c, None).ok()? };
+        let mut cache = self.br.tint.borrow_mut();
+        if cache.len() >= TINT_CACHE_MAX {
+            cache.clear();
+        }
+        cache.push((key, made.clone()));
+        Some(made)
     }
 
     pub(crate) fn round(
@@ -868,17 +896,16 @@ impl P<'_> {
         f: &IDWriteTextFormat,
         b: &ID2D1SolidColorBrush,
     ) {
-        let u: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
+        with_utf16(s, |u| unsafe {
             self.rt.DrawText(
-                &u,
+                u,
                 f,
                 &r,
                 b,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
-        }
+        })
     }
 }
 

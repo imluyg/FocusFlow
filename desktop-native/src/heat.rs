@@ -142,29 +142,32 @@ pub(crate) const HEAT_EXTRA: &[(&str, f32, f32, f32, f32, &str)] = &[
 pub(crate) const KH_W: f32 = 23.4;
 pub(crate) const KH_H: f32 = 7.15;
 
-pub(crate) fn heat_keys() -> Vec<HeatKey> {
-    let mut out = Vec::with_capacity(96);
-    for &(y, keys) in HEAT_MAIN {
-        for &(name, x, w) in keys {
+pub(crate) fn heat_keys() -> &'static [HeatKey] {
+    static KEYS: std::sync::OnceLock<Vec<HeatKey>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut out = Vec::with_capacity(96);
+        for &(y, keys) in HEAT_MAIN {
+            for &(name, x, w) in keys {
+                out.push(HeatKey {
+                    name,
+                    x,
+                    y,
+                    w,
+                    h: 1.0,
+                    label: name,
+                });
+            }
+        }
+        for &(name, x, y, w, h, label) in HEAT_EXTRA {
             out.push(HeatKey {
                 name,
                 x,
                 y,
                 w,
-                h: 1.0,
-                label: name,
+                h,
+                label,
             });
         }
-    }
-    for &(name, x, y, w, h, label) in HEAT_EXTRA {
-        out.push(HeatKey {
-            name,
-            x,
-            y,
-            w,
-            h,
-            label,
-        });
-    }
-    out
+        out
+    })
 }

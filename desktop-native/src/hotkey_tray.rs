@@ -7,7 +7,7 @@ use crate::*;
 // ===== 托盘 / 热键 / 单实例 =====
 
 pub(crate) fn make_tray(
-    snap: &Arc<Mutex<Snapshot>>,
+    snap: &Arc<Mutex<Arc<Snapshot>>>,
 ) -> (
     Option<TrayIcon>,
     Option<CheckMenuItem>,
@@ -584,7 +584,26 @@ pub(crate) fn measure_format(
     f: &IDWriteTextFormat,
 ) -> Option<IDWriteTextFormat> {
     let (size, weight) = unsafe { (f.GetFontSize(), f.GetFontWeight()) };
-    text_format(dw, size, weight).ok()
+    let key = (size.to_bits(), weight.0);
+    MEASURE_FORMATS.with(|cache| {
+        if let Some(hit) = cache.borrow().iter().find(|(k, _)| *k == key) {
+            return Some(hit.1.clone());
+        }
+        // 头一回见这一档才真建；建不出来就照旧交回 `None`（调用方退回全角尺子）。
+        let made = text_format(dw, size, weight).ok()?;
+        cache.borrow_mut().push((key, made.clone()));
+        Some(made)
+    })
+}
+
+thread_local! {
+    /// `clip_to_cell` 复核时要的那份"左起副本"，按（字号, 字重）缓存。
+    ///
+    /// 为什么值得缓存：副本只跟字号与字重有关（全仓就那么十来档），而 `clip_to_cell`
+    /// 在表格、设置页、剪贴板页里**一帧要调几十次**，每次现建一个 `IDWriteTextFormat`
+    /// 是这一格里最贵的一次 COM 调用。画图只在 UI 线程上跑，所以线程局部就够。
+    static MEASURE_FORMATS: std::cell::RefCell<Vec<((u32, i32), IDWriteTextFormat)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// 夹到这一格**真能画下**：先问全角尺子，尺子说装得下就直接放行（一次 COM 都不问）；

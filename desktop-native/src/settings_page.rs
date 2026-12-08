@@ -181,12 +181,18 @@ pub(crate) fn settings_items(snap: &Snapshot, filter: &str, cat: usize) -> Vec<S
         if !searching && setting_cat(row.section, row.key) != cat {
             continue;
         }
-        let hay = format!(
-            "{} {} {}.{} {}",
-            row.label, row.help, row.section, row.key, row.value
-        )
-        .to_lowercase();
-        if f.is_empty() || hay.contains(&f) {
+        // 那串"拿去比对的全文"只在**真的在搜**的时候才拼：没打搜索词时它一整行都用不上，
+        // 而这一句每帧要被问好几遍（画图、`control_at` 每次鼠标移动、滚动条几何、键盘焦点表）。
+        // 短路之前是不打搜索词也照样对几十行做一遍 `format!` + `to_lowercase()`。
+        let hit = f.is_empty() || {
+            let hay = format!(
+                "{} {} {}.{} {}",
+                row.label, row.help, row.section, row.key, row.value
+            )
+            .to_lowercase();
+            hay.contains(&f)
+        };
+        if hit {
             if !searching && cat == 4 {
                 if let Some(g) = advanced_group(row.section, row.key) {
                     if last_group != Some(g) {

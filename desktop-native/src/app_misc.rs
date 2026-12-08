@@ -233,7 +233,7 @@ impl App {
         // 数据变了（或刚改了设置），让卡片马上重画一帧，不用等它那一秒。
         floating::refresh();
         if let Ok(mut g) = self.snap.lock() {
-            *g = next;
+            *g = Arc::new(next);
         }
     }
 
