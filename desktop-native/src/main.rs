@@ -5748,6 +5748,47 @@ mod clip_tests {
         unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DWrite 工厂") }
     }
 
+    /// 热力板键帽标签那道「装不装得下」的判据，必须走**左起副本**量出来的真实宽度。
+    ///
+    /// 钉的是那个坑本身：键帽标签用的是居中档（`center_tiny` / `center_small`），而居中档
+    /// 直接量回来是 **0** —— 拿 0 去比「装不装得下」永远成立。第一版就是这么写的：
+    /// 判据恒真、最小窗口下一片互相压住的字一个都没少画。
+    #[test]
+    fn a_centered_tier_measures_zero_but_its_left_copy_measures_the_real_width() {
+        let dw = dw();
+        let f = build_formats(&dw).expect("Formats");
+        assert!(
+            measure_text(&dw, "Esc", &f.center_tiny)
+                .unwrap_or(1.0)
+                .abs()
+                < 0.001,
+            "居中档直接量回来不再是 0 —— DirectWrite 这一族布局变了，`measure_format` 的左起副本该重新评估"
+        );
+        let left = measure_format(&dw, &f.center_tiny).expect("左起副本建得出来");
+        let real = measure_text(&dw, "Esc", &left).expect("左起副本量得出来");
+        assert!(
+            real > 1.0,
+            "左起副本量回来该是真实宽度（{real}）：拿它判「装不装得下」才有意义"
+        );
+    }
+
+    /// 接线守卫：热力板画键帽标签必须过 `p.fits`，不许直接 `p.text` 硬画。
+    ///
+    /// 矮窗口下（960×480，内容区只有 172 高，扣掉标题与图例只剩 68 px 给整块键盘，一个键帽
+    /// 不到 8 px 宽）`NO_WRAP` 的 `DrawText` 不裁切，字会照画到隔壁键帽上。
+    #[test]
+    fn the_heat_key_label_is_gated_on_the_real_measured_width() {
+        let src = crate::src_scan_util::prod_src();
+        assert!(
+            src.contains("if p.fits(k.label, fmt, cap_w)"),
+            "热力板键帽标签不再按实测宽度判「装不装得下」"
+        );
+        assert!(
+            !src.contains("p.measure(k.label, fmt)"),
+            "又拿居中档直接量出来的 0 当宽度：判据恒真，最小窗口下重新糊成一片"
+        );
+    }
+
     /// 现量那条症状：两个 114 / 91 字符的路径拼进底部那一格，句子画到窗口外面，
     /// 用户看到的是一句括号都没闭合的半句。夹过之后必须**两头都在**。
     ///

@@ -189,12 +189,22 @@ pub(crate) fn draw_heat(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option
         } else {
             &p.fmt.center_small
         };
-        p.text(
-            k.label,
-            base,
-            fmt,
-            if count > 0 { &p.br.fg } else { &p.br.muted },
-        );
+        // 换了小一号字还装不下就**不画标签**，只留颜色。
+        //
+        // 这一档的 `DrawText` 是 `NO_WRAP` 且不按矩形裁切，字放不下不是被截断而是照画到
+        // 隔壁键帽上。矮窗口下热力板被压得很小（960×480 时内容区只有 172 高，扣掉标题与
+        // 图例那 104 px 只剩 68 px 给整块键盘，一个键帽不到 8 px 宽），从前这里就是一片
+        // 互相压住的字 —— 颜色本来就把"按得多不多"说清了，读不出键名时不画比画成一团强。
+        // 判据走 `p.fits`：居中档直接量回来是 0，拿它比永远是"装得下"。
+        let cap_w = base.right - base.left;
+        if p.fits(k.label, fmt, cap_w) {
+            p.text(
+                k.label,
+                base,
+                fmt,
+                if count > 0 { &p.br.fg } else { &p.br.muted },
+            );
+        }
     }
 
     // 图例

@@ -845,6 +845,17 @@ impl P<'_> {
         measure_text_cached(self.dw, s, f)
     }
 
+    /// `s` 在 `f` 那一档下**装不装得下** `rect_w` —— 用左起副本量出来的真实宽度判。
+    ///
+    /// 为什么不能直接 `measure`：右对齐与居中那两档量回来是 **0**（`measure_format` 那段
+    /// 记着这个坑），拿 0 去比"装不装得下"永远是"装得下"。热力板的键帽标签用的正是居中档，
+    /// 第一版就是栽在这里 —— 判据恒真，一个字都没少画。
+    pub(crate) fn fits(&self, s: &str, f: &IDWriteTextFormat, rect_w: f32) -> bool {
+        measure_format(self.dw, f)
+            .and_then(|m| measure_text_cached(self.dw, s, &m))
+            .is_some_and(|w| w <= rect_w)
+    }
+
     /// 把 `text` 夹到 `rect_w` 这一格真能画下的长度，量的是画它的那档字体 `f` 本身。
     /// 判据与退回档见 [`clip_to_cell`]。
     pub(crate) fn clip(&self, text: &str, f: &IDWriteTextFormat, rect_w: f32) -> String {
