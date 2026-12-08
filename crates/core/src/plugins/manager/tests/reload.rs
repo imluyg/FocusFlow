@@ -832,12 +832,17 @@ fn load_all_reports_whether_the_directory_was_readable() {
 fn the_native_latch_is_driven_by_the_load_result() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop-native/src/main.rs");
-    let src = std::fs::read_to_string(&path).expect("桌面端源码读不出来（路径变了？）");
+    let mut src = std::fs::read_to_string(&path).expect("桌面端源码读不出来（路径变了？）");
     // 生产段：第一个 `#[cfg(test)]` 之前
-    let prod = &src[..src
+    let cut = src
         .find("#[cfg(test)]")
-        .expect("桌面端测试模块的起点找不到了")];
-    let flat: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+        .expect("桌面端测试模块的起点找不到了");
+    src.truncate(cut);
+    // O1.1：插件域已从 `main.rs` 拆到 `app_plugins.rs`（新文件只有生产码），整份拼进来再判。
+    let extra = std::fs::read_to_string(path.with_file_name("app_plugins.rs"))
+        .expect("桌面端插件域源码读不出来（app_plugins.rs 改名了？）");
+    src.push_str(&extra);
+    let flat: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         flat.contains("self.plugins_loaded=pm.load_all()"),
         "那个闩不再认这一轮的加载结果了"
