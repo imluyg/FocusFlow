@@ -968,14 +968,18 @@ mod tests {
     fn snippet_load_error_also_clears_after_a_successful_reload() {
         let _lock = focusflow_core::paths::test_app_dir_lock();
         let _dir = focusflow_core::paths::test_app_dir("clip_page_snip_status");
+        let data_before = focusflow_core::paths::data_dir();
         focusflow_core::clipboard::init_db().unwrap();
         let mut p = ClipPage::new();
         p.status = Some(format!("{SNIPPETS_LOAD_ERROR}：disk I/O error"));
         p.reload(ReloadIntent::ResetTop, 8);
         assert!(
             p.status.is_none(),
-            "收藏读回来之后，上一次那句错不该继续留在状态条上（实际：{:?}）",
-            p.status
+            "收藏读回来之后，上一次那句错不该继续留在状态条上（实际：{:?}；\
+             建库时目录 {data_before:?}，读库时目录 {:?}，库文件 {:?}）",
+            p.status,
+            focusflow_core::paths::data_dir(),
+            focusflow_core::clipboard::db_path()
         );
     }
 

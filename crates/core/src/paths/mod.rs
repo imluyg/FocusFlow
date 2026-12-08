@@ -83,16 +83,63 @@ pub fn set_app_dir(dir: impl Into<PathBuf>) {
         .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// 测试专用：切换全局 app_dir 的测试必须持有此锁跑完全程。
-/// 并行测试共享进程级全局路径，不加锁会互相改写（DB/恢复文件写错位置、
-/// 启动回放误删其他测试刚写入的恢复文件）。
+/// 测试专用：切全局 app_dir 的串行锁守卫。
+///
+/// 并行测试共享进程级全局路径（`app_dir` / `data_home` 缓存 / 附属库连接池），
+/// 不加锁会互相改写：轻则读到别人刚建出来、还没建表的空库（症状是
+/// `no such table: clipboard_items` 这种"库是对的但表不在"的假红），重则把恢复
+/// 文件或记录写进别的用例刚删掉的目录。
+///
+/// **可重入**：同一线程重复取只加深度。`test_app_dir()` 自己也要拿这把锁，而调用方
+/// 按惯例已经先拿了一次 —— 换成不可重入的 `std::sync::Mutex` 会当场死锁。
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
-pub fn test_app_dir_lock() -> std::sync::MutexGuard<'static, ()> {
+pub struct TestDirLock {
+    // 锁的归属按线程算：守卫一旦被搬到别的线程，深度计数就和真正持锁的线程对不上。
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    static TEST_DIR_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_DIR_HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Drop for TestDirLock {
+    fn drop(&mut self) {
+        let left = TEST_DIR_DEPTH.with(|d| {
+            let left = d.get().saturating_sub(1);
+            d.set(left);
+            left
+        });
+        if left == 0 {
+            // 最后一个守卫走人时才真的放开互斥量（guard 在 drop 里自己解锁）。
+            TEST_DIR_HELD.with(|h| h.borrow_mut().take());
+        }
+    }
+}
+
+/// 测试专用：切换全局 app_dir 的测试必须持有此锁跑完全程。
+///
+/// 忘了拿也不会串台：[`test_app_dir`] 自己会取这把锁（可重入，重复取是安全的），
+/// 所以"切目录 → 建库 → 读库 → 删目录"这一段始终是串行的。
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn test_app_dir_lock() -> TestDirLock {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    if TEST_DIR_DEPTH.with(|d| d.get()) == 0 {
+        let guard = LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        TEST_DIR_HELD.with(|h| *h.borrow_mut() = Some(guard));
+    }
+    TEST_DIR_DEPTH.with(|d| d.set(d.get() + 1));
+    TestDirLock {
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 /// 测试专用的临时程序目录：**Drop 时删除目录**。
@@ -104,12 +151,16 @@ pub fn test_app_dir_lock() -> std::sync::MutexGuard<'static, ()> {
 ///
 /// 两点刻意保留：
 /// - 名字继续带 pid+纳秒：同一进程内多个用例必须各用一套目录，否则互相看数据；
-/// - **不加串行锁**：`app_dir` 的串行由各用例自己的 `test_app_dir_lock()` 负责，
-///   这里再拿一次就是重入 std::Mutex（不可重入）→ 直接死锁。
+/// - **自己握着串行锁**（可重入，见 [`TestDirLock`]）：调用方忘了 `test_app_dir_lock()`
+///   也不会和别的用例交错 —— 2026-12-09 实测过 5% 概率的假红：一个已经拿锁的用例
+///   在 `init_db` 与读库之间，被另一个切目录的用例换掉了全局 `app_dir`，读到的
+///   就是刚建出来、还没建表的空库（`no such table`）。锁在 TestAppDir 自己手里之后，
+///   这一整类"忘记拿锁"的串台从结构上不可能再发生。
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub struct TestAppDir {
     dir: PathBuf,
+    _lock: TestDirLock,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -191,9 +242,14 @@ fn remove_dir_all_long(dir: &Path) -> std::io::Result<()> {
 
 /// 建一个隔离的临时程序目录并切过去；返回值守着期间目录可用，离开作用域自动删除
 /// （含 panic / 断言失败路径）。
+///
+/// 串行锁由它自己取、自己放（可重入）：调用方按惯例先取一次
+/// [`test_app_dir_lock`]，这里再取一次只是加深度，不会死锁；反过来，调用方忘了取，
+/// 也不会有第二个用例在这段时间里把全局 `app_dir` 换掉。
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn test_app_dir(tag: &str) -> TestAppDir {
+    let lock = test_app_dir_lock();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -202,7 +258,7 @@ pub fn test_app_dir(tag: &str) -> TestAppDir {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("data")).expect("创建临时程序目录失败");
     set_app_dir(&dir);
-    TestAppDir { dir }
+    TestAppDir { dir, _lock: lock }
 }
 
 /// 把 `path` 那一格做成**自指目录 junction**：`std::fs::metadata` 与 `File::open` 在它上面

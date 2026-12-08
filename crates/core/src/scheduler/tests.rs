@@ -22,7 +22,7 @@ fn should_run(t: &ScheduledTask, now: &chrono::DateTime<Local>) -> bool {
 /// 结构体按声明序析构：`dir` 先（仍在锁里），`_lock` 后。
 struct Isolated {
     dir: crate::paths::TestAppDir,
-    _lock: std::sync::MutexGuard<'static, ()>,
+    _lock: crate::paths::TestDirLock,
 }
 
 fn isolate_app_dir(tag: &str) -> Isolated {

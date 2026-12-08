@@ -386,3 +386,44 @@ fn year_db_names_are_limited_to_four_digit_years() {
         assert_eq!(is_year_db_file(P::new(bad)), None, "{bad} 不该被认成年度库");
     }
 }
+
+/// `test_app_dir()` 自己就握着串行锁：调用方忘了 `test_app_dir_lock()`，两个用例的
+/// 「切目录 → 建库 → 读库 → 删目录」也不会交错。
+///
+/// 这条钉的是 2026-12-09 实测过的一次 5% 概率假红：一个**已经拿锁**的用例在
+/// `init_db` 与读库之间，被另一个切目录的用例换掉了全局 `app_dir`，于是读到的是刚
+/// 建出来、还没建表的空库（`no such table: clipboard_items`）。串行由 `TestAppDir`
+/// 自己保证之后，这一类"忘记拿锁"的串台从结构上不可能再发生。
+#[test]
+fn test_app_dir_serializes_without_an_explicit_lock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let outer = test_app_dir("serialize_outer");
+    let (tx, rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        // 故意不拿 test_app_dir_lock()：能不能进来全靠 test_app_dir 自己那把锁。
+        let inner = test_app_dir("serialize_inner");
+        let name = inner
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let _ = tx.send(name);
+        drop(inner);
+    });
+
+    assert!(
+        rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "上一个 TestAppDir 还没放手，第二个用例就换了全局 app_dir"
+    );
+    drop(outer);
+    let name = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("上一个用例放手之后，第二个该能进去");
+    assert!(
+        name.starts_with("ff_serialize_inner_"),
+        "进去的是另一个目录：{name}"
+    );
+    waiter.join().unwrap();
+}

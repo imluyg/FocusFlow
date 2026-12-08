@@ -4,7 +4,7 @@ use crate::plugins::package::Entry;
 
 /// 程序目录是进程全局的：本套用例逐个跑，用的是**全仓同一把锁**
 /// （`paths::test_app_dir_lock`）—— 另起一把私锁只挡得住自己，挡不住隔壁换目录。
-fn guard() -> std::sync::MutexGuard<'static, ()> {
+fn guard() -> paths::TestDirLock {
     paths::test_app_dir_lock()
 }
 
