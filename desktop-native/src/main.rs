@@ -18946,7 +18946,7 @@ mod collector_state_tests {
 
     #[test]
     fn the_floating_pill_reads_the_listening_bit() {
-        let src = include_str!("floating.rs").replace("\r\n", "\n");
+        let src = crate::floating::prod_src();
         let code = flat(&src);
         assert!(
             code.contains("crate::collect::is_listening(),"),
