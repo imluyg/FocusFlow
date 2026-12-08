@@ -20,6 +20,7 @@ use crate::paths;
 
 mod archive;
 mod backup;
+mod backup_fingerprint;
 mod backup_verify;
 mod cleanup;
 mod reset;
@@ -42,6 +43,7 @@ pub use reset::{delete_key_today, heal_daily_consistency, reset_all_data};
 use archive::*;
 use backup::*;
 pub(crate) use backup::{aux_db_name, collect_dir_entries};
+pub(crate) use backup_fingerprint::*;
 use backup_verify::*;
 use cleanup::*;
 
