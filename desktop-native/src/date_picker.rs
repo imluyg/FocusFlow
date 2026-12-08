@@ -64,12 +64,18 @@ pub(crate) fn dp_today_rect(s: f32) -> D2D_RECT_F {
 ///
 /// 年份来自插件交回 / 用户手输的字段值，可以写到 `i32::MAX` 这种量级：整年乘 12 在
 /// `i32` 上会溢出 —— debug 是 panic，release 是 `panic = "abort"`，翻一下月整个程序
-/// 就没了。用 i64 算完再夹回 `1..=9999`：这一档之外的年份日历画得出来也没有意义。
+/// 就没了。用 i64 算完再把结果夹回 `0001-01..=9999-12`：这一档之外的年份日历画得出来
+/// 也没有意义。
 pub(crate) fn dp_month_add(year: i32, month: u32, delta: i32) -> (i32, u32) {
-    let total = i64::from(year) * 12 + i64::from(month) - 1 + i64::from(delta);
-    let y = total.div_euclid(12).clamp(1, 9999) as i32;
-    let m = (total.rem_euclid(12) + 1) as u32;
-    (y, m)
+    // 先把“月份序号”夹进可表示区间，再拆年/月。旧写法先拆再夹年份：在 `9999-12`
+    // 按“下个月”会先算到 10000-01、再把年夹成 9999 ⇒ 显示 `9999-01`（从十二月
+    // 跳回一月）；`0001-01` 按“上个月”同理跳成 `0001-12`。边界上的箭头应当原地不动。
+    let total =
+        (i64::from(year) * 12 + i64::from(month) - 1 + i64::from(delta)).clamp(12, 9999 * 12 + 11);
+    (
+        total.div_euclid(12) as i32,
+        (total.rem_euclid(12) + 1) as u32,
+    )
 }
 
 pub(crate) fn dp_days_in_month(year: i32, month: u32) -> u32 {

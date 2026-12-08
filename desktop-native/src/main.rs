@@ -3542,10 +3542,17 @@ mod user_file_write_tests {
     use super::write_user_text;
 
     fn sandbox(name: &str) -> std::path::PathBuf {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("ff_user_write_{name}"));
-        let _ = std::fs::remove_dir_all(&p);
+        // 夹具落系统临时目录：target/ 里由普通进程建出来的目录，低完整性的测试
+        // 进程删不掉也写不进（门禁里就是这么跑的），那与这条用例要证明的原子替换
+        // 无关。名字带进程号与纳秒，并行/重跑都不会撞。
+        let p = std::env::temp_dir().join(format!(
+            "ff_user_write_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         std::fs::create_dir_all(&p).unwrap();
         p
     }
@@ -4420,14 +4427,17 @@ mod date_pick_tests {
         assert_eq!(dp_month_add(2026, 1, -1), (2025, 12));
         assert_eq!(dp_month_add(2026, 12, 1), (2027, 1));
         assert_eq!(dp_month_add(2026, 3, -14), (2025, 1));
+        // 可表示区间的两头：再往前/后翻不能绕回同年的另一头。
+        assert_eq!(dp_month_add(9999, 12, 1), (9999, 12));
+        assert_eq!(dp_month_add(1, 1, -1), (1, 1));
     }
 
     /// 字段里的年份是外部输入：翻月时整年乘 12 不许溢出（release 是 abort，
     /// debug 是 panic），越界的年份打开时退回今天。
     #[test]
     fn a_typed_out_of_range_year_cannot_overflow_the_month_stepper() {
-        assert_eq!(dp_month_add(i32::MAX, 12, 1), (9999, 1));
-        assert_eq!(dp_month_add(i32::MIN, 1, -1), (1, 12));
+        assert_eq!(dp_month_add(i32::MAX, 12, 1), (9999, 12));
+        assert_eq!(dp_month_add(i32::MIN, 1, -1), (1, 1));
         let (ty, tm, _) = dp_today();
         assert_eq!(dp_parse("999999999-01-01").0, ty, "越界年份要退回今天");
         assert_eq!(dp_parse("999999999-01-01").1, tm);

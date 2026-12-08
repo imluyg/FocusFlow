@@ -3740,9 +3740,18 @@ mod tests {
     /// （不许无缘无故多挪一层后缀）；④占满上限时报错，且不回过去盖任何东西。
     #[test]
     fn a_shot_never_truncates_the_one_already_on_disk() {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.scratch/snip-no-truncate");
-        let _ = std::fs::remove_dir_all(&dir);
+        // 夹具落系统临时目录、名字带进程号与纳秒：受限/低完整性进程（门禁里的测试
+        // 进程就是这样）写不进仓库里由普通进程建出来的目录，那与这条用例要证明的
+        // 「不覆盖已有截图」无关，却会让它在门禁里假红。临时目录两侧都能写，唯一
+        // 名字也免掉并行用例互相清理。
+        let dir = std::env::temp_dir().join(format!(
+            "ff_snip_no_truncate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         std::fs::create_dir_all(&dir).expect("建得出夹具目录");
         let ts = "20261103_023000";
         let base = dir.join(format!("snip_{ts}_300x200.png"));
