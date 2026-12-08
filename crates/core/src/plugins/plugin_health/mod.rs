@@ -748,14 +748,26 @@ pub fn flush_all() -> Vec<String> {
 }
 
 /// 落盘的那份文件在哪：`plugins/state/<stem>/health.json`（与 grants/state 同一格）。
-fn health_file(stem: &str) -> PathBuf {
-    paths::plugin_state_path(stem).join(HEALTH_FILE)
+///
+/// 名字越界的 stem 交 `None`（不落盘也不读）：与 `plugin_store` / `permissions`
+/// 同一把尺子。两处各写一遍的话，store 那关放宽一寸，`../config` 就能碰到别家的文件。
+fn health_file(stem: &str) -> Option<PathBuf> {
+    if !paths::is_safe_state_stem(stem) {
+        return None;
+    }
+    Some(paths::plugin_state_path(stem).join(HEALTH_FILE))
+}
+
+fn unsafe_stem_reason(stem: &str) -> String {
+    format!(
+        "插件名的这一格越界了（{stem}）：台账只认插件文件名，不许带路径分隔或 .. —— 本次没有读写"
+    )
 }
 
 /// 写一份台账。原子替换（`tmp` → `rename`），与 `plugin_store` 同一条写法：
 /// 半截的 health.json 比没有更糟 —— 读的一侧会把"上次崩在这儿"读成别的话。
 pub fn write(stem: &str, doc: &HealthDoc) -> Result<(), String> {
-    let path = health_file(stem);
+    let path = health_file(stem).ok_or_else(|| unsafe_stem_reason(stem))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("{} 建不出来: {e}", parent.display()))?;
@@ -768,7 +780,7 @@ pub fn write(stem: &str, doc: &HealthDoc) -> Result<(), String> {
 /// 读回一份台账。读不出来分两档说：没这份文件（`Ok(None)`，新插件的正常样子）与
 /// 有文件但读不出（`Err`，那一格不能被当成"没有记录"）。
 pub fn read(stem: &str) -> Result<Option<HealthDoc>, String> {
-    let path = health_file(stem);
+    let path = health_file(stem).ok_or_else(|| unsafe_stem_reason(stem))?;
     match std::fs::read(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{} 读不出来: {e}", path.display())),

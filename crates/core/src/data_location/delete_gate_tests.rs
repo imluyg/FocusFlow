@@ -57,3 +57,38 @@ fn an_unanswerable_subtree_never_opens_the_delete_gate() {
         "要说清是「没能核对所以不许删源」，实得: {why}"
     );
 }
+
+/// 数据树**内部**的 junction：entry.file_type() 把它报成 symlink，旧复制/核对
+/// 两侧都静默 continue，删源那一步再把链接本身摘掉，回执念「旧目录已清空」。
+/// 现在必须在复制侧就报错，让整笔迁移停在「源侧一个字不动、标记保留」那一档。
+#[test]
+fn a_junction_inside_the_data_tree_blocks_the_delete_gate() {
+    let _lock = paths::test_app_dir_lock();
+    let app = paths::test_app_dir("dl_inner_junction");
+    let src = app.path().join("src");
+    let dst = app.path().join("dst");
+    std::fs::create_dir_all(src.join("data")).unwrap();
+    fs_write(&src.join("data").join("focusflow_2026.db"), "一行历史");
+    if !paths::test_self_loop_junction(&src.join("data").join("linked")) {
+        eprintln!("这台机器建不出 junction ⇒ 这一条没测过，只是跳过了");
+        return;
+    }
+
+    let s = copy_data_tree(&src, &dst);
+    let text = s.errors.join("\n");
+    assert!(
+        !s.errors.is_empty(),
+        "链接条目被静默跳过 ⇒ 删源闸会放行，回执却说旧目录已清空"
+    );
+    assert!(
+        text.contains("符号链接") || text.contains("重解析"),
+        "错误里没点名是链接条目: {text}"
+    );
+
+    let err = migrate_data_tree(&src, &dst).expect_err("链接没搬成时必须放弃整笔迁移");
+    assert!(
+        err.contains("符号链接") || err.contains("重解析") || err.contains("普通文件"),
+        "整笔迁移的错误里没带出链接那一条: {err}"
+    );
+    assert!(src.join("data").is_dir(), "迁移失败时源侧一个字都不许动");
+}

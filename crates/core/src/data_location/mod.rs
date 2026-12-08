@@ -233,8 +233,14 @@ pub fn copy_data_tree(src_root: &Path, dst_root: &Path) -> CopySummary {
                     continue;
                 }
                 if !ft.is_file() {
-                    // 符号链接、管道之类：SQLite 数据目录里不该有，跳过了事，
-                    // 追进去反而可能把复制引到目录外面去。
+                    // 符号链接/junction/管道：不跟随（跟上可能把复制引到目录外），但也
+                    // 绝不能静默跳过 —— verify_copy 用的是同一把“跳过”的尺子，删源
+                    // 那一步会把这个链接本身摘掉，回执却写“旧目录已清空”，而链接
+                    // 指向的那棵子树一个字节都没有搬进新目录。
+                    summary.errors.push(format!(
+                        "{} 不是普通文件（可能是符号链接/junction/其它重解析点）：迁移不会跟随它，请先手工解开再重试",
+                        from.display()
+                    ));
                     continue;
                 }
                 match copy_file(&from, &to, &mut summary) {

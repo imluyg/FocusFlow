@@ -197,7 +197,10 @@ fn flush_all_writes_only_the_boards_with_something_to_say() {
             .any(|f| f.contains("busy_exit") || f.contains("quiet_exit")),
         "{failed:?}"
     );
-    assert!(health_file("busy_exit").is_file(), "跑过的那一格没落盘");
+    assert!(
+        health_file("busy_exit").expect("夹具 stem 安全").is_file(),
+        "跑过的那一格没落盘"
+    );
     assert!(
         !paths::plugin_state_path("quiet_exit").exists(),
         "没跑过的格子在退出时造出了一份空台账"
@@ -246,7 +249,7 @@ fn flush_all_repairs_an_unreadable_board_that_did_record_something() {
     let _lock = paths::test_app_dir_lock();
     let _app = paths::test_app_dir("health_flush_all_unreadable");
     let stem = "hurt_exit";
-    let path = health_file(stem);
+    let path = health_file(stem).expect("夹具 stem 安全");
     std::fs::create_dir_all(path.parent().expect("状态目录")).expect("建状态目录");
     std::fs::write(&path, "不是 JSON").expect("写坏夹具");
     {
@@ -316,7 +319,7 @@ fn a_locked_health_file_keeps_the_old_doc_when_replacement_fails() {
         ..HealthDoc::default()
     };
     write("locked_health", &old).unwrap();
-    let path = health_file("locked_health");
+    let path = health_file("locked_health").expect("夹具 stem 安全");
     let holder = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0x1 | 0x2)

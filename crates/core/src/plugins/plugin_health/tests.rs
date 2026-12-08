@@ -168,7 +168,10 @@ fn the_ledger_survives_a_restart_through_the_file() {
     assert_eq!(doc.hook(HookKind::View).map(|h| h.over_budget), Some(1));
 
     write(stem, &doc).expect("台账该落得下去");
-    assert!(health_file(stem).exists(), "说了写成功却没文件");
+    assert!(
+        health_file(stem).expect("夹具 stem 安全").exists(),
+        "说了写成功却没文件"
+    );
     let back = read(stem)
         .expect("读回来这一步不该失败")
         .expect("刚落盘不该读成没有");
@@ -201,7 +204,7 @@ fn absent_is_not_the_same_as_unreadable() {
         read(stem).expect("没文件不该报错").is_none(),
         "新插件本来就没有这一格，那不是一个错"
     );
-    let path = health_file("health_broken");
+    let path = health_file("health_broken").expect("夹具 stem 安全");
     std::fs::create_dir_all(path.parent().unwrap()).expect("状态目录");
     std::fs::write(&path, "不是 JSON").expect("写坏夹具");
     let err = read("health_broken").expect_err("坏文件要说成坏文件");
@@ -225,7 +228,7 @@ fn an_unreadable_ledger_is_not_reported_as_no_records() {
     let _lock = crate::paths::test_app_dir_lock();
     let _dir = crate::paths::test_app_dir("health_unreadable_page");
     let stem = "health_unreadable_page_case";
-    let path = health_file(stem);
+    let path = health_file(stem).expect("夹具 stem 安全");
     std::fs::create_dir_all(path.parent().unwrap()).expect("状态目录");
     std::fs::write(&path, "不是 JSON").expect("写坏夹具");
 
@@ -386,4 +389,28 @@ fn the_summary_line_says_something_for_every_state() {
         line.contains("失败记录 1 条"),
         "有过几条失败要报出来（原因正文在详情页那一栏）：{line}"
     );
+}
+
+/// 台账路径与 store / grants 用同一把 `is_safe_state_stem` 尺子：越界名字既不落盘
+/// 也不读取，更不许在 `state/` 外面建目录。旧实现直接 join，`../config` 这类名字
+/// 能写到别家格子里，而另外两个兄弟早就拒了。
+#[test]
+fn health_ledger_refuses_an_unsafe_stem_before_touching_disk() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("health_unsafe_stem");
+    let base = crate::paths::plugins_state_dir();
+    let doc = HealthDoc {
+        version: HEALTH_DOC_VERSION,
+        hooks: Vec::new(),
+        errors: Vec::new(),
+        throttle_flips: 0,
+        stops: 0,
+    };
+    for stem in ["../escape", "a/b", "a\\b", "C:evil", "..", ""] {
+        let err = write(stem, &doc).expect_err("越界名字不许落盘");
+        assert!(err.contains("越界"), "{stem:?} 的错误没点名越界: {err}");
+        assert!(read(stem).is_err(), "{stem:?} 的读取也不许放行");
+    }
+    let leftovers = std::fs::read_dir(&base).map(|it| it.count()).unwrap_or(0);
+    assert_eq!(leftovers, 0, "越界名字在 state/ 里留下了条目");
 }

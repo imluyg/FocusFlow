@@ -315,10 +315,38 @@ fn scaffold(path: Option<&str>) -> i32 {
         return 1;
     };
     let given = PathBuf::from(target);
-    let file = if given.is_dir() {
+    // 结尾带分隔符也算“要一个目录”：`new my.plugin/` 里的点不是扩展名。
+    let looks_like_dir = given.is_dir() || target.ends_with(['/', '\\']);
+    let file = if looks_like_dir {
         given.join(DEFAULT_SCAFFOLD_FILE)
     } else {
-        given
+        match given.extension().and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("lua") => {
+                // 扩展名统一成小写：加载侧只认 `.lua`，作者给 `.LUA` 时别生成一份
+                // Windows 上看得见、加载器却看不见的文件。
+                let mut file = given.clone();
+                file.set_extension("lua");
+                file
+            }
+            Some(_) => {
+                eprintln!(
+                    "{} 不是 .lua 文件；给一个目录（可以还不存在），或 x.lua",
+                    given.display()
+                );
+                return 1;
+            }
+            // 已存在但不是目录、也不是 .lua：拒绝，别把无后缀普通文件当插件写出去。
+            None if given.exists() => {
+                eprintln!(
+                    "{} 已存在，但不是目录也不是 .lua 文件；不覆盖",
+                    given.display()
+                );
+                return 1;
+            }
+            // 不存在的无后缀路径按目录处理：`new my_plugin` 要产出
+            // `my_plugin/plugin.lua`，而不是一个加载器永远扫不到的无后缀文件。
+            None => given.join(DEFAULT_SCAFFOLD_FILE),
+        }
     };
     if file.exists() {
         // 覆盖 = 把作者已经写过的东西吃掉。这条一律拒绝，恢复办法只有换一个名字。
@@ -518,17 +546,21 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// · **一拍就是一拍**：`timer` 与 `app_change` 都靠 `pump_timers` 那一拍投递，墙钟那两个
 ///   事件在同一拍一起到 —— 工具不假装能单独选中其中一个。
 fn run_fixture(req: &RunReq) -> Result<String, String> {
-    let report = plugins::validate::validate_path(&req.file)
-        .map_err(|e| format!("{e} —— 清单都读不出来，夹具没开始跑"))?;
-    let stem = plugins::manager::PluginManager::stem_of(&req.file);
-
     let dir = match &req.data {
         Some(d) => d.clone(),
         None => std::env::temp_dir().join(SCRATCH_DIR_NAME),
     };
     // 顺序要紧：配置那份 OnceLock 是从"当前 app_dir 下的 config.ini"初始化出来的，
     // 先 instance() 再 set_app_dir() 会让这一跑读的还是上一个目录。
+    //
+    // 更关键的是必须在 validate_path 之前切：那条路会走
+    // `source_of → plugin_scan_dirs → plugins_user_dir`，其中的 ensure_dir 会把
+    // `data/`、`data/plugins/` 建到**当前**程序目录里。放在后面就是在真实安装目录
+    // 上凭空造目录，与"一个字节都不碰正在使用的数据目录"相反。
     paths::set_app_dir(&dir);
+    let report = plugins::validate::validate_path(&req.file)
+        .map_err(|e| format!("{e} —— 清单都读不出来，夹具没开始跑"))?;
+    let stem = plugins::manager::PluginManager::stem_of(&req.file);
     eprintln!("夹具：程序目录 {}", dir.display());
 
     let installed = paths::plugins_user_dir().join(format!("{stem}.lua"));
@@ -899,6 +931,95 @@ mod tests {
             "说了不覆盖却改了字节"
         );
         assert_eq!(run(&["new".into()]), 1, "没给路径这一问根本没发生");
+    }
+
+    /// 目录还不存在时 `new my_plugin` 必须建目录并写入可加载的 .lua，
+    /// 不能生成一个无后缀、加载器永远扫不到的普通文件。
+    #[test]
+    fn new_with_a_bare_name_creates_a_loadable_file_inside_a_directory() {
+        let _g = guard();
+        let app = paths::test_app_dir("scaffold_bare");
+        let dir = app.path().join("fresh_plugin");
+        assert!(!dir.exists(), "前提：这个目录还不存在");
+        assert_eq!(run(&["new".into(), dir.display().to_string()]), 0);
+        let file = dir.join(DEFAULT_SCAFFOLD_FILE);
+        assert!(
+            file.is_file(),
+            "无后缀路径该按目录处理，产出 <目录>/{}",
+            DEFAULT_SCAFFOLD_FILE
+        );
+        let report = plugins::validate::validate_path(&file).expect("脚手架该读得动");
+        assert!(!report.has_errors(), "{}", report.render());
+        assert_eq!(
+            plugins::manager::PluginManager::stem_of(&file),
+            "my_plugin",
+            "落点应是目录里的默认文件名"
+        );
+    }
+
+    /// 结尾带分隔符时，点号属于目录名而不是扩展名：同样要按目录生成。
+    #[test]
+    fn new_treats_a_trailing_separator_as_a_directory() {
+        let _g = guard();
+        let app = paths::test_app_dir("scaffold_trailing_sep");
+        let dir = app.path().join("with.dot");
+        let spelled = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
+        assert!(!dir.exists(), "前提：这个目录还不存在");
+        assert_eq!(run(&["new".into(), spelled]), 0);
+        assert!(
+            dir.join(DEFAULT_SCAFFOLD_FILE).is_file(),
+            "带结尾分隔符的路径该按目录处理"
+        );
+    }
+
+    /// 非 .lua 后缀不许被当成插件写出去：生成一份加载器看不见的文件比报错更坏。
+    #[test]
+    fn new_refuses_a_non_lua_suffix() {
+        let _g = guard();
+        let app = paths::test_app_dir("scaffold_suffix");
+        let target = app.path().join("notes.txt");
+        assert_eq!(run(&["new".into(), target.display().to_string()]), 1);
+        assert!(!target.exists(), "退 1 了却还是写了文件");
+    }
+
+    /// `.LUA` 要归一成 `.lua`：加载侧只认小写后缀（Windows 上看着像能加载，
+    /// 实际扫描过滤会把它丢掉）。
+    #[test]
+    fn new_lowercases_the_extension_so_the_loader_can_see_it() {
+        let _g = guard();
+        let app = paths::test_app_dir("scaffold_upper");
+        let target = app.path().join("Shout.LUA");
+        assert_eq!(run(&["new".into(), target.display().to_string()]), 0);
+        assert!(app.path().join("Shout.lua").is_file(), "扩展名没归一成小写");
+    }
+
+    /// `run --data <夹具>` 不许在**当前**程序目录里建出 data/plugins：
+    /// 旧顺序先 validate（会触发 ensure_dir）再 set_app_dir，正好把目录建到真实安装位。
+    #[test]
+    fn run_switches_app_dir_before_validating_so_the_real_one_stays_clean() {
+        let _g = guard();
+        let target = paths::test_app_dir("run_side_target");
+        let file = target.path().join("author.lua");
+        write(
+            &file,
+            "PLUGIN_API = 2\nfunction get_view()\n  return { title = \"side\", widgets = {} }\nend\n",
+        );
+        // 再切到一个“真实程序目录”哨兵：它才是这次调用之前的当前 app_dir。
+        let sentinel = paths::test_app_dir("run_side_sentinel");
+        let leaked = sentinel.path().join("data").join("plugins");
+        assert!(!leaked.exists(), "前提：哨兵目录里还没有 data/plugins");
+        let args = vec![
+            file.display().to_string(),
+            "--data".to_string(),
+            target.path().display().to_string(),
+        ];
+        let req = parse_run(&args).expect("参数读得动");
+        run_fixture(&req).expect("夹具该跑得动");
+        assert!(
+            !leaked.exists(),
+            "run 在 set_app_dir 之前就校验，把 {} 建出来了",
+            leaked.display()
+        );
     }
 
     /// `run` 的参数解析：问不出答案的那几种写法各有出口。
