@@ -499,12 +499,7 @@ impl App {
                     return;
                 }
             }
-            let items = self
-                .snap
-                .lock()
-                .ok()
-                .map(|s| settings_items(&s, &self.search, self.settings_cat))
-                .unwrap_or_default();
+            let items = self.settings_items_cached();
             let count = items.len();
             let scroll = self.scroll.min(count.saturating_sub(g.max_rows));
             self.scroll = scroll;

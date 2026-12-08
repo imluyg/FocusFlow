@@ -57,6 +57,7 @@ use screen::*;
 use settings_page::*;
 use window_chrome::*;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64};
@@ -481,6 +482,13 @@ pub(crate) enum Ctl {
     ClipSearch,
 }
 
+/// `App::settings_items_cache` 那一格：键是（搜索词, 分类, 快照那把 `Arc`）。
+///
+/// 键里放的是 `Arc` 本身而不是它的地址：缓存握着一份强引用，旧快照在换掉之前不会被释放，
+/// 新快照就**不可能**落在同一个地址上 —— 拿裸指针当键会有 ABA（释放后重分配到原址），
+/// 症状是改了设置项之后那一行还显示旧值。
+type SettingsItemsCache = ((String, usize, Arc<Snapshot>), Vec<SItem>);
+
 struct App {
     d2d: ID2D1Factory,
     /// 只为持有生命周期：文本格式对象各自持有自己的引用，但工厂得活着。
@@ -501,6 +509,11 @@ struct App {
     /// rank/apps/devices/daily/settings 几百个 `String` —— 逐帧 clone 是一帧里最贵的
     /// 一笔。写侧（快照线程与 `refresh_now`）整体换掉内层 `Arc`，读侧只抬引用计数。
     snap: Arc<Mutex<Arc<Snapshot>>>,
+    /// `settings_items` 的缓存：键 = (搜索词, 分类, 快照那把 `Arc` 的地址)。
+    ///
+    /// 见 [`App::settings_items_cached`]。用 `RefCell` 是因为读它的几个读者签名是 `&self`，
+    /// 而 `draw` 里画布 `P` 已经不可变借用了 `self`。
+    settings_items_cache: RefCell<Option<SettingsItemsCache>>,
     tray: Option<TrayIcon>,
     /// 必须持有，否则注册的热键会在 drop 时被撤销。
     #[allow(dead_code)]

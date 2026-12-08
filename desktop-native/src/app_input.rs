@@ -131,12 +131,7 @@ impl App {
                         return Some(Ctl::SetNav(i as u8));
                     }
                 }
-                let items = self
-                    .snap
-                    .lock()
-                    .ok()
-                    .map(|s| settings_items(&s, &self.search, self.settings_cat))
-                    .unwrap_or_default();
+                let items = self.settings_items_cached();
                 if let Some((i, _)) = settings_row_at(&items, &g, w, self.scroll, x, y) {
                     return Some(Ctl::SetRow(i as u16));
                 }
@@ -162,6 +157,38 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// 设置页此刻要画的那些行（带缓存）。
+    ///
+    /// `settings_items` 在一帧里要被问好几遍：画图一遍、`control_at` 每次鼠标移动一遍、
+    /// 滚动条几何一遍、键盘焦点表一遍。搜索词非空时它每问一遍都要对每一行做一次
+    /// `format!` + `to_lowercase()`（几十行）—— 打字时每敲一个字、鼠标每挪一格都按整表重算。
+    ///
+    /// 缓存键 = 搜索词 + 分类 + **快照那把 `Arc` 本身**（`Arc::ptr_eq` 比）。
+    ///
+    /// 键里放 `Arc` 而不是它的地址：缓存握着一份强引用，旧快照在换掉之前不释放，
+    /// 新快照就不可能重分配到同一个地址 —— 拿裸指针当键会有 ABA，症状是改了设置项之后
+    /// 那一行还显示旧值。后台线程或 `refresh_now` 整体换掉内层 `Arc` 之后，下一次问当场重算。
+    ///
+    /// 用 `RefCell` 装缓存：读它的几个读者（`scroll_geom` / `kbd_items`）签名是 `&self`，
+    /// 而 `draw` 里画布 `P` 已经不可变借用了 `self`，改成 `&mut self` 会撞借用检查。
+    pub(crate) fn settings_items_cached(&self) -> Vec<SItem> {
+        let snap = match self.snap.lock() {
+            Ok(g) => Arc::clone(&g),
+            Err(_) => return Vec::new(),
+        };
+        if let Some((k, items)) = self.settings_items_cache.borrow().as_ref() {
+            if k.0 == self.search && k.1 == self.settings_cat && Arc::ptr_eq(&k.2, &snap) {
+                return items.clone();
+            }
+        }
+        let items = settings_items(&snap, &self.search, self.settings_cat);
+        *self.settings_items_cache.borrow_mut() = Some((
+            (self.search.clone(), self.settings_cat, snap),
+            items.clone(),
+        ));
+        items
     }
 
     /// 确保插件视图的"能点格子"与当前这一页对得上；键不变就复用。
@@ -251,12 +278,7 @@ impl App {
             }
             V_SETTINGS => {
                 let g = settings_geom(w, h);
-                let total = self
-                    .snap
-                    .lock()
-                    .ok()
-                    .map(|s| settings_items(&s, &self.search, self.settings_cat).len())
-                    .unwrap_or(0);
+                let total = self.settings_items_cached().len();
                 let track = rect(
                     w - 32.0 - 11.0,
                     g.list_top,
@@ -418,12 +440,7 @@ impl App {
             }
             V_SETTINGS => {
                 let g = settings_geom(w, h);
-                let items = self
-                    .snap
-                    .lock()
-                    .ok()
-                    .map(|s| settings_items(&s, &self.search, self.settings_cat))
-                    .unwrap_or_default();
+                let items = self.settings_items_cached();
                 let scroll = self.scroll.min(items.len().saturating_sub(g.max_rows));
                 for (i, item) in items.iter().enumerate() {
                     if matches!(item, SItem::Header(_)) {

@@ -630,7 +630,7 @@ pub(crate) fn clip_to_cell(
     if text.chars().count() <= budget {
         return text.to_string();
     }
-    match measure_format(dw, f).and_then(|m| measure_text(dw, text, &m)) {
+    match measure_format(dw, f).and_then(|m| measure_text_cached(dw, text, &m)) {
         Some(w) if w <= rect_w => text.to_string(),
         _ => clip_middle(text, budget),
     }

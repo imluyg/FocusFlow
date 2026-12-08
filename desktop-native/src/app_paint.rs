@@ -319,6 +319,7 @@ impl App {
                 tokens: None,
                 fmt,
                 snap,
+                settings_items_cache: RefCell::new(None),
                 tray,
                 hotkeys,
                 hotkeys_on: hotkeys_on_after_boot([
@@ -839,9 +840,9 @@ impl P<'_> {
     }
 
     /// 某串文字在给定档位下的宽度（DIP）。`P::text` 走的是 DrawText，拿不到度量，
-    /// 所以单独建一次 layout —— 只在页签下划线那处用，一次重画最多问一次。
+    /// 所以单独建一次 layout —— 答案按（档位, 文本）记着，见 [`measure_text_cached`]。
     pub(crate) fn measure(&self, s: &str, f: &IDWriteTextFormat) -> Option<f32> {
-        measure_text(self.dw, s, f)
+        measure_text_cached(self.dw, s, f)
     }
 
     /// 把 `text` 夹到 `rect_w` 这一格真能画下的长度，量的是画它的那档字体 `f` 本身。

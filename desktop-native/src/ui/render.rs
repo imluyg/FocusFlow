@@ -420,6 +420,59 @@ pub(crate) fn measure_text(dw: &IDWriteFactory, s: &str, f: &IDWriteTextFormat) 
     })
 }
 
+/// 量宽度，但按（字号, 字重, 对齐, 文本）记住答案。
+///
+/// 为什么值得：`clip_to_cell` 在设置页/表格/剪贴板页里**一帧要调上百次**（每一行的名字、
+/// 说明、状态各一次），而它量一次就要 `CreateTextLayout` + `GetMetrics` —— 那是这一格里
+/// 最贵的一跳。同一个（档位, 文本）跨帧的答案是一样的。
+///
+/// 键为什么只取这三项：主窗口每一档都出自 [`text_format`]（同一个族名、同一个 locale、
+/// 同一句 `NO_WRAP`、同一个 style/stretch），彼此只差字号、字重与对齐。对齐要进键 ——
+/// 右对齐与居中那两档量回来是 0（见 `measure_format` 那段），与左起不是同一个答案。
+///
+/// 量不到就照旧交回 `None`（调用方退回全角尺子），**不缓存失败**。
+pub(crate) fn measure_text_cached(
+    dw: &IDWriteFactory,
+    s: &str,
+    f: &IDWriteTextFormat,
+) -> Option<f32> {
+    let (size, weight, align) =
+        unsafe { (f.GetFontSize(), f.GetFontWeight(), f.GetTextAlignment()) };
+    let fmt_key: MeasureFmtKey = (size.to_bits(), weight.0, align.0);
+    MEASURED.with(|cache| {
+        if let Some(hit) = cache.borrow().get(&fmt_key).and_then(|m| m.get(s)) {
+            return Some(*hit);
+        }
+        let w = measure_text(dw, s, f)?;
+        let mut cache = cache.borrow_mut();
+        let per_fmt = cache.entry(fmt_key).or_default();
+        if per_fmt.len() >= MEASURE_CACHE_MAX {
+            per_fmt.clear();
+        }
+        per_fmt.insert(s.to_string(), w);
+        Some(w)
+    })
+}
+
+/// 每一档最多记住多少条度量。设置页那几十行的名字/说明/状态是固定的，表格里的键名与
+/// 应用名随数据变 —— 撞到上限就整档清空重来，不留一份没人回收的清单。
+pub(crate) const MEASURE_CACHE_MAX: usize = 512;
+
+/// 一档的键：（字号位模式, 字重, 对齐）。主窗口每一档都出自 [`text_format`]，
+/// 彼此只差这三样，见 [`measure_text_cached`] 那段。
+type MeasureFmtKey = (u32, i32, i32);
+/// 某一档下"文本 → 宽度"。
+type MeasurePerFmt = std::collections::BTreeMap<String, f32>;
+
+thread_local! {
+    /// 度量缓存：外层按档位（字号, 字重, 对齐）分桶，内层按文本。
+    ///
+    /// 内层用 `String` 当键、拿 `&str` 查（`String: Borrow<str>`）—— 命中时**一次分配都没有**，
+    /// 只有头一回见到的文本才付那一次。画图只在 UI 线程上跑，线程局部就够。
+    static MEASURED: std::cell::RefCell<std::collections::BTreeMap<MeasureFmtKey, MeasurePerFmt>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
 pub(crate) fn text_format(
     dw: &IDWriteFactory,
     size: f32,
