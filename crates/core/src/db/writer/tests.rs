@@ -2308,3 +2308,34 @@ fn resetting_the_active_anchor_does_not_count_the_pause_gap() {
     );
     w.stop_and_wait();
 }
+
+/// 启动的“今天”只能有一个来源：day_key 与 YYYYMMDD 日期戳必须落在同一天。
+///
+/// 旧 `start()` 里基准、回放、`today_key` 各读一次 `Local::now()`；跨午夜启动时
+/// `today_key` 已是新一天、基准却还是昨天整天，而 `record()` 只在日期戳变化时清零。
+#[test]
+fn startup_today_keeps_day_key_and_stamp_on_the_same_side_of_midnight() {
+    use chrono::{Datelike, TimeZone};
+    let before = chrono::Local
+        .with_ymd_and_hms(2026, 12, 31, 23, 59, 59)
+        .single()
+        .expect("合法本地时刻");
+    let (dk, stamp) = startup_today(before);
+    assert_eq!(stamp, 20_261_231);
+    let date = queries::day_key_to_date(dk).expect("日期键必须解得回来");
+    assert_eq!(
+        (date.year(), date.month(), date.day()),
+        (2026, 12, 31),
+        "日期戳与 day_key 描述的不是同一天"
+    );
+
+    let after = chrono::Local
+        .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+        .single()
+        .expect("合法本地时刻");
+    let (dk2, stamp2) = startup_today(after);
+    assert_eq!(stamp2, 20_270_101);
+    let date2 = queries::day_key_to_date(dk2).expect("日期键必须解得回来");
+    assert_eq!((date2.year(), date2.month(), date2.day()), (2027, 1, 1));
+    assert_ne!(dk, dk2, "跨过午夜后 day_key 必须跟着变");
+}

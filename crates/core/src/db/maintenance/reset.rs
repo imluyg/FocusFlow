@@ -142,13 +142,21 @@ pub fn delete_key_today(key_name: &str) -> i64 {
     // 本函数只回一个 i64（删掉的行数），没有地方挂警告；日志那层已经喊过。
     // 它目前没有生产调用方，等真有界面入口时要一并把这句递上去。
     let _ = snapshot_before_destructive("delete_key_today");
-    let daily_before: i64 = conn
-        .query_row(
-            "SELECT count FROM daily_counts WHERE date_key=?1",
-            [today_dk],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    // “没有这一行”与“读不出来”必须分开：前者可以按 0 处理（下面会跳过分摊），
+    // 后者当成 0 会把当天的 hourly 全部按 0 重算 —— 一次坏页就抹掉分布。
+    let daily_before: i64 = match conn.query_row(
+        "SELECT count FROM daily_counts WHERE date_key=?1",
+        [today_dk],
+        |r| r.get(0),
+    ) {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+        Err(e) => {
+            tracing::error!("delete_key_today 读今日 daily_counts 失败，本次没删: {e}");
+            conn.execute_batch("ROLLBACK").ok();
+            return 0;
+        }
+    };
     let daily_after = (daily_before - removed).max(0);
 
     if let Err(e) = conn.execute(
@@ -163,52 +171,28 @@ pub fn delete_key_today(key_name: &str) -> i64 {
         "UPDATE daily_counts SET count=?1 WHERE date_key=?2",
         rusqlite::params![daily_after, today_dk],
     ) {
-        tracing::error!("delete_key_today 更新 daily_counts 失败: {e}");
+        // 与下面 hourly 那条同一口径：改不动就整笔回滚，不许 key_counts 删了、
+        // daily 还停在旧数上（那正是自愈要在下次启动再修一轮的形状）。
+        tracing::error!("delete_key_today 更新 daily_counts 失败，本次删除已回滚: {e}");
+        conn.execute_batch("ROLLBACK").ok();
+        return 0;
     }
 
-    // 各小时按占比分摊扣减
+    // 各小时按占比扣减：与启动自愈共用同一把尺子。旧实现在这里抄了第二份
+    // “取整 + 余数补最大小时”，余数同样能扣穿 0；分摊失败就整笔回滚，不落一半。
     if daily_before > 0 {
-        let hours: Vec<(i64, i64)> = conn
-            .prepare("SELECT hour, count FROM hourly_counts WHERE date_key=?1")
-            .and_then(|mut s| {
-                s.query_map([today_dk], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                })
-                .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default();
-        let mut taken: i64 = 0;
-        let mut updates: Vec<(i64, i64)> = Vec::with_capacity(hours.len());
-        for (h, cnt) in &hours {
-            let take = cnt * removed / daily_before;
-            taken += take;
-            updates.push((*h, cnt - take));
+        if let Err(e) = scale_hourly_to_total(&conn, today_dk, daily_after) {
+            tracing::error!("delete_key_today 重算 hourly_counts 失败，本次删除已回滚: {e}");
+            conn.execute_batch("ROLLBACK").ok();
+            return 0;
         }
-        // 整数分摊的余数从计数最大的小时补扣
-        let residual = removed - taken;
-        if residual > 0 {
-            let max_hour = hours.iter().max_by_key(|(_, c)| *c).map(|(h, _)| *h);
-            if let Some((_, c)) = updates.iter_mut().find(|(h, _)| Some(*h) == max_hour) {
-                *c -= residual;
-            }
-        }
-        for (h, new_count) in updates {
-            if let Err(e) = conn.execute(
-                "UPDATE hourly_counts SET count=?1 WHERE date_key=?2 AND hour=?3",
-                rusqlite::params![new_count, today_dk, h],
-            ) {
-                tracing::error!("delete_key_today 更新 hourly_counts 失败: {e}");
-            }
-        }
-        let _ = conn.execute(
-            "DELETE FROM hourly_counts WHERE count <= 0 AND date_key = ?1",
-            [today_dk],
-        );
-        let _ = conn.execute(
-            "DELETE FROM daily_counts WHERE count <= 0 AND date_key = ?1",
-            [today_dk],
-        );
     }
+    // count 归零但当天还有活跃时长时，这一行必须留着：seconds 是时长的唯一来源。
+    // 旧写法只按 count<=0 删整行，删掉今天最后一个键就把当天的活跃时长一起删了。
+    let _ = conn.execute(
+        "DELETE FROM daily_counts WHERE count <= 0 AND seconds <= 0 AND date_key = ?1",
+        [today_dk],
+    );
 
     // 提交失败就等于什么都没删（连接析构会回滚），不能照报成功值
     if let Err(e) = conn.execute_batch("COMMIT") {
@@ -418,7 +402,9 @@ pub(crate) fn daily_inconsistency(conn: &Connection) -> Inconsistency {
 }
 
 /// 把某天 hourly_counts 各小时按比例缩放，使 Σhourly == target_total。
-/// 整数分摊：每小时扣减 floor(cnt * excess / cur_total)，余数从最大小时补扣。
+/// 整数分摊用最大余数法：先给每小时 floor(cnt * target / cur_total)，剩下的（少于
+/// 小时数）按余数从大到小逐格 +1 —— 每一格都落在合法区间内，不会像旧写法那样把
+/// 余数一次性从最大小时扣穿 0（那一行随后被清掉，Σhourly 反而离开 target）。
 ///
 /// 交回 `Err` 说的是"这一天没缩放成"。原先每条 UPDATE 都是 `let _ = conn.execute(..)`，
 /// 而调用方无论写成没写都打一句「重算 N 天的 hourly_counts」⇒
@@ -442,28 +428,43 @@ pub(crate) fn scale_hourly_to_total(
             .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
         })
         .map_err(|e| format!("读出这一天的 hourly 分布失败: {e}"))?;
-    let cur_total: i64 = hours.iter().map(|(_, c)| c).sum();
-    if cur_total <= 0 || cur_total == target_total {
+    // 负数是坏行：按 0 参与分摊，随后会被零值清理删掉，不能让它把 cur_total 或
+    // 别的格子的配额带歪。
+    let cur_total: i128 = hours.iter().map(|(_, c)| (*c).max(0) as i128).sum();
+    let target = target_total.max(0);
+    if cur_total <= 0 || cur_total == target as i128 {
         // 本来就没有要重分的量（这一天没有小时行，或已经对齐）：算"没做成事"而不是失败
         return Ok(());
     }
-    let excess = cur_total - target_total; // 可能为正（多记）也可能为负（少记）
-    let mut applied: i64 = 0;
-    let mut updates: Vec<(i64, i64)> = Vec::with_capacity(hours.len());
+    // (hour, 新计数, 余数, 原计数)：先落 floor(cnt*target/cur_total)，再把
+    // target 与已落配额之差按余数从大到小逐格 +1。差值恒小于小时数。
+    let mut plan: Vec<(i64, i64, i128, i64)> = Vec::with_capacity(hours.len());
+    let mut planned: i128 = 0;
     for (h, cnt) in &hours {
-        let take = cnt * excess / cur_total;
-        applied += take;
-        updates.push((*h, cnt - take));
+        let count = (*cnt).max(0);
+        let numerator = count as i128 * target as i128;
+        let quota = numerator / cur_total;
+        plan.push((*h, quota as i64, numerator % cur_total, count));
+        planned += quota;
     }
-    let residual = excess - applied;
-    if residual != 0 {
-        let max_hour = hours.iter().max_by_key(|(_, c)| *c).map(|(h, _)| *h);
-        if let Some((_, c)) = updates.iter_mut().find(|(h, _)| Some(*h) == max_hour) {
-            *c -= residual;
+    let mut leftover = target as i128 - planned;
+    let mut order: Vec<usize> = (0..plan.len()).collect();
+    order.sort_by(|&a, &b| {
+        plan[b]
+            .2
+            .cmp(&plan[a].2)
+            .then_with(|| plan[b].3.cmp(&plan[a].3))
+            .then_with(|| plan[a].0.cmp(&plan[b].0))
+    });
+    for &i in &order {
+        if leftover <= 0 {
+            break;
         }
+        plan[i].1 += 1;
+        leftover -= 1;
     }
     let mut stuck: Vec<String> = Vec::new();
-    for (h, new_count) in updates {
+    for (h, new_count, _, _) in plan {
         if let Err(e) = conn.execute(
             "UPDATE hourly_counts SET count=?1 WHERE date_key=?2 AND hour=?3",
             rusqlite::params![new_count, day_key, h],

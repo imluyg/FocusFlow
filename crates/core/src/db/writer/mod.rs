@@ -25,8 +25,23 @@ use crate::paths;
 /// 公开给显示侧：统计线程要判断"写线程的今日缓存还是不是今天的"。两处各 format
 /// 一份就是两把尺子（一个用本地日期、一个用 CE 天数，跨天时刻也会差一拍）。
 pub fn current_day_key() -> u64 {
-    let now = chrono::Local::now();
-    now.year() as u64 * 10000 + now.month() as u64 * 100 + now.day() as u64
+    day_stamp(chrono::Local::now().date_naive())
+}
+
+/// 本地日期 → 显示用的 `YYYYMMDD` 日期戳。与 `day_key` 是同一套日历的两种写法，
+/// 写线程启动时必须与 `day_key_of_date` 取自**同一个日期**（见 [`startup_today`]）。
+fn day_stamp(date: chrono::NaiveDate) -> u64 {
+    date.year() as u64 * 10_000 + date.month() as u64 * 100 + date.day() as u64
+}
+
+/// 启动时的“今天”只取一次时钟：返回 `(day_key, YYYYMMDD 日期戳)`。
+///
+/// 原先 `start()` 里读三次 `Local::now()`：基准来自第一次、`today_key` 来自第三次。
+/// 跨午夜启动时 `today_key` 已经是新的一天、基准却还是昨天整天的 `daily_counts`，
+/// 而 `record()` 只在 `stored != day` 时清零 —— 于是“今日”带着昨天全天的量过一整天。
+fn startup_today(now: chrono::DateTime<chrono::Local>) -> (i64, u64) {
+    let date = now.date_naive();
+    (queries::day_key_of_date(date), day_stamp(date))
 }
 
 /// 显示用的「今日」口径：缓存日期 != 今天 ⇒ (0, 0)。
@@ -320,9 +335,11 @@ impl DbWriter {
         // 第二次 open 失败（库被别的连接锁住、同步盘占位）时「今日按键」锚住了、
         // 「今日活跃时长」却是 0，而这两个缓存之后只往上加，一整天补不回来；
         // 两次 `Local::now()` 要是正好跨午夜，两半读的根本不是同一天。
+        // 这一整天只认一次时钟：day_key 与 today_key 必须描述同一天（跨午夜启动时
+        // 各取各的会把昨天的基准挂到今天的日期戳上，见 `startup_today`）。
+        let (today_dk, today_stamp) = startup_today(chrono::Local::now());
         let (today_base_count, today_base_active) = {
-            let dk = queries::day_key_of_date(chrono::Local::now().date_naive());
-            let (count, seconds) = match today_landed_totals(dk) {
+            let (count, seconds) = match today_landed_totals(today_dk) {
                 Some(v) => v,
                 // 启动这一刻没有别的已知量可用，只能从 0 起 —— 但这句必须说清它代价是什么：
                 // 今日会从这一刻的按键开始计，要等下次重锚（导入/重新统计/跨午夜）才补回整天。
@@ -350,7 +367,6 @@ impl DbWriter {
             );
         }
         // 回放增量若属于今天，计入今日缓存基准，保证缓存 = 库 + 内存待落库
-        let today_dk = queries::day_key_of_date(chrono::Local::now().date_naive());
         let recovered_today_count = recovered
             .as_ref()
             .and_then(|r| r.daily.get(&today_dk))
@@ -382,7 +398,7 @@ impl DbWriter {
             sig_tx,
             today_count: AtomicU64::new(today_base_count),
             today_active: AtomicU64::new(today_base_active),
-            today_key: AtomicU64::new(current_day_key()),
+            today_key: AtomicU64::new(today_stamp),
             today_reanchor: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             flush_seq: AtomicU64::new(0),

@@ -416,3 +416,47 @@ fn heal_daily_consistency_says_so_when_the_year_list_cannot_be_read() {
         "读不出清单要出声，不能静默停摆（这一轮本来会修的偏差就没人管了）: {logs:?}",
     );
 }
+
+/// 删掉今天最后一个键只该把 count 清零：daily_counts.seconds 是当天活跃时长的
+/// 唯一来源，旧收尾 SQL 按 count<=0 删整行，会把时长一起删掉。
+#[test]
+fn deleting_the_last_key_of_today_keeps_the_days_active_seconds() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("delkey_seconds");
+
+    let year = Local::now().year();
+    let today_dk = queries::day_key_of_date(Local::now().date_naive());
+    {
+        let conn = connection::open_rw(&paths::year_db_path(year)).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO key_counts (date_key, key_name, count) VALUES (?1, 'A', 6)",
+            [today_dk],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count, seconds) VALUES (?1, 6, 40)",
+            [today_dk],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (?1, 9, 6)",
+            [today_dk],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+
+    assert_eq!(delete_key_today("A"), 6);
+    let conn = connection::open_ro(&paths::year_db_path(year)).unwrap();
+    let (count, seconds): (i64, i64) = conn
+        .query_row(
+            "SELECT count, seconds FROM daily_counts WHERE date_key=?1",
+            [today_dk],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("这一行必须留着：时长还没归零");
+    assert_eq!(count, 0, "计数该归零");
+    assert_eq!(seconds, 40, "当天的活跃时长不许被顺手删掉");
+}

@@ -489,3 +489,61 @@ fn the_v2_migration_guard_asks_with_the_three_state_ruler() {
         "那一问要走三态尺子，且只问一次"
     );
 }
+
+/// 最大余数法：3 小时各 1、目标 1。旧写法把 2 的余数一次性从最大小时扣掉，
+/// 那一格变成 -1 又被零值清理删行，Σhourly 反而只剩 2。
+#[test]
+fn hourly_rescale_spreads_the_remainder_without_going_negative() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE hourly_counts (date_key INTEGER, hour INTEGER, count INTEGER);
+         INSERT INTO hourly_counts VALUES (3, 0, 1), (3, 1, 1), (3, 2, 1);",
+    )
+    .unwrap();
+    scale_hourly_to_total(&conn, 3, 1).expect("分摊该成功");
+    let sum: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM hourly_counts WHERE date_key=3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sum, 1, "Σhourly 必须等于 target；旧写法负行被删后剩 2");
+    let negative: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM hourly_counts WHERE date_key=3 AND count < 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(negative, 0, "任何小时都不许被扣成负数");
+}
+
+/// 两个边界方向：target=0 要清干净；target 大于当前总数（补偿方向）也要正好落到位。
+#[test]
+fn hourly_rescale_handles_zero_and_growth_targets() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE hourly_counts (date_key INTEGER, hour INTEGER, count INTEGER);
+         INSERT INTO hourly_counts VALUES (4, 0, 1), (4, 1, 1), (5, 0, 1), (5, 1, 2);",
+    )
+    .unwrap();
+    scale_hourly_to_total(&conn, 4, 0).expect("清零该成功");
+    let left: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM hourly_counts WHERE date_key=4",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0, "target=0 时不该留下 count=0 的行");
+    scale_hourly_to_total(&conn, 5, 5).expect("放大该成功");
+    let sum: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM hourly_counts WHERE date_key=5",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sum, 5, "目标大于当前总数时也要把差额分完");
+}
