@@ -15,6 +15,7 @@ pub(super) fn prod_src() -> String {
         include_str!("../archive.rs"),
         include_str!("../backup.rs"),
         include_str!("../backup_fingerprint.rs"),
+        include_str!("../backup_retention.rs"),
         include_str!("../backup_verify.rs"),
         include_str!("../cleanup.rs"),
         include_str!("../reset.rs"),

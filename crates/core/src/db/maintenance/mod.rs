@@ -21,6 +21,7 @@ use crate::paths;
 mod archive;
 mod backup;
 mod backup_fingerprint;
+mod backup_retention;
 mod backup_verify;
 mod cleanup;
 mod reset;
@@ -44,6 +45,7 @@ use archive::*;
 use backup::*;
 pub(crate) use backup::{aux_db_name, collect_dir_entries};
 pub(crate) use backup_fingerprint::*;
+pub(crate) use backup_retention::*;
 use backup_verify::*;
 use cleanup::*;
 
