@@ -323,7 +323,10 @@ pub(crate) fn parse_ini(text: &str) -> HashMap<String, HashMap<String, String>> 
             continue;
         };
         if let Some(eq) = line.find('=') {
-            let key = line[..eq].trim().to_string();
+            // 键名按 Python configparser 的 optionxform 小写化：旧版手写的
+            // `Work_Minutes = 45` 在那边是生效的，这里若原样保留，读侧按小写键
+            // 永远找不到它，回写时还会再追加一行默认值（用户那行永久失效）。
+            let key = line[..eq].trim().to_lowercase();
             let val = line[eq + 1..].trim().to_string();
             // 去掉可能带有的引号
             let val = val
@@ -427,17 +430,20 @@ fn serialize_preserving_structure(
             lines.push(line.to_string());
             continue;
         };
-        let key = trimmed[..eq].trim();
+        let key = trimmed[..eq].trim().to_lowercase();
         if DEPRECATED_CONFIG
             .iter()
-            .any(|(s, ks)| *s == section.as_str() && ks.contains(&key))
+            .any(|(s, ks)| *s == section.as_str() && ks.contains(&key.as_str()))
         {
             continue;
         }
-        match snapshot.get(section.as_str()).and_then(|m| m.get(key)) {
+        match snapshot.get(section.as_str()).and_then(|m| m.get(&key)) {
             Some(v) => {
-                lines.push(format!("{key} = {v}"));
-                seen_keys.insert((section.clone(), key.to_string()));
+                // 同一节里大小写不同的重复键只写一条：parse 是"后写的赢"，
+                // 回写若两条都保留，下次启动的默认值可能又把用户那条盖掉。
+                if seen_keys.insert((section.clone(), key.clone())) {
+                    lines.push(format!("{key} = {v}"));
+                }
             }
             // 文件里有、内存里没有（load 之后才手加进文件的键走这里）：原样保留
             None => lines.push(line.to_string()),
@@ -1073,10 +1079,11 @@ impl FocusFlowConfig {
     // ---------- 读取 API ----------
 
     fn get_raw(&self, section: &str, key: &str) -> String {
+        let key = key.to_lowercase();
         let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
         values
             .get(section)
-            .and_then(|s| s.get(key))
+            .and_then(|s| s.get(&key))
             .cloned()
             .unwrap_or_default()
     }
@@ -1087,10 +1094,9 @@ impl FocusFlowConfig {
     /// 空串，而热键那一格要分开这两种 —— 没有这一行 ⇒ 用默认组合注册（全新安装就是这一态）；
     /// 有这一行但值是空 ⇒ 用户刚点了那颗叉，这条**就是不注册**，不能悄悄退回默认值。
     pub fn has_key(&self, section: &str, key: &str) -> bool {
+        let key = key.to_lowercase();
         let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        values
-            .get(section)
-            .is_some_and(|s| s.keys().any(|k| k == key))
+        values.get(section).is_some_and(|s| s.contains_key(&key))
     }
 
     /// 读取字符串值，缺省返回空串。
@@ -1181,6 +1187,7 @@ impl FocusFlowConfig {
         // 值和新值标记在同一临界区里落：中间被 save 看见会出现"值已变、标记还没到"
         // 的窗口，那次 save 写完旧值后按"两边一致"摘掉标记 —— 下一笔就把文件里的
         // 旧值当外部改动采纳回来。锁序与 save 侧一致：values → pending。
+        let key = key.to_lowercase();
         let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
         let mut pending = self
             .pending_writes
@@ -1189,8 +1196,8 @@ impl FocusFlowConfig {
         values
             .entry(section.to_string())
             .or_default()
-            .insert(key.to_string(), value.to_string());
-        pending.insert((section.to_string(), key.to_string()));
+            .insert(key.clone(), value.to_string());
+        pending.insert((section.to_string(), key));
     }
 }
 

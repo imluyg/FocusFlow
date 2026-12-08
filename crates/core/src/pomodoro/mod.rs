@@ -661,12 +661,16 @@ fn state_code(s: &str) -> i64 {
 
 /// 由当前状态构造待落盘的阶段记录：纯内存、不做 I/O。
 /// `None` 表示该状态无需保存（空闲或尚未计时）。
+///
+/// 不变量：`end_time == start_time + actual_seconds`。休眠/NTP 向前跳时
+/// `advance_stage_seconds` 会把超出本段剩余的墙钟整段截掉，若 `end_time` 仍取
+/// 真实 “now”，同一行就会写成“时长 1500 秒、却跨了 2 小时”（文件头 789 行那段
+/// 注释说的正是这个病，旧实现只在 delta 不超过剩余值时成立）。
 fn build_session(s: &TimerState) -> Option<Session> {
     if s.state == STATE_IDLE || s.planned <= 0 {
         return None;
     }
     let now = Local::now();
-    let end_time = now.format("%Y-%m-%d %H:%M:%S").to_string();
     let actual = if s.elapsed > 0 {
         s.elapsed
     } else {
@@ -679,6 +683,12 @@ fn build_session(s: &TimerState) -> Option<Session> {
     } else {
         s.start_time.clone()
     };
+    // end 与 actual 同源；start_time 被历史状态改坏（解析失败）时才退回真实 now。
+    let end_time = chrono::NaiveDateTime::parse_from_str(&start_time, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .and_then(|start| start.checked_add_signed(chrono::Duration::seconds(actual)))
+        .map(|end| end.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| now.format("%Y-%m-%d %H:%M:%S").to_string());
     Some(Session {
         id: 0,
         rtype: s.state.clone(),

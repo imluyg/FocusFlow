@@ -1316,3 +1316,48 @@ fn load_routes_the_note_through_the_actual_read_outcome() {
         wrong.join("\n")
     );
 }
+
+/// Python configparser 的键名不区分大小写（optionxform 默认小写化）。旧版用户手写的
+/// `Work_Minutes = 45` 必须在 Rust 侧生效，回写时归一成小写且只留一行。
+#[test]
+fn mixed_case_keys_are_read_and_rewritten_lowercase() {
+    let dir = std::env::temp_dir().join("ff_rs_cfg_case_key");
+    std::fs::create_dir_all(&dir).ok();
+    let path = dir.join("config.ini");
+    std::fs::write(&path, "[pomodoro]\nWork_Minutes = 45\nBreak_Minutes = 10\n").unwrap();
+
+    let cfg = FocusFlowConfig::load(&path).unwrap();
+    assert_eq!(
+        cfg.get_int("pomodoro", "work_minutes", 0),
+        45,
+        "手写的大写键必须生效"
+    );
+    assert_eq!(
+        cfg.get_int("pomodoro", "WORK_MINUTES", 0),
+        45,
+        "读取侧也不该区分大小写"
+    );
+    assert_eq!(cfg.get_int("pomodoro", "break_minutes", 0), 10);
+
+    let disk = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        disk.matches("work_minutes = 45").count(),
+        1,
+        "归一后只许留一行: {disk}"
+    );
+    assert!(
+        !disk.contains("Work_Minutes"),
+        "大小写混写的旧行应被改写: {disk}"
+    );
+
+    // 同一节里同时有大写与小写两份：Python 是“后写的赢”，回写后只留生效的那一份。
+    std::fs::write(&path, "[pomodoro]\nWork_Minutes = 45\nwork_minutes = 30\n").unwrap();
+    let cfg = FocusFlowConfig::load(&path).unwrap();
+    assert_eq!(cfg.get_int("pomodoro", "work_minutes", 0), 30);
+    let disk = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        disk.matches("work_minutes").count(),
+        1,
+        "重复大小写键回写后只留一行: {disk}"
+    );
+}

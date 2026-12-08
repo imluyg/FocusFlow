@@ -394,3 +394,36 @@ fn a_failed_save_is_remembered_until_the_next_success() {
     assert!(persist_session(&t.state, &session), "恢复后的库应能落库");
     assert_eq!(t.last_save_error(), "", "下一次成功落库要清掉旧账");
 }
+
+/// 休眠超过本段剩余时间后，落库行必须满足 `end_time = start_time + actual_seconds`。
+///
+/// `advance_stage_seconds` 会把超出的 2 小时整段截掉，旧 `build_session` 却仍把
+/// 真实唤醒时刻写进 `end_time` ⇒ “时长 1500 秒、跨了 2 小时”的自相矛盾行。
+#[test]
+fn an_overshoot_completion_keeps_end_time_equal_to_start_plus_actual() {
+    use chrono::{NaiveDateTime, TimeZone};
+    let state = Mutex::new(TimerState {
+        state: STATE_WORK.to_string(),
+        planned: 1500,
+        remaining: 1500,
+        elapsed: 0,
+        start_time: "2026-01-01 09:00:00".to_string(),
+        ..TimerState::default()
+    });
+    let woke = chrono::Local
+        .with_ymd_and_hms(2026, 1, 1, 11, 0, 0)
+        .single()
+        .expect("合法本地时刻");
+    let session = tick_once(&state, 7200, woke).expect("睡过整段必须完成一段");
+    assert_eq!(session.actual_seconds, 1500, "实际时长被夹到本段剩余");
+    let start = NaiveDateTime::parse_from_str(&session.start_time, "%Y-%m-%d %H:%M:%S")
+        .expect("start_time 是标准格式");
+    let end = NaiveDateTime::parse_from_str(&session.end_time, "%Y-%m-%d %H:%M:%S")
+        .expect("end_time 是标准格式");
+    assert_eq!(
+        (end - start).num_seconds(),
+        session.actual_seconds,
+        "end_time 取真实唤醒时刻会得到 7200 秒跨度，与 actual 自相矛盾"
+    );
+    assert_eq!(end.to_string(), "2026-01-01 09:25:00");
+}
