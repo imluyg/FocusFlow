@@ -15,6 +15,7 @@ mod clipboard_popup;
 mod collect;
 mod data;
 mod date_picker;
+mod detail_layer;
 mod edit_host;
 mod floating;
 mod floating_render;
@@ -31,6 +32,7 @@ mod ui;
 mod window_chrome;
 
 use date_picker::*;
+use detail_layer::*;
 use edit_host::*;
 use heat::*;
 use hotkey_tray::*;
@@ -5693,110 +5695,6 @@ impl P<'_> {
         }
     }
 }
-
-// ===== 设备详情弹层 =====
-
-/// 对话框与关闭按钮的位置：画图与命中测试共用。
-pub(crate) fn detail_rects(w: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
-    let dw = 540.0_f32.min(w - 40.0);
-    let dh = 420.0_f32.min(h - 40.0);
-    let dialog = rect((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
-    let close = rect(dialog.right - 42.0, dialog.top + 12.0, 26.0, 26.0);
-    (dialog, close)
-}
-
-pub(crate) fn period_text(period: i64) -> String {
-    match period {
-        -1 => "今日".into(),
-        0 => "全部".into(),
-        n => format!("近 {n} 天"),
-    }
-}
-
-/// 「日均」那张卡下面的一行：说清这一格**除过去的是哪个天数**。
-///
-/// 从前这里无条件写「按周期窗口」，而「总计」那一档除的是全历史里记到过次数的天数
-/// （见 `data::avg_divisor`，data.rs 那段注释自己就点了"卡片下面那句写的是按周期窗口"）。
-/// 数额是修对过的，话没说对着 —— 屏上那句话正是用户判断"这个日均算的是什么"的唯一依据。
-/// 分母与这句话读同一个 `snap.avg_days`，两处不许各写各的。
-fn avg_sub(snap: &Snapshot) -> String {
-    let days = snap.avg_days.max(1);
-    if snap.period == 0 {
-        format!("按全历史 {days} 天")
-    } else {
-        format!("按窗口 {days} 天")
-    }
-}
-
-/// 打卡条那七个点的达标态：**只有末格（今天）改成屏上那份权威今日读数**，其余六格照旧吃
-/// `goal_status` 算出来的（它们讲的是已经落库的日子，本来就该读库）。
-///
-/// 为什么要改这一格：`g.days` 末位是"库值 + 未落库增量"，而 `flush_pending` 把一批增量从
-/// 内存取走、还没写进 SQLite 的那一瞬，两边都没有它 —— `collect::today_total` 的注释就记着
-/// 这个空窗（实测 `today = 5 → 0 → 5`）。进度条与「今日 x / 目标 y」读的是那条权威值，
-/// 于是同一页出现**绿条配灰点**：屏上自己跟自己对着说"今天到底达没达标"。
-///
-/// 改之前先确认末格真是今天：快照比屏幕慢一拍、正好跨过午夜时末格还是昨天，那就一个字都不改
-/// （否则午夜后那几秒，昨天那一格会被今天的读数点亮）。
-fn goal_dot_states(
-    g: &focusflow_core::stats::GoalStatus,
-    today_str: &str,
-    today_met: bool,
-) -> Vec<bool> {
-    let mut out: Vec<bool> = g.days.iter().map(|(_, _, m)| *m).collect();
-    if let (Some((key, _, _)), Some(slot)) = (g.days.last(), out.last_mut()) {
-        if key == today_str {
-            *slot = today_met;
-        }
-    }
-    out
-}
-
-/// 排行榜/应用/设备三屏空榜时的那句话。
-///
-/// 三句从前都把窗口写死成「今日」，而这三屏读的是 `window_days(period)` 那一段
-/// （「总计」那一档是**全历史**）：切到近 30 天看到空榜，屏上说"今日还没有记录"，
-/// 用户就去翻今天的数据 —— 与它无关。措辞跟着 `period_text` 走，那一份就是榜与卡片
-/// 共用的周期说法（导出行、设备详情弹窗也念它）。`pending` 那一臂讲的是"还没落库的
-/// 今日增量"，与窗口无关，所以只有它保留「今日」的含义。
-///
-/// `gaps` 那一支排在最前：这一栏有年份读不出来时，空榜**不是**"没有记录"——
-/// 卡片与悬浮窗早就不把读失败折成零，榜这里同样不许折成"空"。
-pub(crate) fn empty_board_line(
-    tab: usize,
-    window: &str,
-    pending: i64,
-    flush_secs: i64,
-    gaps: &[String],
-    lane: &str,
-) -> String {
-    let years = gap_years(gaps, lane);
-    if !years.is_empty() {
-        return format!("{window}的数据没读全（{years}没读全）——不一定是没有记录");
-    }
-    match tab {
-        1 => format!("{window}还没有应用时长（[app_stats] enabled 关着？）"),
-        2 => format!("{window}还没有设备计数（[device_stats] enabled 关着？）"),
-        _ if pending > 0 => format!(
-            "已记录 {} 条，还没落库（写线程每 {} 秒写一次，落库后就出现在这里）",
-            thousands(pending as u64),
-            flush_secs.max(1)
-        ),
-        _ => format!("{window}还没有记录（数据目录见左下角）"),
-    }
-}
-
-/// 「今日活跃」那张卡下面的一行：念的是这一轮里出现过的键名**种数**。
-///
-/// 为什么单独立一个函数：这里从前用的是榜的长度，而榜只为面板列行截到上限
-/// （data.rs 那个 RANK_DISPLAY_MAX）—— 键名一多，屏上那句就永远念成上限那个数，
-/// 而 CLI 同一件事念的是未截断的种数，两边对着骂架。两份读数的出处见 data.rs 的 rank_split。
-fn kinds_sub(snap: &Snapshot) -> String {
-    format!("本周期 {} 个键位", snap.rank_kinds)
-}
-
-/// 屏上那一格最多念几个缺读的年份，多出来的折成"等 N 年"。
-pub(crate) const GAP_NOTE_YEARS: usize = 3;
 
 // ===== 小工具 =====
 
@@ -14697,6 +14595,7 @@ mod src_scan_util {
             include_str!("layout.rs"),
             include_str!("plugin_view.rs"),
             include_str!("report.rs"),
+            include_str!("detail_layer.rs"),
             include_str!("edit_host.rs"),
             include_str!("screen.rs"),
             include_str!("settings_page.rs"),
