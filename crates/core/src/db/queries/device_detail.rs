@@ -3,10 +3,22 @@
 
 use super::*;
 
+/// 单台设备在当前周期里的一行键名明细（一行 = 一个键名）。
+///
+/// 只记键名与次数：采集侧不记录输入内容与顺序，所以这张表能说「这只键盘今天按了哪些键」，
+/// 说不出「你打了一句话」。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeviceKeyRow {
+    /// 键名（如「鼠标左键」「空格」「其他按键」）
+    pub name: String,
+    /// 本周期内这个名字被记到的次数
+    pub count: i64,
+}
+
 /// 单台设备的详情（点击「设备排行」某一行时按需查询）。
 ///
-/// 口径说明：设备维度只记录「次数」，**不含键名与时段明细**（采集侧未记录），
-/// 所以这里给的是各周期次数、排名、占比、活跃天数与近 30 天分布。
+/// 给的是各周期次数、排名、占比、活跃天数、近 30 天分布，以及**当前周期的键名明细**
+/// （`device_key_counts`，写侧与设备次数同源同口径，只是多带一个键名维度）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DeviceDetail {
     /// 设备实例路径（Raw Input device_key）
@@ -48,12 +60,18 @@ pub struct DeviceDetail {
     /// **非空时上面这一页所有数字都只是下界**，界面必须说出来，
     /// 否则"这一年读不动"会穿成"这台设备最近没怎么用"。空 = 读全了。
     ///
-    /// ⚠ 从前这里还交回「该设备在本周期的键名明细」（`keys` / `key_total` /
-    /// `has_key_detail`），为此每次打开详情都要跨所有年度库多问两趟。原生弹窗不画那张表、
-    /// 命令行也没有出口 —— 现量（2026-11-02）全仓零读者，故把查询撤掉。
-    /// **写入侧照旧**：`device_key_counts` 仍按设备 × 键名积累（`db::writer` 那条批处理），
-    /// 哪天要在界面上补那张表，历史数据不会缺。
+    /// ⚠ 键名明细在这一栏下方（`keys`）：2026-11-02 撤过一次（当时原生弹窗不画、CLI 也
+    /// 没有出口，全仓零读者），2026-12-09 随弹窗里那张表一起补回来。**写入侧从来没停过**：
+    /// `device_key_counts` 一直按设备 × 键名积累，所以补回来时历史数据是现成的。
     pub unreadable: Vec<String>,
+    /// 当前周期的键名明细（次数降序；同数按键名升序）。
+    ///
+    /// 只含 `device_key_counts` 记到的那些事件。设备统计关过一阵、或某个键名走的是
+    /// 「其他按键」兜底时，这里的总和会小于 `period_count` —— 两者**不是**同一个分母，
+    /// 界面照实念「N 类 / M 次」，别拿它去补齐设备次数。
+    pub keys: Vec<DeviceKeyRow>,
+    /// `keys` 各行的次数之和（键名明细自己的分母）。
+    pub key_total: i64,
 }
 
 /// 这台设备在**本库**里的所有 `devices.id`（按硬件身份段认，见
@@ -301,6 +319,16 @@ pub fn get_device_detail(device_key: &str, period: i64) -> DeviceDetail {
         .map(|i| i as i64 + 1)
         .unwrap_or(0);
 
+    // 键名明细：与按天序列同一段窗口，未来日期的行不进（时钟回拨/旧备份留下的行）。
+    // 它自己也会报缺读（某一年这张表读不动），与按天序列那份缺口并进同一个 unreadable。
+    let (key_rows, key_gaps) = device_key_rows(&device_key, from_key, today_key);
+    gaps.extend(key_gaps);
+    let key_total: i64 = key_rows.iter().map(|(_, n)| *n).sum();
+    let keys: Vec<DeviceKeyRow> = key_rows
+        .into_iter()
+        .map(|(name, count)| DeviceKeyRow { name, count })
+        .collect();
+
     // 近 30 天分布（缺数据补 0，便于前端直接画柱）
     let date_str = |dk: i64| {
         day_key_to_date(dk)
@@ -354,8 +382,89 @@ pub fn get_device_detail(device_key: &str, period: i64) -> DeviceDetail {
             .map(|(dk, _)| date_str(*dk))
             .unwrap_or_default(),
         trend,
+        keys,
+        key_total,
         unreadable: gaps,
     }
+}
+
+/// 单台设备在 [`from_key`, `to_key`] 窗口内的键名明细：跨年度库合并，次数降序。
+///
+/// 与 [`device_date_series`] 同形：按年度库逐个开只读连接；缺表当「这一年没这个维度」
+/// （老库安静，不是问不出）；读不出来进 `gaps` —— 那一年这一格只是下界，界面要念出来，
+/// 不许把「某年键名明细读不动」折成「这台设备那些键没按过」。
+///
+/// 成本（合成数据现量，见 `crates/core/tests/perf_probe.rs`）：本设备 3 年 16 万行、
+/// 「总计」一档 GROUP BY 全量约 50ms，「今日 / 近 30 天」在 1ms 内。
+pub(super) fn device_key_rows(
+    identity: &str,
+    from_key: i64,
+    to_key: i64,
+) -> (Vec<(String, i64)>, Vec<String>) {
+    let mut merged: HashMap<String, i64> = HashMap::new();
+    let mut gaps: Vec<String> = Vec::new();
+    let (years, list_gap) = query_years(None, None, DOMAIN_DEVICES);
+    if let Some(g) = list_gap {
+        gaps.push(g);
+    }
+    for year in years {
+        let path = paths::year_db_path(year);
+        let gap_of = |why: String| format!("{year} 年库键名明细读不出来: {why}");
+        let got = connection::with_ro_conn_why(&path, |conn| -> YearRead<Vec<(String, i64)>> {
+            match connection::table_presence_cached(conn, "device_key_counts") {
+                connection::Presence::No => return YearRead::NoTable,
+                connection::Presence::Unreadable(why) => return YearRead::Unreadable(why),
+                connection::Presence::Yes => {}
+            }
+            let ids = match device_ids_of_identity_checked(conn, identity, year) {
+                Ok(ids) => ids,
+                Err(why) => return YearRead::Unreadable(why),
+            };
+            if ids.is_empty() {
+                return YearRead::Read(Vec::new());
+            }
+            let n = ids.len();
+            let sql = format!(
+                "SELECT key_name, SUM(count) FROM device_key_counts WHERE device_id IN ({}) AND date_key >= ?{} AND date_key <= ?{} GROUP BY key_name",
+                in_placeholders(n),
+                n + 1,
+                n + 2
+            );
+            let mut params = id_params(&ids);
+            params.push(&from_key);
+            params.push(&to_key);
+            let rows = match conn.prepare(&sql) {
+                Ok(mut stmt) => stmt
+                    .query_map(params.as_slice(), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .and_then(|rows| rows.collect::<Result<Vec<_>, rusqlite::Error>>()),
+                Err(e) => Err(e),
+            };
+            match rows {
+                Ok(list) => YearRead::Read(list),
+                Err(e) => {
+                    tracing::error!("device_key_counts 查询失败（{year} 年库，{sql}）: {e}");
+                    YearRead::Unreadable(format!("键名明细读不出来: {e}"))
+                }
+            }
+        });
+        match got {
+            Err(why) => gaps.push(gap_of(why)),
+            Ok(YearRead::Unreadable(why)) => gaps.push(gap_of(why)),
+            Ok(YearRead::NoTable) => {}
+            Ok(YearRead::Read(list)) => {
+                for (name, n) in list {
+                    *merged.entry(name).or_insert(0) += n;
+                }
+            }
+        }
+    }
+    let mut rows: Vec<(String, i64)> = merged.into_iter().collect();
+    // 次数降序；同数按键名升序 —— 与设备榜同一把尺子（`format::cmp_rank_desc`），
+    // 并列时谁在前不许由 HashMap 的遍历序决定。
+    rows.sort_by(|a, b| crate::format::cmp_rank_desc(&a.0, &a.1, &b.0, &b.1));
+    (rows, gaps)
 }
 
 /// 读取设备登记表里的类型（用于周期内无数据、无法从排行取到类型的情况）。

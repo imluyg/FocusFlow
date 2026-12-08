@@ -1264,11 +1264,10 @@ fn the_core_boards_use_the_one_comparator() {
     );
     assert_eq!(
         prod.matches(wired.as_str()).count(),
-        2,
-        "排名尺子的接线数变了：设备详情那一列（键名明细）随 `keys` 一起撤掉后，\
-         core 里只剩设备榜这一列走它 —— 再少一处或有人开始手抄都要红。\
-         第二处是 `query_range` 的榜那一支（插件侧 `focusflow.query`），\
-         它与设备榜同为「合法消费者」，不是手抄。"
+        3,
+        "排名尺子的接线数变了：设备榜、设备详情的键名明细（2026-12-09 补回），\
+         以及 `query_range` 的榜那一支（插件侧 `focusflow.query`）—— 再少一处或\
+         有人开始手抄都要红。"
     );
 }
 

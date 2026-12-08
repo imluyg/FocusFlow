@@ -1288,5 +1288,9 @@ mod board_toggle_tests;
 mod src_scan_util;
 
 #[cfg(test)]
+#[path = "tests/detail_layout_tests.rs"]
+mod detail_layout_tests;
+
+#[cfg(test)]
 #[path = "tests/single_instance_tests.rs"]
 mod single_instance_tests;

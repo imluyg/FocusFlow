@@ -1,6 +1,9 @@
 //! 设备详情弹窗视图（O1.1 从 main.rs 拆出）。
 use crate::ui::widgets::{plot_height, plot_width, rect, share_text, thousands};
-use crate::{detail_rects, period_text, P, R_CONTROL, R_MICRO, R_MODAL};
+use crate::{
+    detail_rects, key_band, key_rows_that_fit, key_table_plan, period_text, P, R_CONTROL, R_MICRO,
+    R_MODAL,
+};
 use focusflow_core::db::queries::DeviceDetail;
 
 pub(crate) fn draw_detail(p: &P<'_>, w: f32, h: f32, d: &DeviceDetail) {
@@ -141,7 +144,64 @@ pub(crate) fn draw_detail(p: &P<'_>, w: f32, h: f32, d: &DeviceDetail) {
         y0 + step * 5.0,
     );
 
-    // 。
+    // 键名明细：当前周期里这只设备按过的键。只记键名，不记内容与顺序。
+    let (kt, _kb) = key_band(&dialog);
+    p.text(
+        &format!("键名明细（{}）", period_text(d.period)),
+        rect(x, kt, 200.0, 16.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    p.text(
+        &format!(
+            "{} 类 / {} 次",
+            d.keys.len(),
+            thousands(d.key_total.max(0) as u64)
+        ),
+        rect(dialog.right - 220.0, kt, 200.0, 16.0),
+        &p.fmt.caption_right,
+        &p.br.muted,
+    );
+    let (shown, truncated) = key_table_plan(key_rows_that_fit(&dialog), d.keys.len());
+    let row_h = 18.0;
+    let row_w = detail_w - 90.0;
+    for (i, k) in d.keys.iter().take(shown).enumerate() {
+        let yy = kt + 20.0 + i as f32 * row_h;
+        p.text(
+            &p.clip(&k.name, &p.fmt.caption, row_w),
+            rect(x, yy, row_w, row_h),
+            &p.fmt.caption,
+            &p.br.fg,
+        );
+        p.text(
+            &thousands(k.count.max(0) as u64),
+            rect(x + detail_w - 88.0, yy, 88.0, row_h),
+            &p.fmt.caption_right,
+            &p.br.muted,
+        );
+    }
+    if d.keys.is_empty() {
+        p.text(
+            "这一周期还没有键名明细（设备统计开启后才有）",
+            rect(x, kt + 20.0, detail_w, row_h),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    } else if truncated {
+        let rest: i64 = d.keys.iter().skip(shown).map(|k| k.count).sum();
+        p.text(
+            &format!(
+                "其余 {} 类 / {} 次",
+                d.keys.len() - shown,
+                thousands(rest.max(0) as u64)
+            ),
+            rect(x, kt + 20.0 + shown as f32 * row_h, detail_w, row_h),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    // 近 30 天分布
     let ty = dialog.bottom - 74.0;
     p.text(
         "近 30 天分布",

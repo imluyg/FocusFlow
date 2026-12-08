@@ -622,3 +622,112 @@ fn the_device_registry_counts_distinct_identities_across_years() {
         broken.unreadable
     );
 }
+
+/// 设备详情的键名明细：跨年度库合并、按周期裁剪、只算这台设备、并列顺序稳定。
+///
+/// 这张表在 2026-11-02 被撤过一次（弹窗不画、CLI 没出口，零读者），写入侧却一直没停。
+/// 2026-12-09 补回来时唯一的风险就是「读的量对不上攒的量」：跨年漏一库、窗口算错、
+/// 或把同库另一台设备的键名并进来。三种都在下面钉住。
+#[test]
+fn device_key_breakdown_merges_years_and_respects_period() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("devq_keys");
+
+    let this_year = Local::now().year();
+    let prev_year = this_year - 1;
+    let full = "HID#VID_24AE&PID_1464&MI_00#7&1f126e19&0&0000";
+    let other = "VID_1111&PID_2222&MI_00";
+    let today_key = day_key_of_date(Local::now().date_naive());
+    let prev_day = day_key_of_date(chrono::NaiveDate::from_ymd_opt(prev_year, 6, 1).expect("date"));
+
+    for (year, dk, mine) in [
+        (
+            this_year,
+            today_key,
+            vec![("鼠标左键", 5i64), ("滚轮上滑", 2i64)],
+        ),
+        (this_year, today_key - 1, vec![("鼠标左键", 3i64)]),
+        (prev_year, prev_day, vec![("鼠标右键", 7i64)]),
+    ] {
+        let conn = crate::db::connection::open_rw(&paths::year_db_path(year)).unwrap();
+        crate::db::connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO devices (device_key, name, kind) VALUES (?1, '我的鼠标', 'mouse')",
+            [full],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO devices (device_key, name, kind) VALUES (?1, '别的鼠标', 'mouse')",
+            [other],
+        )
+        .unwrap();
+        let mine_id = crate::db::connection::device_id_of(&conn, full).expect("本设备 id");
+        let other_id = crate::db::connection::device_id_of(&conn, other).expect("别的设备 id");
+        for (name, n) in mine {
+            conn.execute(
+                "INSERT INTO device_key_counts (date_key, device_id, key_name, count) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![dk, mine_id, name, n],
+            )
+            .unwrap();
+        }
+        // 同一年的另一台设备：它的键名一次都不许出现在我的详情里
+        conn.execute(
+            "INSERT INTO device_key_counts (date_key, device_id, key_name, count) \
+             VALUES (?1, ?2, '别人的键', 99)",
+            rusqlite::params![dk, other_id],
+        )
+        .unwrap();
+        // 让这一年算「有数据」（available_years 看 daily_counts）
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count, seconds) VALUES (?1, 1, 10)",
+            rusqlite::params![dk],
+        )
+        .unwrap();
+        drop(conn);
+    }
+    invalidate_years_cache();
+
+    let today = get_device_detail(full, -1);
+    let names: Vec<&str> = today.keys.iter().map(|k| k.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["鼠标左键", "滚轮上滑"],
+        "今日只算今天；实得 {:?}",
+        today.keys
+    );
+    assert_eq!(today.keys[0].count, 5);
+    assert_eq!(today.key_total, 7, "另一台设备的键名不许混进来");
+
+    let all = get_device_detail(full, 0);
+    let order: Vec<(&str, i64)> = all
+        .keys
+        .iter()
+        .map(|k| (k.name.as_str(), k.count))
+        .collect();
+    assert_eq!(
+        order,
+        vec![("鼠标左键", 8), ("鼠标右键", 7), ("滚轮上滑", 2)],
+        "跨年合并 + 次数降序"
+    );
+    assert_eq!(all.key_total, 17);
+    assert!(
+        all.unreadable.is_empty(),
+        "读全了就别报缺读：{:?}",
+        all.unreadable
+    );
+
+    // 近 30 天：去年的 6 月 1 日在窗口外
+    let month = get_device_detail(full, 30);
+    let month_rows: Vec<(&str, i64)> = month
+        .keys
+        .iter()
+        .map(|k| (k.name.as_str(), k.count))
+        .collect();
+    assert_eq!(
+        month_rows,
+        vec![("鼠标左键", 8), ("滚轮上滑", 2)],
+        "窗口只算最近 30 天"
+    );
+    assert_eq!(month.key_total, 10);
+}

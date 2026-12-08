@@ -9,10 +9,41 @@ use crate::*;
 /// 对话框与关闭按钮的位置：画图与命中测试共用。
 pub(crate) fn detail_rects(w: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     let dw = 540.0_f32.min(w - 40.0);
-    let dh = 420.0_f32.min(h - 40.0);
+    // 560：统计那六行（96..244）+ 键名明细（252..bottom-100）+ 近 30 天分布
+    // （标题 bottom-94、图 bottom-74）。矮屏按 h-40 收，键名明细自己会缩行数。
+    let dh = 560.0_f32.min(h - 40.0);
     let dialog = rect((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     let close = rect(dialog.right - 42.0, dialog.top + 12.0, 26.0, 26.0);
     (dialog, close)
+}
+
+/// 键名明细那一栏的上下边界（弹窗坐标）：统计区下面到趋势图标题上面。
+///
+/// 上界跟着统计那六行走（96 + 26×5 + 18 之后再留 8 px），下界让给底部那张近 30 天
+/// 分布图（标题在 bottom - 94）—— 两处都是 `draw_detail` 里的既有常量，改布局必须两边一起改。
+pub(crate) fn key_band(dialog: &D2D_RECT_F) -> (f32, f32) {
+    (dialog.top + 252.0, dialog.bottom - 100.0)
+}
+
+/// 这一档弹窗能画几行键名（标题 22 px 不算行，一行 18 px，最多 10 行）。
+///
+/// 顶到上限就停：弹窗再高也不让这张表变成"一张要滚动的长表"（这里没有滚动）。
+pub(crate) fn key_rows_that_fit(dialog: &D2D_RECT_F) -> usize {
+    let (top, bottom) = key_band(dialog);
+    (((bottom - top - 22.0) / 18.0).floor() as i32).clamp(0, 10) as usize
+}
+
+/// 实际画几行 + 有没有「其余 N 类」那一行。
+///
+/// 截断时最后一行让给汇总：没有滚动的前提下，那一行写在表尾才不会被边界吞掉。
+pub(crate) fn key_table_plan(fit: usize, kinds: usize) -> (usize, bool) {
+    if kinds == 0 || fit == 0 {
+        (0, kinds > 0)
+    } else if kinds <= fit {
+        (kinds, false)
+    } else {
+        (fit - 1, true)
+    }
 }
 
 pub(crate) fn period_text(period: i64) -> String {
