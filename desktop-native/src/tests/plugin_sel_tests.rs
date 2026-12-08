@@ -1,0 +1,205 @@
+use super::*;
+
+/// 接线腿：按 Esc 关面板必须调用与「返回」那颗钮同一份清理，不许自己手抄一半。
+///
+/// 三条腿各钉一件事 —— ①这一支确实过 `reset_plugin_view_state`（按调用形态比，
+/// 不是数函数名出现几次）；②生产段里那种"手抄三个字段"的写法不许再出现，因为它正是
+/// 漏掉 `plugin_sel` 的形状；③两份清理不能只有一份存在（返回那颗钮那一支也得在）。
+#[test]
+fn esc_and_the_back_button_share_one_plugin_view_cleanup() {
+    let flat: String = crate::src_scan_util::prod_src()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(|l| l.chars())
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert_eq!(
+        flat.matches("plugin_open=None;").count(),
+        5,
+        "关面板的入口数目变了：返回 + Esc + 视图没了时点击 + 重扫发现插件没了\
+             （四个都既置 None 又清状态）；另有两处互斥入口各只做一半：打开详情只置 None、\
+             打开视图只清状态，所以这一行与下一行同为 5"
+    );
+    assert_eq!(
+        flat.matches("reset_plugin_view_state()").count(),
+        5,
+        "清理要么被手抄成几份、要么少了一处：实得 {}",
+        flat.matches("reset_plugin_view_state()").count()
+    );
+    assert_eq!(
+        flat.matches("app.pv_scroll=0;app.pv_select=None;app.pv_modal=None;")
+            .count(),
+        0,
+        "按 Esc 那一支又回到手抄三个字段：这样会留下 plugin_sel 里的陈旧 id"
+    );
+}
+
+fn map(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
+    pairs
+        .iter()
+        .map(|(g, ids)| {
+            (
+                g.to_string(),
+                ids.iter().map(|s| s.to_string()).collect::<Vec<String>>(),
+            )
+        })
+        .collect()
+}
+
+/// `POp::Table` 上那句"与 `rows` 平行的记录 id"是契约，而点击命中按 `ids.len()` 排行
+/// 矩形 ⇒ 视图只画前 `PV_TABLE_MAX_ROWS` 行、ids 却整份交回时，**画不出来的行仍有点击区**：
+/// 表格下面那片空白、以及排在它后面的那颗按钮，会被读成"选了第 N 行"——写回一个用户
+/// 从没看见的 id（`onselect` 还会让插件按它刷新），同时把那次点击吞掉，按钮不再响应。
+#[test]
+fn a_table_with_more_rows_than_drawn_has_no_invisible_hit_rows() {
+    // 夹具必须**超过**上限，否则这条只剩"ids 与 rows 一样长"，截断那一半没人守。
+    let over = PV_TABLE_MAX_ROWS + 3;
+    let view = focusflow_core::plugins::PluginView {
+        title: "夹具".to_string(),
+        widgets: vec![focusflow_core::plugins::Widget::Table {
+            headers: vec!["名".to_string()],
+            rows: (0..over).map(|i| vec![format!("行{i}")]).collect(),
+            ids: (0..over).map(|i| format!("id{i}")).collect(),
+            actions: vec![],
+            group: "g".to_string(),
+            onselect: "picked".to_string(),
+        }],
+    };
+    let ops = plugin_view_ops(&view, rect(0.0, 0.0, 600.0, 400.0), 0.0, &HashMap::new());
+    let Some(POp::Table {
+        rect: r, rows, ids, ..
+    }) = ops.first()
+    else {
+        panic!("夹具那张表没走到 POp::Table，实得 {} 项", ops.len());
+    };
+    assert_eq!(
+        rows.len(),
+        PV_TABLE_MAX_ROWS,
+        "超过上限的行该被截掉（夹具本来就超过上限）"
+    );
+    assert_eq!(
+        ids.len(),
+        rows.len(),
+        "ids 与画出来的行分家：多出来那些行没有像素，却有点击区"
+    );
+    // 截断不许悄悄发生：表下面要有一句说明总行数与画出来的行数。
+    let Some(POp::Label { text, .. }) = ops.get(1) else {
+        panic!("表被截断了却没有那一句说明（实得 {} 项）", ops.len());
+    };
+    assert!(
+        text.contains(&over.to_string()) && text.contains(&PV_TABLE_MAX_ROWS.to_string()),
+        "说明里要同时有总行数 {over} 与画出来的 {PV_TABLE_MAX_ROWS}：{text}"
+    );
+    assert_eq!(ops.len(), 2, "截断时只多这一句，不该多出别的控件");
+    for i in 0..ids.len() {
+        let row = pv_table_row_rect(r, i);
+        assert!(
+            row.bottom <= r.bottom + 0.001,
+            "第 {i} 行的命中矩形掉到表格外面：{} > {}",
+            row.bottom,
+            r.bottom
+        );
+    }
+}
+
+/// 行内操作按钮的列宽要跟着表格宽走。插件给几个长标签时，从前自然宽没有上限：
+/// 数据列被挤到 40 px 一格、按钮本身还会从卡片左边伸出去。现在整列最多占 55%，
+/// 数据列至少留 45%，每颗按钮都落在表格矩形内。
+#[test]
+fn long_row_action_labels_cannot_eat_the_data_columns() {
+    let long = "这是一个非常长的操作名称".to_string();
+    let view = focusflow_core::plugins::PluginView {
+        title: "夹具".to_string(),
+        widgets: vec![focusflow_core::plugins::Widget::Table {
+            headers: vec!["名".to_string(), "值".to_string()],
+            rows: vec![vec!["a".to_string(), "1".to_string()]],
+            ids: vec!["r0".to_string()],
+            actions: vec![
+                ("run:".to_string(), long.clone()),
+                ("del:".to_string(), long.clone()),
+                ("more:".to_string(), long.clone()),
+            ],
+            group: String::new(),
+            onselect: String::new(),
+        }],
+    };
+    let ops = plugin_view_ops(&view, rect(0.0, 0.0, 600.0, 400.0), 0.0, &HashMap::new());
+    let Some(POp::Table {
+        rect: r,
+        buttons,
+        column_w,
+        ..
+    }) = ops.first()
+    else {
+        panic!("夹具那张表没走到 POp::Table，实得 {} 项", ops.len());
+    };
+    assert_eq!(buttons.len(), 3);
+    let table_w = r.right - r.left;
+    assert!(
+        *column_w >= table_w * 0.44,
+        "数据列被按钮列挤掉了：{column_w} / {table_w}"
+    );
+    for (br, _, _) in buttons {
+        assert!(
+            br.left >= r.left - 0.001 && br.right <= r.right + 0.001,
+            "行内按钮伸到表格外面：{br:?}（表 {r:?}）"
+        );
+    }
+    // 短标签不受影响：自然宽一个像素都不变。
+    assert_eq!(
+        pv_row_action_widths(&["跑".to_string(), "编辑".to_string()], 600.0),
+        vec![44.0, 44.0]
+    );
+}
+
+/// 不分组 = 多选（点第二行留两行、再点第一行取消一行），分组 = 单选（只留最后点的）。
+#[test]
+fn ungrouped_toggles_and_grouped_replaces() {
+    assert_eq!(apply_row_select("", &[], "1"), ["1"].to_vec());
+    let two = apply_row_select("", &["1".to_string()], "2");
+    assert_eq!(
+        two,
+        ["1", "2"].to_vec(),
+        "多选按点击顺序留着，拼 id 要用这个顺序"
+    );
+    assert_eq!(
+        apply_row_select("", &two, "1"),
+        ["2"].to_vec(),
+        "再点已选中的行是取消"
+    );
+    assert_eq!(
+        apply_row_select("mcat", &["a".to_string(), "b".to_string()], "c"),
+        ["c"].to_vec(),
+        "分组表格是单选"
+    );
+}
+
+/// 选中集只属于自己那一组：另一组的 id 不该混进拼出来的动作 id。
+#[test]
+fn each_group_reads_only_its_own_selection() {
+    let sel = map(&[("mcat", &["食品饮料"]), ("msub", &["零食"])]);
+    assert_eq!(
+        sel_action_id("m_edit_cat_sel", "mcat", &sel).unwrap(),
+        "m_edit_cat_sel食品饮料"
+    );
+    assert_eq!(
+        sel_action_id("m_del_sub_sel", "msub", &sel).unwrap(),
+        "m_del_sub_sel零食"
+    );
+    // 不分组那一格（旧版前端的 __main）现在是空的 ⇒ 不许发按钮
+    let err = sel_action_id("del_", "", &sel).unwrap_err();
+    assert!(err.contains("点选一行"), "要说清下一步做什么：{err}");
+}
+
+/// 多选拼逗号（插件按 `gmatch("([^,]+)")` 拆）；只吃一条的按钮选多了要拦下来，
+/// 不能把 "1,2" 发给 `tonumber` —— 那是"点了没反应"的老症状。
+#[test]
+fn multi_ids_join_with_commas_and_single_only_buttons_are_blocked() {
+    let sel = map(&[("", &["42", "43"])]);
+    assert_eq!(sel_action_id("del_", "", &sel).unwrap(), "del_42,43");
+    assert_eq!(sel_action_id("days_", "", &sel).unwrap(), "days_42,43");
+    let why = sel_action_id("edit_", "", &sel).unwrap_err();
+    assert!(why.contains("只改一条"), "{why}");
+    let one = map(&[("", &["42"])]);
+    assert_eq!(sel_action_id("edit_", "", &one).unwrap(), "edit_42");
+}

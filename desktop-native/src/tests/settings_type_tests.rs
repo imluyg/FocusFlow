@@ -1,0 +1,245 @@
+/// 设置页一行的"亮"与"点"必须是同一个矩形：悬停从前只判 `y`，指针压在左边的
+/// 分类导航上也会点亮正文那一行（点导航只是切分类，不会打开那一行）。
+#[test]
+fn the_settings_hover_band_matches_the_click_band() {
+    use super::{hit, settings_geom, settings_row_rect};
+    let w = 960.0;
+    let g = settings_geom(w, 860.0);
+    let r = settings_row_rect(&g, w, g.list_top);
+    assert_eq!(r.left, g.body_left);
+    assert_eq!(r.right, w - 32.0);
+    assert!(hit(r, g.body_left + 10.0, g.list_top + 5.0), "行内要命中");
+    assert!(
+        !hit(r, g.nav_x + 5.0, g.list_top + 5.0),
+        "压着分类导航时正文那一行不该亮"
+    );
+    assert!(!hit(r, 20.0, g.list_top + 5.0), "卡片左边距里不该亮");
+    // 画 / 悬停 / 点击三处读同一个函数。
+    // 画那一行已经搬到 `ui/views/settings.rs`（O1.1）：扫生产码要用 `prod_src()`。
+    let prod = crate::src_scan_util::prod_src();
+    // 画那一行仍读同一个矩形；悬停与点击共用 `settings_row_at`（两处，少一处就是又分家）。
+    assert!(
+        prod.contains("let r = settings_row_rect(&g, w, y);"),
+        "画那一行没有读 settings_row_rect"
+    );
+    assert!(
+        prod.contains("if hit(settings_row_rect(g, w, y0), x, y) {"),
+        "命中函数没有读画那一份矩形"
+    );
+    assert_eq!(
+        prod.matches("settings_row_at(&items").count(),
+        2,
+        "悬停（control_at）与点击（on_click）都该走 settings_row_at，各留一份就是又各数一遍"
+    );
+    assert!(
+        prod.contains("Some(Ctl::SetRow(i))"),
+        "悬停没有从 control_at 那一个命中口径推导"
+    );
+}
+
+/// 说明那一列必须停在值框/按钮之前：从前几行"基础项"写死 560 / 640，而 960 宽时
+/// 真实空位只有 `value_x - (body_left + 12) - 18 ≈ 450`，一条常见的数据目录路径
+/// 就会整句画到「打开」按钮身上。
+#[test]
+fn the_settings_note_column_stops_before_the_value_box() {
+    use super::{settings_geom, settings_note_w, settings_row_rect, value_box};
+    let w = 960.0;
+    let g = settings_geom(w, 860.0);
+    let r = settings_row_rect(&g, w, g.list_top);
+    let vb = value_box(&g, g.list_top, g.value_w);
+    let note_w = settings_note_w(r, vb.left);
+    assert_eq!(note_w, vb.left - (r.left + 12.0) - 18.0);
+    assert!(
+        r.left + 12.0 + note_w <= vb.left,
+        "说明画到值框/按钮底下了：{} > {}",
+        r.left + 12.0 + note_w,
+        vb.left
+    );
+    assert!(note_w < 560.0, "960 宽时这一列本来就没 560：实得 {note_w}");
+    // 反向腿：窗口再窄，这一列也不许缩成负的或看不见。
+    let narrow = settings_geom(480.0, 640.0);
+    let nr = settings_row_rect(&narrow, 480.0, narrow.list_top);
+    assert!(settings_note_w(nr, value_box(&narrow, narrow.list_top, 80.0).left) >= 120.0);
+}
+
+/// 清理那一句要把"执行前快照没兜住"一起带上屏（那是删完才发现没有退路的那一半）。
+///
+/// 三条腿：①`snapshot_warning` 为空 ⇒ 屏上就是 core 那一句话，一个字都不许多
+/// （把那句写死成"总在"就红在这儿）；②有 ⇒ core 的原话仍在前面、快照那半句跟着到场；
+/// ③生产段确实走这条出口 —— 旧的 `cleanup_line(30, &r)` 那种把快照结局丢掉的写法必须为零。
+#[test]
+fn the_cleanup_line_on_screen_carries_the_missing_safety_net() {
+    use super::cleanup_status_line;
+    use focusflow_core::db::maintenance::{cleanup_line, MaintenanceReport};
+    let clean = MaintenanceReport::default();
+    let base = cleanup_status_line(30, &clean);
+    assert_eq!(
+        base,
+        cleanup_line(30, &clean),
+        "快照兜住了就不许多说一个字: {base}"
+    );
+
+    let r = MaintenanceReport {
+        snapshot_warning: Some("执行前快照只兜住了 1 份".to_string()),
+        ..MaintenanceReport::default()
+    };
+    let said = cleanup_status_line(30, &r);
+    assert!(
+        said.starts_with(base.as_str()) && said.contains("只兜住了 1 份"),
+        "core 的原话在前、快照那半句也要到场: {said}"
+    );
+
+    // O1.1：`cleanup_status_line` 已拆到 `settings_page.rs`。
+    let src = crate::src_scan_util::prod_src_without_ui();
+    let flat: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(|l| l.chars())
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert_eq!(
+        flat.matches("cleanup_line(30,&r)").count(),
+        0,
+        "又一处把执行前快照的结局丢掉：清理那一句要走带快照的那条出口"
+    );
+    assert_eq!(
+        flat.matches("cleanup_status_line(").count(),
+        2,
+        "定义一颗 + 那颗钮一处，实得 {}",
+        flat.matches("cleanup_status_line(").count()
+    );
+}
+
+/// 八颗「执行」每颗要有自己那句"正在…"，不许借「正在清理」那句话。
+///
+/// 病状在屏上：从前 `run_action` 自己 match `which`，只写了 `0`/`1` 两支，其余六支
+/// （清理、三种导出、导入、换数据文件夹）全落进 `_ => "正在清理 30 天前的数据…"`。
+/// 点「导出 CSV」的人于是看到"正在删 30 天以前的明细"——这张表里唯一标着「不可撤销」
+/// 那一档的话；同时三颗钮被 busy 灰掉、存盘对话框还开在后台线程上，人就在这时候强关。
+///
+/// 三条腿：①每颗钮交回的就是表里自己那一栏（把 busy 话收回 match 里就红）；
+/// ②除「清理」那一支以外，任何一颗都不许说"清理"（这一条是缺陷的正身）；
+/// ③表里每栏都得写成"正在…"起头且非空（新加一颗却漏写第三栏 ⇒ 编译先不过，
+///   这条腿钉的是"第三栏不许是空串"那种绕过）。
+#[test]
+fn each_action_button_names_its_own_busy_line() {
+    use super::{action_busy_line, ACTIONS};
+    assert_eq!(ACTIONS.len(), 8, "动作表的本场现量是八颗");
+    for (i, (title, _, busy)) in ACTIONS.iter().enumerate() {
+        let line = action_busy_line(i);
+        assert_eq!(
+            line, *busy,
+            "第 {i} 颗（{title}）交回的不是表里那一栏: {line}"
+        );
+        assert!(
+            line.starts_with("正在") && line.chars().count() > 3,
+            "忙时那句要按这一族的写法说清在做什么，不许是空串或一个词: {title} → {line}"
+        );
+        if i != 2 {
+            assert!(
+                !line.contains("清理"),
+                "「{title}」点下去不许说成在删明细（那是不可撤销那一档的话）: {line}"
+            );
+        }
+    }
+    assert!(
+        ACTIONS[2].0.contains("清理"),
+        "第 2 颗必须还是那颗清理钮，否则上面那条判据就成了恒真: {}",
+        ACTIONS[2].0
+    );
+    assert_eq!(
+        action_busy_line(ACTIONS.len()),
+        "正在执行…",
+        "越界那一支不许冒充任何一个具体动作"
+    );
+}
+
+/// 设置页这一整套字号是照旧 WebView `desktop/ui/styles.css` 逐项量出来的（见 `Formats`
+/// 上那段注释）。这里守的不是像素，而是"别再借全局那两档"：以前整页画的是 `body`
+/// 12.5/400 与 `small` 11/400，比旧版小一号又细一号——借档在源码里不留任何痕迹，
+/// 只在屏上看得见，所以拿源码范围钉住。
+#[test]
+fn the_settings_page_draws_with_its_own_scale() {
+    // 整页已搬到 `ui/views/settings.rs`（O1.1）：扫这个文件本身，别再拿 `main.rs`
+    // 的范围按"下一个 fn"去切 —— 那里的下一个函数已经是别人了。
+    let src = include_str!("../ui/views/settings.rs").replace("\r\n", "\n");
+    let from = src
+        .find("fn draw_settings(")
+        .expect("设置页的绘制入口找不到了");
+    let page = &src[from..];
+    for slot in ["settings_h", "row_name", "text12", "text13_em", "center13"] {
+        let wired = ["&p.fmt.", slot].concat();
+        assert!(page.contains(wired.as_str()), "这一档没接上：{wired}");
+    }
+    for borrowed in ["&p.fmt.body", "&p.fmt.center_small"] {
+        assert!(
+            !page.contains(borrowed),
+            "设置页又借了全局那一档 {borrowed}：那一档比旧版小一号，主界面也在用，不该跟着动"
+        );
+    }
+}
+
+/// 同一个字体栈要两处一起改。D2D 那几档打头是 Segoe UI（中文由 DirectWrite 回退到雅黑），
+/// 而叠在设置页上的原生 EDIT（搜索框、值框）走的是 GDI，得单独喂一把 HFONT：
+/// 它原先直接写雅黑，于是同一行里框外的数字与框里敲进去的数字是两种字重。
+#[test]
+fn the_edit_font_shares_the_directwrite_family() {
+    // O1.1：这把字体随渲染域搬到了 `app_paint.rs`，扫「main.rs + 已拆原生模块」那份夹具。
+    let src = crate::src_scan_util::prod_src_without_ui();
+    let from = src
+        .find("fn make_ui_font(")
+        .expect("主窗口那把 EDIT 字体的构造点找不到了");
+    let rest = &src[from..];
+    let to = rest.find("\n}").expect("那把字体的构造没收尾");
+    let block = &rest[..to];
+    assert!(
+        block.contains("Segoe UI"),
+        "EDIT 要用与 D2D 同一开头的字体栈"
+    );
+    assert!(
+        !block.contains("Microsoft YaHei UI"),
+        "EDIT 又退回整段雅黑了：数字与拉丁字母会比框外的同档字粗一号"
+    );
+}
+
+/// GDI 那一把字体不跟着渲染目标走：换屏后必须在 `WM_DPICHANGED` 里重建，
+/// 并给三个已经建出来的 EDIT 重发 `WM_SETFONT`。
+#[test]
+fn the_edit_font_is_rebuilt_when_the_monitor_dpi_changes() {
+    let prod = crate::src_scan_util::prod_src();
+    let start = prod.find("WM_DPICHANGED =>").expect("WM_DPICHANGED 不见了");
+    let end = prod[start..]
+        .find("WM_GETMINMAXINFO =>")
+        .map(|n| n + start)
+        .expect("WM_GETMINMAXINFO 不见了");
+    let body = &prod[start..end];
+    assert!(body.contains("make_ui_font("), "换屏后没有重建 EDIT 字体");
+    assert!(body.contains("WM_SETFONT"), "重建后没有给 EDIT 重发字体");
+    for field in ["search_edit", "clip_search_edit", "edit"] {
+        assert!(body.contains(field), "换屏后 {field} 没有重发字体");
+    }
+}
+
+#[test]
+fn pt_to_px_scales_with_dpi() {
+    use super::pt_to_px;
+    assert_eq!(pt_to_px(14.0, 96.0), -14);
+    assert_eq!(pt_to_px(14.0, 120.0), -18);
+    assert_eq!(pt_to_px(14.0, 144.0), -21);
+    assert_eq!(pt_to_px(14.0, 192.0), -28);
+    // 0 是 GetDpiForWindow 的失败值：退回 96，不许把字号算成 0。
+    assert_eq!(pt_to_px(14.0, 0.0), -14);
+}
+
+/// `WM_DPICHANGED` 的 wParam 低 16 位才是本次的新 DPI：拿它重建字体，
+/// 不依赖 `GetDpiForWindow` 在这条消息里是否已经切档。
+#[test]
+fn dpi_changed_reads_the_new_dpi_from_the_message() {
+    assert_eq!(crate::ui::wndproc::dpi_from_wparam(144 | (144 << 16)), 144);
+    assert_eq!(crate::ui::wndproc::dpi_from_wparam(120), 120);
+    assert_eq!(
+        crate::ui::wndproc::dpi_from_wparam(0),
+        0,
+        "0 表示消息没带，调用方要回退问窗口"
+    );
+}
