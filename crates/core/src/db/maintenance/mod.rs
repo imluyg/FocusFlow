@@ -20,6 +20,7 @@ use crate::paths;
 
 mod archive;
 mod backup;
+mod backup_aux;
 mod backup_fingerprint;
 mod backup_retention;
 mod backup_verify;
@@ -43,7 +44,8 @@ pub use reset::{delete_key_today, heal_daily_consistency, reset_all_data};
 // 这两项本来就是 `pub(crate)`，`queries/migration/manager/edge_history` 按全路径在用。
 use archive::*;
 use backup::*;
-pub(crate) use backup::{aux_db_name, collect_dir_entries};
+pub(crate) use backup_aux::*;
+pub(crate) use backup_aux::{aux_db_name, collect_dir_entries};
 pub(crate) use backup_fingerprint::*;
 pub(crate) use backup_retention::*;
 use backup_verify::*;
