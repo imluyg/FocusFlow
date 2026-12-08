@@ -1,6 +1,16 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+/// 测试用的“今天正午”时间戳。
+///
+/// 直接用 `now_ts()` 再加偏移的用例，在午夜前几分钟会跨天（2026-12-08 23:58 实测
+/// `now+205` 就翻页了）：活跃时长按午夜切两段、今日计数只算今天那一截，断言按今日
+/// 聚合必然红。正午离两侧边界都有 12 小时，这些用例就与运行时刻无关了。
+fn today_noon_ts() -> i64 {
+    queries::day_key_of_ts(queries::now_ts()) * 86_400 - queries::local_utc_offset_seconds()
+        + 12 * 3600
+}
+
 /// 一批按键增量交给插件时按**键名**合并：两个键各按 N 次，交出去的是两条 `(键名, 增量)`，
 /// 不是 2N 条。这一格是"每个物理按键都进一次 Lua"没有请回按键热路径的唯一保证。
 ///
@@ -339,7 +349,7 @@ fn a_backward_clock_jump_reanchors_today_instead_of_losing_it() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("writer_backwards_day");
     let w = start_writer(Duration::from_secs(3600));
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     for i in 0..7 {
         w.record("A", t0 + i);
     }
@@ -445,7 +455,7 @@ fn an_unreadable_baseline_is_retried_instead_of_awaiting_a_restart() {
     let db = crate::paths::current_year_db_path();
     std::fs::create_dir_all(&db).expect("把年度库的位置占成目录");
 
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     for i in 0..7 {
         w.record("A", t0 + i);
     }
@@ -542,7 +552,7 @@ fn record_tracks_active_seconds() {
     // 必须用独立目录隔离，否则并行/残留数据会污染断言。
     let _tmp = crate::paths::test_app_dir("writer_active");
     let w = start_writer(Duration::from_secs(3600));
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     w.record("A", t0);
     w.record("A", t0 + 10); // 间隔 10s：活跃 +10
     w.record("A", t0 + 100); // 间隔 90s > 60s：不累计
@@ -588,7 +598,7 @@ fn recompute_today_totals_refreshes_both_count_and_active_seconds() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("writer_recompute");
     let w = start_writer(Duration::from_secs(3600));
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     w.record("A", t0);
     w.record("A", t0 + 10); // 今日活跃 10 秒
     w.flush(true);
@@ -624,7 +634,7 @@ fn recompute_today_totals_does_not_lose_deltas_that_have_not_landed() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("writer_recompute_locked");
     let w = start_writer(Duration::from_secs(3600));
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     for i in 0..5 {
         w.record("A", t0 + i);
     }
@@ -711,7 +721,7 @@ fn a_recompute_with_an_unreadable_day_keeps_the_baseline() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("writer_recompute_unreadable");
     let w = start_writer(Duration::from_secs(3600));
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     for i in 0..5 {
         w.record("A", t0 + i);
     }
@@ -799,7 +809,7 @@ fn stop_snapshot_covers_the_batch_still_being_written_and_settles_afterwards() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("recovery_inflight");
     let w = start_writer(Duration::from_secs(3600));
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     for i in 0..3 {
         w.record("A", t0 + i);
     }
@@ -871,7 +881,7 @@ fn a_clean_stop_still_writes_the_recovery_file_when_the_year_db_is_unwritable() 
     }
     std::fs::create_dir_all(&db_path).expect("把年度库的位置做成目录");
 
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     for i in 0..11 {
         w.record("A", t0 + i);
     }
@@ -915,7 +925,7 @@ fn a_second_snapshot_still_covers_the_batch_the_first_one_took() {
     }
     std::fs::create_dir_all(&db_path).expect("把年度库的位置做成目录");
 
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     for i in 0..7 {
         w.record("A", t0 + i);
     }
@@ -1213,7 +1223,7 @@ fn nothing_is_lost_when_the_stop_snapshot_took_deltas_that_never_entered_the_pip
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("recovery_took_batch");
     let w = start_writer(Duration::from_secs(3600));
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     // B：正在落库的一批（被年度库的独占挡在 BEGIN IMMEDIATE 上）
     for i in 0..3 {
         w.record("A", t0 + i);
@@ -1415,7 +1425,7 @@ fn today_pending_count_covers_only_unflushed_deltas() {
     let w = start_writer(Duration::from_secs(3600));
     assert_eq!(w.today_pending_count(), 0, "开局没有未落库增量");
 
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     for i in 0..6 {
         w.record("A", t0 + i);
     }
@@ -1458,7 +1468,7 @@ fn record_credits_gap_to_current_app() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("writer_credits");
     let w = start_writer(Duration::from_secs(3600));
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     let dk = queries::day_key_of_ts(t0);
 
     w.record("A", t0); // 首事件：无间隔可归
@@ -1486,7 +1496,7 @@ fn current_app_persists_across_flush() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("writer_curapp");
     let w = start_writer(Duration::from_secs(3600));
-    let t0 = queries::now_ts();
+    let t0 = today_noon_ts();
     let dk = queries::day_key_of_ts(t0);
 
     w.set_current_app(Some("Obsidian.exe"));

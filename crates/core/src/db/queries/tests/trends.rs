@@ -1423,3 +1423,65 @@ fn a_limited_rank_keeps_the_window_total_and_breaks_ties_by_name() {
     assert_eq!(cut.rows.len(), 2, "截到前 2");
     assert_eq!(cut.total, full.total, "limit 只截榜，窗口总数不许跟着变小");
 }
+
+/// `days + year` 同时给出时，窗口是“**那一年的**最后 N 天”，不是“今天往前 N 天
+/// 却去读那一年的库”。旧写法后者会让过去年份的读数静默全 0（`unreadable` 还是空的）。
+#[test]
+fn a_day_window_with_a_past_year_reads_the_end_of_that_year() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("year_window_tail");
+    invalidate_years_cache();
+    let this = Local::now().year();
+    let prev = this - 1;
+    let jan1 = chrono::NaiveDate::from_ymd_opt(prev, 1, 1).unwrap();
+    let dec30 = chrono::NaiveDate::from_ymd_opt(prev, 12, 30).unwrap();
+    let dec31 = chrono::NaiveDate::from_ymd_opt(prev, 12, 31).unwrap();
+    seed_daily_keys(
+        prev,
+        &[
+            (jan1, 5, 5, &[("A", 5)]),
+            (dec30, 7, 7, &[("A", 7)]),
+            (dec31, 9, 9, &[("A", 9)]),
+        ],
+    );
+    {
+        let conn = connection::open_rw(&paths::year_db_path(prev)).unwrap();
+        for (d, n) in [(dec30, 7), (dec31, 9)] {
+            conn.execute(
+                "INSERT INTO hourly_counts (date_key, hour, count) VALUES (?1, 9, ?2)",
+                rusqlite::params![day_key_of_date(d), n],
+            )
+            .unwrap();
+        }
+    }
+    connection::clear_ro_cache();
+
+    let daily = daily_counts_totals(2, Some(prev));
+    assert_eq!(
+        daily.series,
+        vec![(format!("{prev}-12-30"), 7), (format!("{prev}-12-31"), 9),],
+        "窗口该落在那一年的最后两天，而不是今天往前两天"
+    );
+    assert!(daily.unreadable.is_empty(), "{:?}", daily.unreadable);
+    assert_eq!(
+        stats_totals(Some(2), Some(prev)).total,
+        16,
+        "榜的总数也走同一段窗口"
+    );
+    assert_eq!(
+        hourly_window_totals(2, Some(prev)).hours[9],
+        16,
+        "每小时分布也走同一段窗口"
+    );
+
+    // 今年还是按今天收口：同一组合不能把今年的读数也搬到年末去。
+    let this_daily = daily_counts_totals(2, Some(this));
+    assert!(
+        this_daily
+            .series
+            .iter()
+            .all(|(d, _)| d.starts_with(&this.to_string())),
+        "今年窗口不该越出今年: {:?}",
+        this_daily.series
+    );
+}

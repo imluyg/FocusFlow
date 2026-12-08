@@ -470,7 +470,9 @@ fn editing_a_task_keeps_todays_last_run() {
     if !std::path::Path::new(notepad).is_file() {
         return; // 与既有测试同口径：没有 notepad 的机器跳过建任务
     }
-    let id = add_task("每日记事本", notepad, "", "daily", "00:01", true).unwrap();
+    // 用过去日期的 once 夹具：daily 的 `00:01` 会让这条用例在本地 00:00–00:01
+    // 之间必然红（新时刻 `00:02` 还没到），而这里要钉的是“改时刻清不清 last_run”。
+    let id = add_task("每日记事本", notepad, "", "once", "2020-01-01 00:00", true).unwrap();
     let today = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     {
         let conn = open().unwrap();
@@ -487,8 +489,8 @@ fn editing_a_task_keeps_todays_last_run() {
         Some("改名后的记事本"),
         Some(notepad),
         Some(""),
-        Some("daily"),
-        Some("00:01"),
+        Some("once"),
+        Some("2020-01-01 00:00"),
         Some(true),
     )
     .unwrap();
@@ -509,8 +511,8 @@ fn editing_a_task_keeps_todays_last_run() {
         Some("改名后的记事本"),
         Some(notepad),
         Some(""),
-        Some("daily"),
-        Some("00:02"),
+        Some("once"),
+        Some("2020-01-02 00:00"),
         Some(true),
     )
     .unwrap();
@@ -2511,4 +2513,33 @@ fn all_three_readers_of_a_schedule_use_the_checked_parser() {
         prod.contains("parse_interval_checked(schedule_time)"),
         "任务列表那一行同样"
     );
+}
+
+/// 重新启用 = 用户明确要求“再试一次”：退避表里的永久拒绝必须在下一拍被清掉。
+///
+/// 旧行为：`given_up` 只在配置指纹变化时复位；用户把被移走的程序放回原路径、
+/// 停用再启用，任务仍然永不触发，面板却显示“已启用 / 上次执行：从未”。
+#[test]
+fn re_enabling_a_task_requests_a_backoff_reset() {
+    let _g = isolate_app_dir("toggle_clears_backoff");
+    let notepad = r"C:\Windows\notepad.exe";
+    if !std::path::Path::new(notepad).is_file() {
+        return;
+    }
+    let id = add_task("重新启用清退避", notepad, "", "daily", "00:01", false).unwrap();
+    // 清掉别的用例可能留下的请求，下面只看这一条 id。
+    let _ = take_backoff_resets();
+
+    assert!(toggle_task(id, true).unwrap());
+    assert!(
+        take_backoff_resets().contains(&id),
+        "重新启用没有请求清退避：上一轮的 given_up 会一直压着，任务永远不触发"
+    );
+
+    assert!(toggle_task(id, false).unwrap());
+    assert!(
+        !take_backoff_resets().contains(&id),
+        "停用不该顺手清退避（只有启用才等于“再试一次”）"
+    );
+    delete_task(id).ok();
 }

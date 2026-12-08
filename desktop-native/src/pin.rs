@@ -131,6 +131,8 @@ pub(crate) fn pin_badge_text(scale: f32) -> String {
 ///
 /// 只夹"够得着"这一件事：贴住边就停，不强行整窗可见 —— 一张比屏还高的贴图本来就该
 /// 能贴着上沿放，把整窗硬塞进来会让用户以为贴图跑掉了。
+///
+/// 比工作区还宽时左右不可能同时可见：优先贴住右沿（✕ 在右上角），左边允许出界。
 pub(crate) fn pin_keep_close_visible(
     pos: (i32, i32),
     size: (i32, i32),
@@ -138,11 +140,18 @@ pub(crate) fn pin_keep_close_visible(
 ) -> (i32, i32) {
     let mut x = pos.0;
     let mut y = pos.1;
-    if x + size.0 > work.2 {
+    if size.0 <= work.2 - work.0 {
+        // 装得下：夹回工作区，左右都不出界。
+        if x + size.0 > work.2 {
+            x = work.2 - size.0;
+        }
+        if x < work.0 {
+            x = work.0;
+        }
+    } else {
+        // 比工作区还宽：左右不可能同时可见。优先保右上角那颗 ✕（贴图可以左边出界）；
+        // 旧写法先右对齐再夹回左边，结果 ✕ 永远在屏外，这颗按钮等于不存在。
         x = work.2 - size.0;
-    }
-    if x < work.0 {
-        x = work.0;
     }
     if y + size.1 > work.3 {
         y = work.3 - size.1;

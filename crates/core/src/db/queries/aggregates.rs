@@ -212,13 +212,17 @@ fn read_daily_pair_of(
     let small_days = clamp_query_days(small_days);
     // 宽的一段至少要把窄的盖住，否则"从一趟里切两段"这个前提就不成立了
     let wide_days = clamp_query_days(wide_days).max(small_days);
-    let (start, years_to_query) = window_start_and_years(today, wide_days, year);
+    // 窗口起止要一起按 `year` 收口：`year=Some(y)` 时终点是“那一年的最后一天”
+    // （今年就是今天），起点再往前钳到该年 1-1。
+    let (start, end) = years::window_bounds(today, wide_days, year);
+    let years_to_query = window_start_and_years(today, wide_days, year).1;
     let start_dk = day_key_of_date(start);
-    let end_dk = day_key_of_date(today);
+    let end_dk = day_key_of_date(end);
+    let span = (end_dk - start_dk + 1).max(0);
 
     // 初始化宽窗口里所有日期为 0（`day_key` 是连续的"历元第几天"，所以 +i 就是 +i 天）
     let mut daily_map: HashMap<i64, i64> = HashMap::new();
-    for i in 0..wide_days {
+    for i in 0..span {
         daily_map.insert(start_dk + i, 0);
     }
 
@@ -244,7 +248,7 @@ fn read_daily_pair_of(
         }
     }
 
-    let small_start_dk = end_dk - small_days + 1;
+    let small_start_dk = day_key_of_date(years::window_bounds(today, small_days, year).0);
     let small_years: std::collections::HashSet<i32> =
         window_start_and_years(today, small_days, year)
             .1
@@ -484,9 +488,10 @@ pub fn get_hourly_stats(target_date: Option<chrono::NaiveDate>) -> Vec<i64> {
 pub fn hourly_window_totals(days: i64, year: Option<i32>) -> HourlyTotals {
     let today = Local::now().date_naive();
     let days = clamp_query_days(days);
-    let (start, years_to_query) = window_start_and_years(today, days, year);
+    let (start, end) = years::window_bounds(today, days, year);
+    let years_to_query = window_start_and_years(today, days, year).1;
     let start_dk = day_key_of_date(start);
-    let end_dk = day_key_of_date(today);
+    let end_dk = day_key_of_date(end);
     let mut hours = vec![0i64; 24];
     let (pairs, gaps) = read_window_years(
         DOMAIN_HOURLY,

@@ -378,12 +378,20 @@ pub fn delete_task(id: i64) -> anyhow::Result<bool> {
 /// 这是剩下的那条腿）。
 pub fn toggle_task(id: i64, enabled: bool) -> anyhow::Result<bool> {
     let conn = open().map_err(|e| anyhow::anyhow!("打开定时任务库失败: {e}"))?;
-    conn.execute(
-        "UPDATE scheduled_tasks SET enabled=?1 WHERE id=?2",
-        rusqlite::params![if enabled { 1 } else { 0 }, id],
-    )
-    .map(|n| n > 0)
-    .map_err(|e| anyhow::anyhow!("更新任务 #{id} 的启用状态失败: {e}"))
+    let changed = conn
+        .execute(
+            "UPDATE scheduled_tasks SET enabled=?1 WHERE id=?2",
+            rusqlite::params![if enabled { 1 } else { 0 }, id],
+        )
+        .map(|n| n > 0)
+        .map_err(|e| anyhow::anyhow!("更新任务 #{id} 的启用状态失败: {e}"))?;
+    if changed && enabled {
+        // 重新启用 = 用户明确要求“再试一次”。上一轮若被判成永久拒绝（目标被移走、
+        // 白名单改过），退避表里的 given_up 不清掉的话，这条任务到进程退出前
+        // 都不会再触发，而面板上显示的是“已启用 / 上次执行：从未”。
+        request_backoff_reset(id);
+    }
+    Ok(changed)
 }
 
 /// 读任务时要点名的列，**顺序就是 [`get_all_tasks`] 里 `r.get(0..9)` 的顺序**。
@@ -913,6 +921,29 @@ const CHECK_INTERVAL_MS: u64 = 30_000;
 /// 拿一次失败的尝试去填等于对用户撒谎。
 const LAUNCH_FAILURE_BACKOFF_AFTER: u32 = 3;
 
+/// 「重新启用」请求队列。退避表是 `check_loop` 的局部状态，而 `toggle_task` 在外面：
+/// 用一次性请求把两边接起来，避免把整张表挪到静态里、在起子进程时还握着锁。
+static BACKOFF_RESETS: std::sync::OnceLock<Mutex<std::collections::HashSet<i64>>> =
+    std::sync::OnceLock::new();
+
+fn backoff_resets() -> &'static Mutex<std::collections::HashSet<i64>> {
+    BACKOFF_RESETS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn request_backoff_reset(id: i64) {
+    if let Ok(mut set) = backoff_resets().lock() {
+        set.insert(id);
+    }
+}
+
+/// 取走全部请求（谁先到谁处理；`check_loop` 每拍调一次）。
+fn take_backoff_resets() -> Vec<i64> {
+    match backoff_resets().lock() {
+        Ok(mut set) => set.drain().collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// 一条任务的退避状态（只在进程内，重启即清零）。
 #[derive(Debug)]
 struct Backoff {
@@ -1055,6 +1086,10 @@ fn check_loop(stop: Arc<AtomicBool>, schema_ready: Arc<AtomicBool>) {
         }
         // `start()` 那一次建表失败不该钉死一辈子（见 `ensure_schema_ready`）
         ensure_schema_ready(&schema_ready);
+        // 用户停用又启用过的任务：把上一轮的永久拒绝/退避清掉，这一拍就重新试。
+        for id in take_backoff_resets() {
+            backoffs.remove(&id);
+        }
         let now = Local::now();
         let tasks = get_all_tasks();
         for task in &tasks {
@@ -1166,7 +1201,8 @@ fn apply_attempt(
         LaunchOutcome::Refused(why) => {
             // 永久拒绝：跨窗口也不再试。计数直接给到阈值，省掉"还剩几次"这套歧义。
             tracing::warn!(
-                "定时任务 #{id} 不再重试（{why}）；在插件页改正这条任务的目标后会重新试一次"
+                "定时任务 #{id} 不再重试（{why}）；在插件页改正这条任务的目标、\
+                 或停用后重新启用，都会再试一次"
             );
             backoffs.insert(
                 id,

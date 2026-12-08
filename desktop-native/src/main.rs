@@ -3753,11 +3753,10 @@ mod pin_tests {
             pin_keep_close_visible((100, 900), (200, 300), work),
             (100, 740)
         );
-        // 比工作区还宽：贴住左边，不许跟着越界跑
-        assert_eq!(
-            pin_keep_close_visible((100, 100), (2400, 300), work),
-            (0, 100)
-        );
+        // 比工作区还宽：优先保右上角 ✕ 在屏内（左边允许出界），否则这颗按钮够不着
+        let wide = pin_keep_close_visible((100, 100), (2400, 300), work);
+        assert_eq!(wide, (1920 - 2400, 100));
+        assert_eq!(wide.0 + 2400, 1920, "右上角（✕ 那一侧）必须贴住工作区右沿");
         // 本来就在里面：一动不动
         assert_eq!(
             pin_keep_close_visible((100, 100), (200, 200), work),

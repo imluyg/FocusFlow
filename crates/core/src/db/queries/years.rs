@@ -220,6 +220,38 @@ pub fn check_years_readable() -> anyhow::Result<Vec<i32>> {
     Ok(years)
 }
 
+/// 窗口的起止日期：`year=None` 是“今天往前 N 天”；`year=Some(y)` 是
+/// “**那一年的**最后 N 天”——今年到今天就停，过去年份到 12-31，再往前钳到该年 1-1。
+///
+/// 旧写法起点永远按今天算，却只读 `y` 年的库：过去年份窗口里的日期键一个都对不上，
+/// 读出来静默全 0（`unreadable` 还是空的）。`days` 仍先按上限收敛。
+pub(crate) fn window_bounds(
+    today: chrono::NaiveDate,
+    days: i64,
+    year: Option<i32>,
+) -> (chrono::NaiveDate, chrono::NaiveDate) {
+    use chrono::Datelike;
+    let days = clamp_query_days(days);
+    let end = match year {
+        Some(y) if y < today.year() => chrono::NaiveDate::from_ymd_opt(y, 12, 31).unwrap_or(today),
+        _ => today,
+    };
+    let mut start = date_minus_days(end, days - 1)
+        .unwrap_or_else(|| end - Days::new((MAX_QUERY_DAYS - 1) as u64));
+    if let Some(y) = year {
+        // 今年/过去年份的窗口不能从该年之前开始：那些日期键属于上一年的库，
+        // 却只读 `y` 年库，同样是静默 0。
+        if y <= today.year() {
+            if let Some(jan1) = chrono::NaiveDate::from_ymd_opt(y, 1, 1) {
+                if start < jan1 {
+                    start = jan1;
+                }
+            }
+        }
+    }
+    (start, end)
+}
+
 /// `get_daily_counts` 那一段窗口的**起点与它会去读的年份**，一份算法两处用。
 ///
 /// 口径：含当天共 N 天 ⇒ 起点 `今天 - (days-1)`；`days` 先收敛，越界会让日期运算 panic。
@@ -230,9 +262,7 @@ pub(crate) fn window_start_and_years(
     days: i64,
     year: Option<i32>,
 ) -> (chrono::NaiveDate, Vec<i32>) {
-    let days = clamp_query_days(days);
-    let start = date_minus_days(today, days - 1)
-        .unwrap_or_else(|| today - Days::new((MAX_QUERY_DAYS - 1) as u64));
+    let (start, _end) = window_bounds(today, days, year);
     let mut years: Vec<i32> = match year {
         Some(y) => vec![y],
         None => {

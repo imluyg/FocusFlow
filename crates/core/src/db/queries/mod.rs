@@ -276,11 +276,10 @@ fn query_years(
 }
 
 /// 周期天数 → `[起始, 结束]` date_key（含当天、不含未来）。None 表示不限。
-fn period_day_keys(days: Option<i64>) -> Option<[i64; 2]> {
-    days.map(|d| {
-        let today = day_key_of_date(Local::now().date_naive());
-        [today - clamp_query_days(d) + 1, today]
-    })
+fn period_day_keys(days: Option<i64>, year: Option<i32>) -> Option<[i64; 2]> {
+    let days = days?;
+    let (start, end) = years::window_bounds(Local::now().date_naive(), days, year);
+    Some([day_key_of_date(start), day_key_of_date(end)])
 }
 
 /// 查询统计：返回 (总数, {键名: 次数})。
@@ -408,7 +407,7 @@ pub fn stats_totals(days: Option<i64>, year: Option<i32>) -> RankTotals {
         Some(y) => (vec![y], None),
         None => query_years(days, None, DOMAIN_KEYS),
     };
-    let bounds = period_day_keys(days);
+    let bounds = period_day_keys(days, year);
     let params = bounds.as_ref().map_or(&[][..], |range| range.as_slice());
     let cond = if bounds.is_some() {
         "date_key >= ?1 AND date_key <= ?2"
@@ -730,7 +729,7 @@ pub fn app_stats_totals(days: Option<i64>, year: Option<i32>) -> RankTotals {
         Some(y) => (vec![y], None),
         None => query_years(days, None, DOMAIN_APPS),
     };
-    let bounds = period_day_keys(days);
+    let bounds = period_day_keys(days, year);
     let params = bounds.as_ref().map_or(&[][..], |range| range.as_slice());
     let cond = if bounds.is_some() {
         "date_key >= ?1 AND date_key <= ?2"
@@ -1181,7 +1180,7 @@ pub fn device_totals(days: Option<i64>, year: Option<i32>) -> DeviceTotals {
         Some(y) => (vec![y], None),
         None => query_years(days, None, DOMAIN_DEVICES),
     };
-    let bounds = period_day_keys(days);
+    let bounds = period_day_keys(days, year);
     let params = bounds.as_ref().map_or(&[][..], |range| range.as_slice());
     let cond = if bounds.is_some() {
         "date_key >= ?1 AND date_key <= ?2"
