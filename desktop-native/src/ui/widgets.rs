@@ -319,7 +319,7 @@ pub(crate) fn clip_middle(text: &str, max_chars: usize) -> String {
 /// 这把尺子量的不是这一格。
 ///
 /// ⚠ 这一句只按**字符数**折算，是"全角那一档"的上界：数字与拉丁字母实际只有约半个全角宽，
-/// 光靠它会把屏上明明画得下的句子夹成省略号。屏上真装不装得下由 [`clip_to_cell`] 实测复核。
+/// 光靠它会把屏上明明画得下的句子夹成省略号。屏上真装不装得下由 [`crate::hotkey_tray::clip_to_cell`] 实测复核。
 pub(crate) fn char_budget_at(rect_w: f32, per_char: f32) -> usize {
     if !rect_w.is_finite() || !per_char.is_finite() || rect_w <= 0.0 || per_char <= 0.0 {
         return 1;

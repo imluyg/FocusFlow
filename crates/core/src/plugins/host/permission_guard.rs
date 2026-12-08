@@ -22,7 +22,7 @@ use mlua::{Lua, Table};
 ///
 /// 交回装了壳的名字清单：调用方与用例都要能核对"该拦的真的拦了"，而不是只信函数跑完了。
 ///
-/// **前提**：必须在 [`register_host_api`] 之后调用，且 `host` 就是它返回的那张表 ——
+/// **前提**：必须在 [`super::register_host_api`] 之后调用，且 `host` 就是它返回的那张表 ——
 /// 那段 Lua 读的是全局 `focusflow`，而全局与这张表是同一个对象（注册那一步末尾设的）。
 pub fn install_permission_guard(
     lua: &Lua,

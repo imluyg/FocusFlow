@@ -579,7 +579,7 @@ impl std::error::Error for TargetCurrentlyUnavailable {}
 /// 供 UI / 插件预检：目标程序与参数会不会被接受，返回可读原因。
 ///
 /// 这是**预检**（不落库），给界面在用户点下之前把话说明白用。真正的判定以
-/// [`add_task`] 的返回原因为准 —— 它才一次做完「目标 + 参数 + 调度」，而且不存在
+/// [`super::add_task`] 的返回原因为准 —— 它才一次做完「目标 + 参数 + 调度」，而且不存在
 /// 预检与入库之间文件被改掉的窗口。
 pub fn check_target(target_path: &str, args: &str) -> Result<(), String> {
     validate_task_target(target_path)
