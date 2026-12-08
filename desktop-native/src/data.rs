@@ -1208,13 +1208,14 @@ mod rank_ruler_tests {
     /// 生产文本 = 本文件 `#[cfg(test)]` 之前的部分。判据用的针要拼出来，否则这条用例
     /// 自己的字面量会被它正在查的样式数进去（`main.rs` 里同一手）。
     fn prod(self_file: bool) -> String {
-        let src = if self_file {
-            include_str!("data.rs").replace("\r\n", "\n")
+        if self_file {
+            let src = include_str!("data.rs").replace("\r\n", "\n");
+            let cut = src.find("#[cfg(test)]").unwrap_or(src.len());
+            src[..cut].to_string()
         } else {
-            include_str!("main.rs").replace("\r\n", "\n")
-        };
-        let cut = src.find("#[cfg(test)]").unwrap_or(src.len());
-        src[..cut].to_string()
+            // 导出那几段已在 O1.1 拆到 `report.rs`，所以走 main.rs 的统一夹具。
+            crate::src_scan_util::prod_src_without_ui()
+        }
     }
 
     #[test]
