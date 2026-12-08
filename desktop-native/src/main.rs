@@ -2406,6 +2406,19 @@ mod settings_type_tests {
         // 0 是 GetDpiForWindow 的失败值：退回 96，不许把字号算成 0。
         assert_eq!(pt_to_px(14.0, 0.0), -14);
     }
+
+    /// `WM_DPICHANGED` 的 wParam 低 16 位才是本次的新 DPI：拿它重建字体，
+    /// 不依赖 `GetDpiForWindow` 在这条消息里是否已经切档。
+    #[test]
+    fn dpi_changed_reads_the_new_dpi_from_the_message() {
+        assert_eq!(crate::ui::wndproc::dpi_from_wparam(144 | (144 << 16)), 144);
+        assert_eq!(crate::ui::wndproc::dpi_from_wparam(120), 120);
+        assert_eq!(
+            crate::ui::wndproc::dpi_from_wparam(0),
+            0,
+            "0 表示消息没带，调用方要回退问窗口"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4397,6 +4410,10 @@ mod date_pick_tests {
         assert_eq!(dp_days_in_month(2026, 2), 28);
         assert_eq!(dp_days_in_month(2028, 2), 29);
         assert_eq!(dp_days_in_month(2026, 12), 31);
+        // 年份被夹在 1..=9999：12 月的“下个月 1 号”造不出来，旧实现会退成 30。
+        assert_eq!(dp_days_in_month(9999, 12), 31);
+        assert_eq!(dp_days_in_month(9999, 2), 28);
+        assert_eq!(dp_days_in_month(2026, 13), 30, "非法月份保持旧的兜底值");
     }
 
     #[test]

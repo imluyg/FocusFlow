@@ -307,6 +307,12 @@ pub(crate) unsafe extern "system" fn pin_proc(
     }
 }
 
+/// `WM_DPICHANGED` 的 wParam 低 16 位是 X 方向新 DPI，高 16 位是 Y 方向。
+/// 0 表示消息里没带（旧系统/手工投递），调用方回退问窗口。
+pub(crate) fn dpi_from_wparam(wparam: usize) -> u32 {
+    (wparam & 0xFFFF) as u32
+}
+
 pub(crate) unsafe extern "system" fn wndproc(
     hwnd: HWND,
     msg: u32,
@@ -474,7 +480,15 @@ pub(crate) unsafe extern "system" fn wndproc(
                 // GDI 那一套字体不跟着渲染目标走：D2D 的字号会自动换算，EDIT 与日期
                 // 选择器的字不会。不重建就会「框按新 DPI 摆好、字还是旧 DPI 的」。
                 let old = app.ui_font;
-                let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
+                // wParam 低 16 位就是这条消息携带的新 DPI。GetDpiForWindow 在这条
+                // 消息里可能还没切到新档（依窗口管理器时序），拿它重建字体就会
+                // 按旧 DPI 建一次 —— 屏上是“框按新 DPI 摆好、字还是旧字号”。
+                let from_msg = dpi_from_wparam(w.0);
+                let dpi = if from_msg > 0 {
+                    from_msg as f32
+                } else {
+                    (unsafe { GetDpiForWindow(hwnd) }) as f32
+                };
                 app.ui_font = make_ui_font(dpi);
                 for edit in [app.search_edit, app.clip_search_edit, app.edit]
                     .into_iter()

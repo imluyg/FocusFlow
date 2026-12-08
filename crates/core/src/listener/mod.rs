@@ -420,6 +420,39 @@ pub struct InputListener {
     /// 线程可能还挂在 rdev 的消息循环里；这时再 `start()` 就是第二个钩子。
     /// 自动重启退避期间为假，好让「关再开」重起线程而不是只解除暂停。
     running: Arc<std::sync::atomic::AtomicBool>,
+    /// 监听线程真的退出去了吗（含退避中为 false）。`alive`/`running` 都答不了这一问：
+    /// `stop()` 置假 `alive` 时线程可能仍挂在 rdev 消息循环里，退避期间 `running`
+    /// 又是假 —— 只按 `alive` spawn 就会挂上第二个钩子，每次输入被记两遍。
+    thread_exited: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// 退出时把 `thread_exited` 置真；正常返回与 panic 都要走（panic 时 release 是 abort，
+/// 但测试/调试构建里线程仍会 unwind）。
+struct ListenerExitGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ListenerExitGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `start()` 这一下该做什么。`WakeExisting` 分支只唤醒旧线程、绝不 spawn：
+/// 旧线程可能正挂在钩子上，也可能在 5 秒退避里，再起一条就是双钩子双计数。
+#[derive(Debug, PartialEq, Eq)]
+enum StartAction {
+    AlreadyAlive,
+    WakeExisting,
+    Spawn,
+}
+
+fn start_action(alive: bool, thread_exited: bool) -> StartAction {
+    if alive {
+        StartAction::AlreadyAlive
+    } else if !thread_exited {
+        StartAction::WakeExisting
+    } else {
+        StartAction::Spawn
+    }
 }
 
 impl InputListener {
@@ -440,6 +473,8 @@ impl InputListener {
             alive: Arc::new(Mutex::new(false)),
             wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            // 还没有线程：允许第一次 start() 直接 spawn。
+            thread_exited: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         listener.cfg.reload(config);
         Arc::new(listener)
@@ -688,18 +723,33 @@ impl InputListener {
     /// 「键鼠监听已启动」。一起修掉。
     pub fn start(self: &Arc<Self>, db: Arc<Database>) -> anyhow::Result<()> {
         let mut alive = self.alive.lock().unwrap_or_else(|e| e.into_inner());
-        if *alive {
-            return Ok(());
+        match start_action(*alive, self.thread_exited.load(Ordering::SeqCst)) {
+            StartAction::AlreadyAlive => return Ok(()),
+            StartAction::WakeExisting => {
+                // 旧线程还活着（可能正挂在钩子上，也可能在 5 秒退避里）：只把它
+                // 叫醒，绝不再 spawn 一条。rdev 钩子没有 Unhook 的口子，双线程
+                // 就是双钩子 —— 每个物理按键/鼠标事件被记两遍。
+                *alive = true;
+                let (lock, cv) = &*self.wake;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                cv.notify_one();
+                return Ok(());
+            }
+            StartAction::Spawn => {}
         }
         let this = Arc::clone(self);
         let running = Arc::clone(&self.running);
         let wake = Arc::clone(&self.wake);
+        let exited = Arc::clone(&self.thread_exited);
+        // 先标记“线程存在”再 spawn；spawn 失败必须翻回去，否则以后再也起不来。
+        self.thread_exited.store(false, Ordering::SeqCst);
         // 持锁跨 spawn：spawn 只是建线程不阻塞，锁到置位为止，
         // 防两个并发 start 都过了检查、双起线程。
         // 新线程首件事也是锁 alive —— 它会短暂等在这里，等我们置位后放行。
         thread::Builder::new()
             .name("input-listener".into())
             .spawn(move || {
+                let _exit = ListenerExitGuard(exited);
                 loop {
                     if !*this.alive.lock().unwrap_or_else(|e| e.into_inner()) {
                         break;
@@ -736,6 +786,7 @@ impl InputListener {
                 running.store(false, std::sync::atomic::Ordering::SeqCst);
             })
             .map_err(|e| {
+                self.thread_exited.store(true, Ordering::SeqCst);
                 tracing::error!("启动输入监听线程失败: {e}");
                 anyhow::anyhow!("启动输入监听线程失败: {e}")
             })?;

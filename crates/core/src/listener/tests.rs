@@ -712,3 +712,19 @@ fn both_press_and_release_arms_rescue_before_filtering() {
         "补登必须排在「忽略修饰键」过滤之前，否则左右 Win 的待遇会分叉"
     );
 }
+
+/// `start()` 的三种动作：活着就什么都不做；旧线程还没退出就只叫醒；真退出了才 spawn。
+///
+/// 只按 `alive` 判断的旧写法在“停用后旧线程还在 5 秒退避里”时再 spawn 一条，
+/// 而旧线程醒来看到 `alive` 又被置真 ⇒ 两个 rdev 钩子，每次输入被记两遍。
+#[test]
+fn start_wakes_an_existing_thread_instead_of_spawning_a_second_one() {
+    assert_eq!(start_action(false, true), StartAction::Spawn);
+    assert_eq!(
+        start_action(false, false),
+        StartAction::WakeExisting,
+        "旧线程还在（退避中或挂在钩子上）时只能叫醒，再 spawn 就是第二个钩子"
+    );
+    assert_eq!(start_action(true, false), StartAction::AlreadyAlive);
+    assert_eq!(start_action(true, true), StartAction::AlreadyAlive);
+}

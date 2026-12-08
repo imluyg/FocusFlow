@@ -73,17 +73,22 @@ pub(crate) fn dp_month_add(year: i32, month: u32, delta: i32) -> (i32, u32) {
 }
 
 pub(crate) fn dp_days_in_month(year: i32, month: u32) -> u32 {
-    let (ny, nm) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    match (
-        chrono::NaiveDate::from_ymd_opt(year, month, 1),
-        chrono::NaiveDate::from_ymd_opt(ny, nm, 1),
-    ) {
-        (Some(a), Some(b)) => (b - a).num_days() as u32,
-        _ => 30,
+    if !(1..=12).contains(&month) {
+        return 30;
+    }
+    match month {
+        // 闰年直接问日期构造器：2 月 29 日能造出来就是闰年（不手抄世纪年规则）。
+        2 => {
+            if chrono::NaiveDate::from_ymd_opt(year, 2, 29).is_some() {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        // 旧写法靠“下个月 1 号减本月 1 号”，9999-12 的 10000-01 构造失败就
+        // 退成 30 —— 年份夹到 9999 之后这是可达的边界。
+        _ => 31,
     }
 }
 

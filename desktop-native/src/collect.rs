@@ -139,7 +139,9 @@ pub fn resume_listening() -> Result<(), String> {
         rt.listener
             .start(Arc::clone(&rt.db))
             .map_err(|e| format!("{why}：{e}"))?;
-        crate::tracing_note("采集已恢复：监听线程上一轮已退出，本次重新起了一条");
+        crate::tracing_note(
+            "采集已恢复：监听线程已就位（退出过的重起一条，仍在退避的只叫醒，不会双记）",
+        );
     } else {
         crate::tracing_note("采集已恢复：键鼠与设备计数重新开跑（原监听线程仍在，不会双记）");
     }

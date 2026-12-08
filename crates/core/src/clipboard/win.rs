@@ -1,8 +1,9 @@
 //! Windows 剪贴板监听与读写（从 `clipboard/mod.rs` 的内联 `mod win` 外提，逻辑未改。）
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows::core::w;
@@ -42,7 +43,12 @@ const CF_BITMAP: u32 = 2;
 /// 给 DIB 头/对齐余量。
 const MAX_READ_BYTES: usize = (super::MAX_IMAGE_PIXELS as usize) * 4 + 1024 * 1024;
 
-static WATCHER_TX: Mutex<Option<mpsc::Sender<Captured>>> = Mutex::new(None);
+/// 当前这一份监听通道 + 它的代号。代号用来让旧线程收尾时只清自己那一格：
+/// 超时后调用方可能已经重试，全局槽里是新实例的通道。
+static WATCHER_TX: Mutex<Option<(u64, mpsc::Sender<Captured>)>> = Mutex::new(None);
+
+/// 通道代号（单调递增）。Sender 的 same_channel 还是 nightly-only，改用代号判。
+static WATCHER_GEN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static LAST_READ_SEQUENCE: Cell<u32> = const { Cell::new(0) };
@@ -205,6 +211,8 @@ static LAST_BUSY_LOG_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::Atomi
 pub struct Watcher {
     hwnd: isize,
     join: Option<std::thread::JoinHandle<()>>,
+    /// 主动 shutdown 置真：线程退出时不该把一次干净关闭报成“本进程不再收录”的故障。
+    intentional: Arc<AtomicBool>,
 }
 
 impl Watcher {
@@ -219,10 +227,12 @@ impl Watcher {
         Self {
             hwnd: 0,
             join: Some(join),
+            intentional: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn shutdown(&mut self) {
+        self.intentional.store(true, Ordering::SeqCst);
         if self.hwnd != 0 {
             let hwnd = HWND(self.hwnd as *mut core::ffi::c_void);
             unsafe {
@@ -243,22 +253,31 @@ impl Drop for Watcher {
 }
 
 /// 起监听线程。交回（句柄, 收件口）。
+///
+/// 握手分两步：线程交回 hwnd 后还要等这里的 adopt 确认。调用方 5 秒没收到就放弃，
+/// adopt 随之断开，线程自己拆窗退出 —— 旧写法直接 detach，超时一次就永久多一个
+/// message-only 窗口和一个剪贴板监听；重试后两个窗口各收一次 WM_CLIPBOARDUPDATE，
+/// 同一次复制会被记两遍。
 pub fn start() -> Result<(Watcher, mpsc::Receiver<Captured>), String> {
     let (tx, rx) = mpsc::channel();
+    let id = WATCHER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     {
         let mut slot = WATCHER_TX
             .lock()
             .map_err(|_| "剪贴板通道锁坏了".to_string())?;
-        *slot = Some(tx);
+        *slot = Some((id, tx));
     }
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let (adopt_tx, adopt_rx) = mpsc::channel();
+    let intentional = Arc::new(AtomicBool::new(false));
+    let thread_intentional = Arc::clone(&intentional);
     let join = match std::thread::Builder::new()
         .name("focusflow-clipboard".into())
-        .spawn(move || watcher_thread(ready_tx))
+        .spawn(move || watcher_thread(ready_tx, adopt_rx, thread_intentional, id))
     {
         Ok(j) => j,
         Err(e) => {
-            clear_sender();
+            clear_sender_if(id);
             let why = format!("剪贴板监听线程起不来：{e}");
             super::report_watcher_fault(why.clone());
             return Err(why);
@@ -266,23 +285,34 @@ pub fn start() -> Result<(Watcher, mpsc::Receiver<Captured>), String> {
     };
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(hwnd)) => {
+            // 确认接管：线程收到这一下才进消息循环；收不到就自己拆窗退出。
+            if adopt_tx.send(()).is_err() {
+                let _ = join.join();
+                clear_sender_if(id);
+                let why = "剪贴板监听线程在接管前退出".to_string();
+                super::report_watcher_fault(why.clone());
+                return Err(why);
+            }
             super::clear_watcher_fault();
             Ok((
                 Watcher {
                     hwnd,
                     join: Some(join),
+                    intentional,
                 },
                 rx,
             ))
         }
         Ok(Err(e)) => {
             let _ = join.join();
-            clear_sender();
+            clear_sender_if(id);
             super::report_watcher_fault(e.clone());
             Err(e)
         }
         Err(_) => {
-            clear_sender();
+            // 放弃接管：adopt 断开，线程会在自己的 recv 上看到并拆窗退出。
+            drop(adopt_tx);
+            clear_sender_if(id);
             let why = "剪贴板监听线程 5 秒内没有报到".to_string();
             super::report_watcher_fault(why.clone());
             Err(why)
@@ -290,13 +320,22 @@ pub fn start() -> Result<(Watcher, mpsc::Receiver<Captured>), String> {
     }
 }
 
-fn clear_sender() {
+/// 只清掉**自己那一份**发送端：超时后调用方可能已经重试，全局槽里是新实例的通道，
+/// 旧线程收尾时把新的一起清掉，下一次复制就再也交不出件。
+fn clear_sender_if(id: u64) {
     if let Ok(mut slot) = WATCHER_TX.lock() {
-        *slot = None;
+        if slot.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            *slot = None;
+        }
     }
 }
 
-fn watcher_thread(ready: mpsc::SyncSender<Result<isize, String>>) {
+fn watcher_thread(
+    ready: mpsc::SyncSender<Result<isize, String>>,
+    adopt: mpsc::Receiver<()>,
+    intentional: Arc<AtomicBool>,
+    id: u64,
+) {
     let hwnd = match create_watcher_window() {
         Ok(h) => h,
         Err(e) => {
@@ -305,15 +344,24 @@ fn watcher_thread(ready: mpsc::SyncSender<Result<isize, String>>) {
         }
     };
     if unsafe { AddClipboardFormatListener(hwnd) }.is_err() {
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
+        close_watcher_window(hwnd);
         let _ = ready.send(Err(
             "注册剪贴板监听失败（AddClipboardFormatListener）".to_string()
         ));
         return;
     }
-    let _ = ready.send(Ok(hwnd.0 as isize));
+    if ready.send(Ok(hwnd.0 as isize)).is_err() {
+        // 调用方已经超时走了：窗口不能留在进程里，否则重试后两个窗口各收一次。
+        close_watcher_window(hwnd);
+        clear_sender_if(id);
+        return;
+    }
+    // 等调用方确认接管；5 秒内没等到（它已判定超时并放弃）就自己拆窗退出。
+    if adopt.recv_timeout(Duration::from_secs(5)).is_err() {
+        close_watcher_window(hwnd);
+        clear_sender_if(id);
+        return;
+    }
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         unsafe {
@@ -321,8 +369,18 @@ fn watcher_thread(ready: mpsc::SyncSender<Result<isize, String>>) {
             DispatchMessageW(&msg);
         }
     }
-    super::report_watcher_fault("剪贴板监听线程已退出：本进程不再收录复制内容");
-    clear_sender();
+    // 主动 shutdown 只拆窗退出，不该被记成“监听线程意外退出”的故障。
+    if !intentional.load(Ordering::SeqCst) {
+        super::report_watcher_fault("剪贴板监听线程已退出：本进程不再收录复制内容");
+    }
+    clear_sender_if(id);
+}
+
+fn close_watcher_window(hwnd: HWND) {
+    unsafe {
+        let _ = RemoveClipboardFormatListener(hwnd);
+        let _ = DestroyWindow(hwnd);
+    }
 }
 
 fn create_watcher_window() -> Result<HWND, String> {
@@ -434,7 +492,10 @@ fn capture_once() {
     if !source_allowed(&source_app, &cfg.exclude) {
         return;
     }
-    let sender = WATCHER_TX.lock().ok().and_then(|s| s.as_ref().cloned());
+    let sender = WATCHER_TX
+        .lock()
+        .ok()
+        .and_then(|s| s.as_ref().map(|(_, tx)| tx.clone()));
     let Some(tx) = sender else {
         return;
     };

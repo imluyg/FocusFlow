@@ -52,6 +52,11 @@ fn watcher_captures_external_text_and_skips_own_writes() {
     assert!(text.contains("external-marker-42"));
 
     watcher.shutdown();
+    assert!(
+        clipboard::watcher_fault().is_none(),
+        "主动关闭不该被记成“监听线程已退出”的故障: {:?}",
+        clipboard::watcher_fault()
+    );
     if let Some(text) = original {
         let _ = clipboard::write_text(&text);
     }
@@ -179,6 +184,11 @@ fn watcher_captures_external_files_and_images() {
         .is_some_and(|p| std::path::Path::new(p).exists()));
 
     watcher.shutdown();
+    assert!(
+        clipboard::watcher_fault().is_none(),
+        "主动关闭不该被记成“监听线程已退出”的故障: {:?}",
+        clipboard::watcher_fault()
+    );
     if let Some(text) = original {
         let _ = clipboard::write_text(&text);
     }
