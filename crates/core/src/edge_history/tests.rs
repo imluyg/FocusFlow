@@ -1248,3 +1248,24 @@ fn the_copy_branch_asks_the_guard_instead_of_guessing_zero() {
         "旧的比较形状（把问不出当 0 字节那一条）回来了"
     );
 }
+
+/// `-wal` 的「在不在」必须是三态：stat 报错不许折成「没有」。
+///
+/// 修前 `try_snapshot_copy` 用 `Path::exists()` 判 sidecar —— 它对任何 stat 错误都回
+/// false，于是缺 WAL 的副本照样被拿去查，偏小的历史日计数写进缓存后不再重查（永久少算）。
+/// 同文件 `copy_should_skip` 已经把「问不出来 ≠ 小/没有」立成纪律，这里补上另一半。
+#[test]
+fn a_sidecar_that_cannot_be_stated_is_not_treated_as_absent() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let app = crate::paths::test_app_dir("edge_sidecar_state");
+    let missing = app.path().join("History-wal");
+    assert_eq!(sidecar_state(&missing), Sidecar::Absent, "真的没有＝Absent");
+    std::fs::write(&missing, b"wal").unwrap();
+    assert_eq!(sidecar_state(&missing), Sidecar::Present, "在＝Present");
+    // 文件名里带 Windows 非法字符：stat 会报错，而且不是 NotFound（不是「没有」）
+    let uncallable = app.path().join("bad*name-wal");
+    match sidecar_state(&uncallable) {
+        Sidecar::Unreadable(why) => assert!(!why.is_empty(), "要带着原因"),
+        other => panic!("stat 报错必须单独成一态，实得 {other:?}"),
+    }
+}

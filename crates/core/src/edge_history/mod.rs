@@ -192,12 +192,31 @@ fn with_edge_snapshot<T>(f: impl Fn(&Connection) -> Option<T>) -> Snapshot<T> {
     Snapshot::Unreadable("直连被锁，且三轮复制快照都没读到".to_string())
 }
 
+/// 边车文件（`-wal` / `-shm`）在不在：**只有确实没有才算没有**。
+#[derive(Debug, PartialEq, Eq)]
+enum Sidecar {
+    Absent,
+    Present,
+    Unreadable(String),
+}
+
+fn sidecar_state(path: &std::path::Path) -> Sidecar {
+    match std::fs::metadata(path) {
+        Ok(_) => Sidecar::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Sidecar::Absent,
+        Err(e) => Sidecar::Unreadable(format!("{} 问不出来: {e}", path.display())),
+    }
+}
+
 /// 把 Edge 历史库连同 sidecar 复制成一份可查询的快照。
 ///
 /// `-wal` 必须搬成功：Edge 运行时刚写入的记录还在 WAL 里，缺了它这份副本就是一份
 /// **偏小**的历史。旧写法 `let _ = copy(…)` 吞掉失败后照查不误，补档那些历史日会把
 /// 偏小的数写进本地缓存，而 `stale_days_before` 之后不再重查 —— 永久少算。
 /// `-shm` 拿不到无所谓：SQLite 会照着 WAL 自己重建。
+///
+/// 判「在不在」走 [`sidecar_state`] 而不是 `Path::exists()`：后者把 stat 的任何错误
+/// 都折成「没有」，于是缺 WAL 的副本会被拿去查（同文件 `copy_should_skip` 那条纪律）。
 fn try_snapshot_copy(src: &std::path::Path, temp: &std::path::Path) -> Result<(), String> {
     std::fs::copy(src, temp).map_err(|e| {
         format!(
@@ -208,8 +227,16 @@ fn try_snapshot_copy(src: &std::path::Path, temp: &std::path::Path) -> Result<()
     })?;
     for suffix in ["-wal", "-shm"] {
         let from = crate::data_location::with_suffix(src, suffix);
-        if !from.exists() {
-            continue;
+        // 只有「确实没有」才跳过：`Path::exists()` 会把 stat 的任何错误折成 false，
+        // 而缺 -wal 的副本是一份偏小的历史（见 `sidecar_state` 与 `copy_should_skip`）。
+        match sidecar_state(&from) {
+            Sidecar::Absent => continue,
+            Sidecar::Present => {}
+            Sidecar::Unreadable(why) if suffix == "-wal" => return Err(why),
+            Sidecar::Unreadable(why) => {
+                tracing::debug!("跳过 Edge 快照的 -shm 副本: {why}");
+                continue;
+            }
         }
         let to = crate::data_location::with_suffix(temp, suffix);
         match std::fs::copy(&from, &to) {
