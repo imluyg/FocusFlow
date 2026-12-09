@@ -295,6 +295,13 @@ fn a_v1_user_plugin_is_not_asked_to_grant_anything() {
         Authorization::LegacyApi,
         "页面上要说「按旧版接口运行」，别写成需要授权"
     );
+    // A 档口径：不止说「接口老」，还要说清「这道闸对 v1 根本不在」——
+    // 作者不写 PLUGIN_API 就能绕开整道闸，页面不许把这件事含糊掉。
+    let note = listed_auth.note();
+    assert!(
+        note.contains("不受权限约束"),
+        "v1 免闸这句话必须写在插件页上，实得：{note}"
+    );
 }
 
 /// 回滚开关那一档（旧平铺目录）仍然按今天的全量行为跑：用例 20 的另一半。

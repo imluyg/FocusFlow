@@ -288,7 +288,9 @@ impl Authorization {
     pub fn note(&self) -> String {
         match self {
             Self::Exempt => "内置模块，免授权".to_string(),
-            Self::LegacyApi => "按旧版接口运行，不弹授权".to_string(),
+            // v1 这一档的「免闸」必须自己说出来：只写「按旧版接口运行」读起来像
+            // 只是接口老，而它真正的意思是**一整道权限闸都不在**（A 档口径）。
+            Self::LegacyApi => "按旧版接口运行，不受权限约束（不弹授权）".to_string(),
             Self::Granted => "已授权".to_string(),
             Self::ContentChanged => "已授权 · 插件已更新（权限没变）".to_string(),
             Self::PermissionChanged { newly } => format!(
@@ -315,6 +317,10 @@ impl Authorization {
 ///
 /// v1（没写 `PLUGIN_API`）不拦：方案 5 那张迁移表定的是"老第三方按 v1 处理，行为不变"，
 /// 而今天满盘的脚本都没写这一项 —— 一上线就拦，等于把所有存量插件一次停掉。
+///
+/// ⚠ 代价：版本号是**插件自己源码里写的**，所以新插件不写这一项就能绕开整道闸；
+/// 这不是安全边界，是存量兼容的取舍。页面上那一行（`Authorization::note`）必须把
+/// 「不受权限约束」说出来，作者指南里也写明了 —— 含糊成「接口老」等于骗读者。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateMode {
     /// 一律放行（内置、旧目录回滚、v1 插件）
