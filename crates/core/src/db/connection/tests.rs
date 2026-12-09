@@ -734,6 +734,76 @@ fn identity_migration_guard_asks_whether_anything_changes() {
     );
 }
 
+/// 孤儿占位键与登记表里已有的那一行同名时，迁移必须**并进去**，不许撞 UNIQUE 回滚。
+///
+/// `devices_new.device_key` 是 UNIQUE，而孤儿那一段以前无条件 push 一条
+/// `device-id:<年>:<id>`。上一轮迁移写下的占位行恰好就叫这个：第二次迁移会 INSERT
+/// 冲突 ⇒ 整次 `ensure_schema` 失败 ⇒ 之后每次启动都起不来（数据还在，程序进不去）。
+#[test]
+fn an_orphan_placeholder_key_that_already_exists_does_not_abort_the_migration() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("conn_orphan_dup");
+    let year = 2032i32;
+    let conn = open_rw(&crate::paths::year_db_path(year)).unwrap();
+    ensure_schema(&conn, year).unwrap();
+    conn.execute("DELETE FROM devices", []).unwrap();
+    conn.execute("DELETE FROM device_counts", []).unwrap();
+    let placeholder = crate::db::queries::archived_device_key(year, 3);
+    assert_eq!(placeholder, "device-id:2032:3");
+    // 上一轮迁移留下的占位登记行（键已经是身份形态，所以它自己不再触发迁移）
+    conn.execute(
+        "INSERT INTO devices (id, device_key, name, kind) VALUES (1, ?1, ?1, 'unknown')",
+        [&placeholder],
+    )
+    .unwrap();
+    // 一条老形态的实例路径：它负责让守卫放行这次迁移
+    conn.execute(
+        "INSERT INTO devices (id, device_key, name, kind) VALUES (2, ?1, '旧路径', 'kbd')",
+        ["HID#VID_1234&PID_5678#MI_00"],
+    )
+    .unwrap();
+    // 3 号：统计行有、登记行没有 ⇒ 孤儿，而它的占位键正是上面那一行
+    conn.execute(
+        "INSERT INTO device_counts (date_key, device_id, count) VALUES (10, 3, 5)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO device_counts (date_key, device_id, count) VALUES (10, 2, 7)",
+        [],
+    )
+    .unwrap();
+
+    migrate_device_identity_keys(&conn, year)
+        .expect("占位键已存在时必须并进那一行，而不是撞 UNIQUE 回滚");
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM devices", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 2, "占位行不许变成两行，实得 {rows}");
+    let dev_id: i64 = conn
+        .query_row(
+            "SELECT id FROM devices WHERE device_key=?1",
+            [&placeholder],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let merged: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM device_counts WHERE device_id=?1",
+            [dev_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(merged, 5, "孤儿的次数要并进那条占位登记");
+    let total: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM device_counts",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total, 12, "一行计数都不许丢");
+}
 fn ones_reopen(conn: &rusqlite::Connection, dk: i64) -> (i64, i64) {
     conn.query_row(
         "SELECT count, seconds FROM daily_counts WHERE date_key=?1",

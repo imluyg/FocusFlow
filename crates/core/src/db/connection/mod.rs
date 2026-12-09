@@ -607,9 +607,18 @@ fn migrate_device_identity_keys(conn: &Connection, year: i32) -> anyhow::Result<
         }
         for oid in &orphan_ids {
             let key = crate::db::queries::archived_device_key(year, *oid);
-            let nid = merged_meta.len() as i64 + 1;
-            identity_new_id.insert(key.clone(), nid);
-            merged_meta.push((key.clone(), key, "unknown".to_string()));
+            // 这个占位键可能**已经**在登记表里（上一轮迁移写下的那一行）：直接并进
+            // 那一行。再 push 一份会撞 `devices_new.device_key UNIQUE` ⇒ 整次迁移
+            // 回滚 ⇒ `ensure_schema` 失败 ⇒ 之后每次启动都起不来。
+            let nid = match identity_new_id.get(&key) {
+                Some(existing) => *existing,
+                None => {
+                    let nid = merged_meta.len() as i64 + 1;
+                    identity_new_id.insert(key.clone(), nid);
+                    merged_meta.push((key.clone(), key, "unknown".to_string()));
+                    nid
+                }
+            };
             new_id_of.insert(*oid, nid);
         }
 
