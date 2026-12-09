@@ -394,6 +394,9 @@ fn year_db_names_are_limited_to_four_digit_years() {
 /// `init_db` 与读库之间，被另一个切目录的用例换掉了全局 `app_dir`，于是读到的是刚
 /// 建出来、还没建表的空库（`no such table: clipboard_items`）。串行由 `TestAppDir`
 /// 自己保证之后，这一类"忘记拿锁"的串台从结构上不可能再发生。
+///
+/// ⚠ 这条**故意不拿锁**（子线程直接调 `test_app_dir` 看它会不会等）。门禁的
+/// `audit_app_dir_lock.mjs` 按名字把它列进 `SELF_LOCK_TESTS`：拿了锁反而测不到这条。
 #[test]
 fn test_app_dir_serializes_without_an_explicit_lock() {
     use std::sync::mpsc;

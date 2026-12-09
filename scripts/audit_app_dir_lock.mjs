@@ -214,16 +214,32 @@ const exemptAsHelper = (fn) => {
   return callers.length > 0 && callers.every((c) => holds(c));
 };
 
+// 第 4 类豁免：用例**本身就在验那把锁**（子线程故意不拿锁，验 test_app_dir 会自己等）。
+// 这种用例按定义就不该持有锁，但放行必须**点名到函数**并在这里写一句理由 ——
+// 不许按文件、按前缀或按注释标记放行（后者会被 `stripComments` 吃掉，等于没有）。
+const SELF_LOCK_TESTS = new Set([
+  // crates/core/src/paths/tests.rs：断言「没显式拿锁的调用也要排队」，
+  // 锁由 `test_app_dir()` 自己持；用例拿了锁反而测不到这条。
+  "test_app_dir_serializes_without_an_explicit_lock",
+]);
+
 let bad = 0;
+let exempted = 0;
 for (const k of anchored) {
   const p = perFile.find((x) => x.file === keyFile(k));
   const fn = p.fns.find((x) => x.name === keyName(k));
+  if (SELF_LOCK_TESTS.has(fn.name)) {
+    exempted++;
+    continue;
+  }
   if (holds(fn) || exemptAsHelper(fn)) continue;
   bad++;
   console.log(`VIOLATION ${p.file}:${fn.line}  ${fn.name}() 切了全局 app_dir 却没持有串行锁`);
 }
 
-console.log(`APP_DIR_LOCK_AUDIT anchored=${anchored.size} violations=${bad}`);
+console.log(
+  `APP_DIR_LOCK_AUDIT anchored=${anchored.size} violations=${bad} self_lock_exempt=${exempted}`
+);
 console.log(`APP_DIR_CWD_PIN_AUDIT pins=${pins} violations=${cwdBad}`);
 
 // ---- 第三判据：串行化 app_dir 的锁全仓只能有一把 ------------------------------------------
