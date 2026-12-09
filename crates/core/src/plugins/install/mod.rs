@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::db::connection::Presence;
 use crate::paths;
 use crate::plugins::package;
 
@@ -254,11 +255,22 @@ pub fn install_with(package_path: &Path, legacy_layout: bool) -> Result<Installe
             "包名 {stem:?} 不能当插件标识（不带路径分隔与 ..）：请换个文件名再打一次"
         ));
     }
-    let builtin_has = ["lua", "zip"].iter().any(|ext| {
-        paths::plugins_builtin_dir()
-            .join(format!("{stem}.{ext}"))
-            .exists()
-    });
+    // 同一把三态尺子：内置目录里那份问不出来时不许按「没有」过去 ——
+    // 否则装一份同名的用户包会与内置模块互相盖住（跑的是哪一份看扫描顺序）。
+    let mut builtin_has = false;
+    for ext in ["lua", "zip"] {
+        let p = paths::plugins_builtin_dir().join(format!("{stem}.{ext}"));
+        match crate::data_location::probe_open(&p) {
+            Presence::No => {}
+            Presence::Yes => builtin_has = true,
+            Presence::Unreadable(why) => {
+                return Err(format!(
+                    "内置插件目录里的 {} 问不出来，这次先不装（同名用户包会与内置模块互相盖住）：{why}",
+                    p.display()
+                ));
+            }
+        }
+    }
     if builtin_has {
         return Err(format!(
             "「{stem}」是随包内置模块的名字：内置那一份以程序目录为准，装一份同名的会互相盖住。\
@@ -266,16 +278,36 @@ pub fn install_with(package_path: &Path, legacy_layout: bool) -> Result<Installe
         ));
     }
     let user_dir = paths::plugins_user_dir();
+    // 「在不在」走 `probe_open` 这把三态尺子：`Path::exists()` 会把 stat 的任何错误
+    // 折成「没有」，于是同 stem 的 .lua 与 .zip 会并存（谁在跑只看扫描顺序）。
     let single = user_dir.join(format!("{stem}.lua"));
-    if single.exists() {
-        return Err(format!(
-            "{} 已经有一份同名的单文件插件：先把那一份移走（或换个包名）再装，\
-             否则两份谁在跑取决于扫描顺序",
-            single.display()
-        ));
+    match crate::data_location::probe_open(&single) {
+        Presence::No => {}
+        Presence::Yes => {
+            return Err(format!(
+                "{} 已经有一份同名的单文件插件：先把那一份移走（或换个包名）再装，\
+                 否则两份谁在跑取决于扫描顺序",
+                single.display()
+            ));
+        }
+        Presence::Unreadable(why) => {
+            return Err(format!(
+                "{} 问不出来，这次先不装：磁盘上若有同名单文件插件，两份谁在跑只看扫描顺序。{why}",
+                single.display()
+            ));
+        }
     }
     let target = user_dir.join(format!("{stem}.zip"));
-    let replaced = target.exists();
+    let replaced = match crate::data_location::probe_open(&target) {
+        Presence::Yes => true,
+        Presence::No => false,
+        Presence::Unreadable(why) => {
+            return Err(format!(
+                "{} 问不出来，这次先不装（否则可能既不备份旧包、又直接覆盖它）：{why}",
+                target.display()
+            ));
+        }
+    };
 
     let tmp = user_dir.join(format!("{stem}.zip.tmp"));
     std::fs::write(&tmp, &bytes).map_err(|e| format!("{} 写不进去：{e}", tmp.display()))?;

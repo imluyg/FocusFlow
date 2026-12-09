@@ -441,3 +441,42 @@ fn a_same_stem_single_file_blocks_the_install() {
     assert!(err.contains("clash.lua"), "要说清挡路的是哪一份：{err}");
     assert!(!user.join("clash.zip").exists());
 }
+
+/// 安装前的三道「在不在」必须走三态尺子：`Path::exists()` 会把 stat 错误折成「没有」。
+///
+/// 折掉的后果不是少一个文件，而是**同 stem 两份插件同时可运行**（内置 × 用户包、
+/// .lua × .zip），谁在跑只看扫描顺序，而插件页上只有一条。
+#[test]
+fn install_preconditions_use_the_tri_state_ruler() {
+    let src = include_str!("mod.rs").replace("\r\n", "\n");
+    let cut = src.find("\n#[cfg(test)]").unwrap_or(src.len());
+    let prod = &src[..cut];
+    // 只看安装开头那一段（三问都在这里）：`replace_file` 里也有一个 target.exists()，
+    // 那是「要不要走 ReplaceFileW」的判据，不属于这一族。
+    let head = prod
+        .find("let mut builtin_has = false;")
+        .expect("内置同名那一问不见了");
+    let tail = prod
+        .find("let tmp = user_dir.join(")
+        .expect("落盘那一步不见了");
+    let preconditions = &prod[head..tail];
+    assert!(
+        !preconditions.contains(".exists()"),
+        "安装前的「在不在」又折回 exists()：stat 一失败就会两份插件并存"
+    );
+    assert_eq!(
+        preconditions.matches("probe_open(").count(),
+        3,
+        "内置、同名单文件、旧包这三道「在不在」都要走 probe_open"
+    );
+    assert_eq!(
+        prod.matches("probe_open(").count(),
+        3,
+        "内置、同名单文件、旧包这三道「在不在」都要走 probe_open"
+    );
+    assert_eq!(
+        prod.matches("Presence::Unreadable").count(),
+        3,
+        "三处都要把「问不出来」原样交出去，而不是按没有处理"
+    );
+}
