@@ -247,6 +247,15 @@ pub fn get_device_detail(device_key: &str, period: i64) -> DeviceDetail {
     // 不归一的话单设备查询与下面那句 `s.key == device_key` 都认不出同一台设备 ——
     // 表现就是「点进去数字比排行那一行小」和「弹窗里没名字」。
     let device_key = crate::device_alias::hardware_identity_key(device_key);
+    // 周期也在这里归一：分子那一半（`period_start_key`）把非法负值都当「今日」，
+    // 而分母那一半（`device_totals` 的入参）只认 `> 0` —— 传 -2 时分子是今日、
+    // 分母与排名是全史，占比和名次当场失真。入口只收三种合法形态，其余按今日算，
+    // 与 `period_start_key` 的既有约定一致（`is_valid_period` 只被 CLI 用过）。
+    let period = if super::is_valid_period(period) {
+        period
+    } else {
+        -1
+    };
     let today_date = Local::now().date_naive();
     let today_key = day_key_of_date(today_date);
     let (mut series, mut gaps) = device_date_series(&device_key);

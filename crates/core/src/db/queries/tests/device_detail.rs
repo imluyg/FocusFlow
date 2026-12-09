@@ -731,3 +731,68 @@ fn device_key_breakdown_merges_years_and_respects_period() {
     );
     assert_eq!(month.key_total, 10);
 }
+/// 非法周期（如 -2）必须在入口归一，不许出现「分子今日 / 分母全史」的拼盘。
+///
+/// 修前：`period_start_key(-2)` 夹到 1 ⇒ 分子是今日；而下半分母走
+/// `device_totals((period > 0).then_some(period))` 对 -2 传 None ⇒ 全史。
+/// 同一张弹窗里 `period_count` 是今天的 3 次，`period_total`/`rank` 却是全史 ——
+/// 占比与名次都失真，而 `unreadable` 为空、屏上没有任何一句话解释。
+#[test]
+fn an_invalid_negative_period_reads_as_today_on_both_halves() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("devdetail_bad_period");
+    let today = Local::now().date_naive();
+    let dk = day_key_of_date(today);
+    let a = "VID_1111&PID_2222&MI_00";
+    let b = "VID_1111&PID_2222&MI_01";
+    {
+        let path = paths::year_db_path(today.year());
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, today.year()).unwrap();
+        conn.execute(
+            "INSERT INTO devices (device_key, name, kind) VALUES (?1, '鼠标', 'mouse')",
+            [a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO devices (device_key, name, kind) VALUES (?1, '键盘', 'keyboard')",
+            [b],
+        )
+        .unwrap();
+        let dev_id =
+            |key: &str| -> i64 { connection::device_id_of(&conn, key).expect("设备 id") };
+        let ins = |key: &str, off: i64, n: i64| {
+            conn.execute(
+                "INSERT INTO device_counts (date_key, device_id, count) VALUES (?1, ?2, ?3)",
+                rusqlite::params![dk - off, dev_id(key), n],
+            )
+            .unwrap();
+        };
+        ins(a, 0, 3);
+        ins(b, 0, 7);
+        // 更早的历史：只该进「全部」，不该进今日/今日的分母
+        ins(a, 10, 400);
+        ins(b, 10, 90);
+    }
+    invalidate_years_cache();
+    connection::clear_ro_cache();
+
+    let today_only = get_device_detail(a, -1);
+    let bad = get_device_detail(a, -2);
+    assert_eq!(
+        bad.period, -1,
+        "非法周期要归一到「今日」，别把 -2 原样念到屏上"
+    );
+    assert_eq!(bad.period_count, today_only.period_count, "分子是今日");
+    assert_eq!(
+        bad.period_total, today_only.period_total,
+        "分母必须与分子同一个窗口，实得 {} vs {}（修前是全史 500）",
+        bad.period_total, today_only.period_total
+    );
+    assert_eq!(bad.rank, today_only.rank, "排名也要同一个窗口");
+    assert_eq!(bad.device_count, today_only.device_count);
+    assert_eq!(bad.kind_rank, today_only.kind_rank);
+    assert_eq!(bad.kind_count, today_only.kind_count);
+    // 全部那一档仍要看得见历史：这一条防「把非法值统一改成 0」的修法
+    assert_eq!(get_device_detail(a, 0).period_count, 403);
+}

@@ -1423,6 +1423,75 @@ fn a_limited_rank_keeps_the_window_total_and_breaks_ties_by_name() {
     assert_eq!(cut.total, full.total, "limit 只截榜，窗口总数不许跟着变小");
 }
 
+/// 按日那一支的 `limit` 截的是**最旧**那一段还是**最近**那一段：口径定死为最近。
+///
+/// 旧写法与榜共用 `take(limit)`，而按日是升序 ⇒ 90 天窗口 + limit=30 交回的是 9 月，
+/// `total` 却是 90 天的和，`unreadable` 为空、作者没有任何办法看出自己看的是哪一段。
+#[test]
+fn a_limited_day_range_keeps_the_newest_days_and_the_window_total() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("range_day_limit");
+    let y = Local::now().year();
+    let d = |day: u32| chrono::NaiveDate::from_ymd_opt(y, 6, day).unwrap();
+    let empty: &[(&str, i64)] = &[];
+    let rows: Vec<DaySeed<'_>> = (1..=10u32)
+        .map(|day| (d(day), i64::from(day) * 10, 0, empty))
+        .collect();
+    seed_daily_keys(y, &rows);
+    let full = query_range(GroupBy::Day, Metric::Count, d(1), d(10), 0);
+    let cut = query_range(GroupBy::Day, Metric::Count, d(1), d(10), 3);
+    let labels: Vec<String> = cut.rows.iter().map(|(l, _)| l.clone()).collect();
+    let want: Vec<String> = [d(8), d(9), d(10)]
+        .iter()
+        .map(|x| x.format("%Y-%m-%d").to_string())
+        .collect();
+    assert_eq!(
+        labels, want,
+        "limit=3 必须留最近三天，而不是 6 月 1 日起的三天"
+    );
+    assert_eq!(
+        cut.total, full.total,
+        "limit 只截显示的行，窗口总数不许跟着变小"
+    );
+    assert_eq!(cut.total, 550, "1..=10 各乘 10 的和");
+}
+
+/// 按小时那一支不吃 `limit`：0..23 是一圈，没有“最近的 N 个小时”。
+#[test]
+fn an_hour_range_always_carries_all_24_slots_even_with_a_limit() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("range_hour_limit");
+    let y = Local::now().year();
+    let day = chrono::NaiveDate::from_ymd_opt(y, 6, 1).unwrap();
+    {
+        let conn = connection::open_rw(&paths::year_db_path(y)).unwrap();
+        connection::ensure_schema(&conn, y).unwrap();
+        let dk = day_key_of_date(day);
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (?1, 9, 5)",
+            [dk],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (?1, 10, 7)",
+            [dk],
+        )
+        .unwrap();
+    }
+    invalidate_years_cache();
+    connection::clear_ro_cache();
+    let got = query_range(GroupBy::Hour, Metric::Count, day, day, 5);
+    assert_eq!(
+        got.rows.len(),
+        24,
+        "limit=5 不许把按小时截成前 5 格，实得 {:?}",
+        got.rows
+    );
+    assert_eq!(got.rows[9].1, 5);
+    assert_eq!(got.rows[10].1, 7);
+    assert_eq!(got.total, 12);
+}
+
 /// `days + year` 同时给出时，窗口是“**那一年的**最后 N 天”，不是“今天往前 N 天
 /// 却去读那一年的库”。旧写法后者会让过去年份的读数静默全 0（`unreadable` 还是空的）。
 #[test]

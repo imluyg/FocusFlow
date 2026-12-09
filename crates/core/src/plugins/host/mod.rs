@@ -1273,6 +1273,8 @@ pub fn register_host_api(
             },
             None => 0,
         };
+        // limit 的三种口径见 query_range 的文档：榜取前 N 行、按日取最近 N 天、
+        // 按小时不生效（这一句从前没有写明，插件作者只能靠猜）
         let rows = queries::query_range(group, metric, from, to, limit);
         let out = lua.create_table()?;
         for (idx, (label, value)) in rows.rows.iter().enumerate() {

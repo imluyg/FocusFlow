@@ -105,12 +105,28 @@ pub fn unsupported_reason(group: GroupBy, metric: Metric) -> String {
     )
 }
 
+/// 按日那一侧的截断：`limit > 0` 时留窗口里**最近**的 `limit` 格（标签仍升序）。
+///
+/// 不能复用榜那条 `take()`：榜是降序、取前 N 对；按日是升序，取前 N 取到的正是**最旧**
+/// 那一段（90 天窗口 + limit=30 交回 9 月），而 `total` 仍是全窗口 —— 读的人只会以为
+/// 自己看的是最近 30 天。
+fn take_recent(rows: Vec<(String, i64)>, limit: usize) -> Vec<(String, i64)> {
+    if limit == 0 || rows.len() <= limit {
+        return rows;
+    }
+    let cut = rows.len() - limit;
+    rows.into_iter().skip(cut).collect()
+}
+
 /// 区间读数：分行 + 窗口总数 + 这一轮没读全的地方。
 #[derive(Debug, Clone, Default)]
 pub struct RangeRows {
-    /// `(标签, 数值)`。榜那一侧已按次数/时长降序并截到 limit；按日与按小时那一侧按标签升序
+    /// `(标签, 数值)`。榜那一侧已按次数/时长降序并截到 limit；按日那一侧按标签升序、
+    /// `limit > 0` 时只留**窗口里最近**的 limit 天；按小时那一侧恒为 0..23 二十四格
+    /// （不受 limit 影响 —— 它是一圈，没有"尾巴"可截）。
     pub rows: Vec<(String, i64)>,
-    /// 整个窗口的合计（**不受 limit 影响**：截掉的是榜的尾巴，不是漏掉的数）
+    /// 整个窗口的合计（**不受 limit 影响**：截掉的是榜的尾巴/最近 N 天之外的日子，
+    /// 不是漏掉的数）
     pub total: i64,
     /// 每项形如「N 年库X读不出来: 原因」；非空 ⇒ 上面的数只是下界
     pub unreadable: Vec<String>,
@@ -125,6 +141,13 @@ pub struct RangeRows {
 /// · 缺读原样交回，不折成 0。
 ///
 /// `limit = 0` 是"别截"。日期越界与跨度上限由调用方（宿主 API 那一层）先判。
+///
+/// `limit` 对三种形状的意思不同，这是**定死**的口径（插件文档里也这么写）：
+/// · 榜（key/app/device）：按次数/时长降序取前 `limit` 行；
+/// · 按日：取窗口里**最近**的 `limit` 天（标签仍升序）。旧写法与榜共用同一个"取前 N"，
+///   而按日那一侧是升序 —— 取到的正是**最旧**那一段（90 天窗口 + limit=30 给出 9 月），
+///   而 `total` 又是 90 天的和，读的人只会以为自己看的是最近一段；
+/// · 按小时：`limit` 不生效，恒交 24 格。0..23 是一圈，没有"最近的 N 个小时"这种东西。
 pub fn query_range(
     group: GroupBy,
     metric: Metric,
@@ -215,7 +238,12 @@ pub fn query_range(
                 .collect();
             rows.sort();
             out.total = rows.iter().map(|(_, v)| *v).sum();
-            out.rows = take(rows);
+            // 按日只留最近的 limit 天；按小时是一圈，恒交 24 格（见 take_recent 与函数头）
+            out.rows = if hourly {
+                rows
+            } else {
+                take_recent(rows, limit)
+            };
             out.unreadable = gaps.into_iter().map(|(_, s)| s).collect();
             // `label` 只用来保证三行读手各自的域名串没写岔（缺读那句话里带着它）
             debug_assert!(!label.is_empty());
