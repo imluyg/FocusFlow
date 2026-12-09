@@ -783,3 +783,50 @@ fn the_weekly_report_and_the_panel_count_goal_the_same_way() {
         }
     }
 }
+/// 搜索框「要不要回写」的判据：与控件里现有的字比较，只差首尾空白不算。
+///
+/// 这一句把缺陷的形状钉在名字上：光标放到中间打字、拖一下窗口边框，下一拍
+/// `place_clip_search_edit` 就会走到这里 —— 返回 false 才轮不到 `SetWindowTextW`。
+#[test]
+fn the_clip_search_write_only_happens_when_the_text_really_differs() {
+    assert!(!crate::app_clipboard::clip_search_needs_write(
+        "abc def", "abc def"
+    ));
+    assert!(
+        !crate::app_clipboard::clip_search_needs_write("abc def ", "abc def"),
+        "行尾那个空格是用户正在打的：回写会把它吃掉并把光标弹回 0"
+    );
+    assert!(!crate::app_clipboard::clip_search_needs_write(
+        "  abc", "abc"
+    ));
+    assert!(!crate::app_clipboard::clip_search_needs_write("", ""));
+    assert!(
+        crate::app_clipboard::clip_search_needs_write("abc", "abcd"),
+        "词真的变了才该同步"
+    );
+    assert!(crate::app_clipboard::clip_search_needs_write("", "abc"));
+}
+
+/// 接线守卫：缩放热路径上不许重写搜索框 —— 回写必须在 `clip_search_needs_write` 之后。
+#[test]
+fn resizing_never_rewrites_the_clip_search_text() {
+    let prod = crate::src_scan_util::prod_src();
+    let at = prod
+        .find("fn place_clip_search_edit(")
+        .expect("place_clip_search_edit 不见了");
+    let end = prod[at..]
+        .find("\n    pub(crate) fn ")
+        .map(|n| at + n)
+        .unwrap_or(prod.len());
+    let body = &prod[at..end];
+    let read = body
+        .find("read_hosted_edit_text")
+        .expect("不先读控件里的字，就没法判断要不要写");
+    let gate = body
+        .find("clip_search_needs_write(")
+        .expect("缩放时又无条件回写搜索框：光标会被弹回 0");
+    let write = body
+        .find("SetWindowTextW")
+        .expect("回写不见了（这一支只在文字真的该同步时走）");
+    assert!(read < gate && gate < write, "先读、再判、最后才写");
+}

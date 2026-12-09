@@ -208,6 +208,8 @@ fn clip_search_key_goes_to_page(id: usize, msg: u32, vk: usize) -> bool {
 const TIMER_EVENTS: usize = 1;
 /// EDIT 。
 const EM_SETSEL: u32 = 0x00B1;
+/// `EM_GETSEL`：取出选区（低 16 位是起点、高 16 位是终点）。
+const EM_GETSEL: u32 = 0x00B0;
 /// 统计周期。
 const PERIODS: [(i64, &str); 6] = [
     (-1, "今日"),

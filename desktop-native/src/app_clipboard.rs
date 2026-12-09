@@ -4,6 +4,16 @@
 //! 行内改名、搜索框的建/摆/藏/焦点/提交，以及这一页的键盘处理。
 use crate::*;
 
+/// 这次缩放要不要把筛选词重新写回搜索框。
+///
+/// 判据是**与控件里现有的字比较**（只差首尾空白不算：`EN_CHANGE` 存的是 trim 过的词）。
+/// 相等就一个字都不动 —— `SetWindowTextW` 会清选区、把光标打到 0，并同步投一次
+/// `EN_CHANGE`；而这一支挂在 `WM_SIZE` / `WM_EXITSIZEMOVE` 上，拖边框时每拍都会进来。
+/// 修前的写法没有这一问：光标放在中间打字、拖一下窗口，下一个字符就被插到最前面。
+pub(crate) fn clip_search_needs_write(cur: &str, filter: &str) -> bool {
+    cur.trim() != filter
+}
+
 impl App {
     /// 第 8 页的点击：搜索框 → 模式页签 → 工具钮 → 行。
     pub(crate) fn on_clip_click(&mut self, hwnd: HWND, w: f32, h: f32, x: f32, y: f32) {
@@ -343,9 +353,17 @@ impl App {
         if edit.0.is_null() {
             return;
         }
-        if self.clip_search_focused {
+        let current = read_hosted_edit_text(edit);
+        if self.clip_search_focused && clip_search_needs_write(&current, &self.clip_page.filter) {
+            // 真的需要同步才写：先记住选区，写完还原（WM_SETTEXT 会把光标复位到 0）。
+            let sel = unsafe { SendMessageW(edit, EM_GETSEL, Some(WPARAM(0)), Some(LPARAM(0))) }.0;
+            // 取不到选区时 EM_GETSEL 会回 -1：那种情况下按 0..0 还原，不猜
+            let sel = sel.max(0) as usize;
+            let start = sel & 0xFFFF;
+            let end = (sel >> 16) as isize;
             unsafe {
                 let _ = SetWindowTextW(edit, &HSTRING::from(self.clip_page.filter.clone()));
+                let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(end)));
             }
         }
         self.place_hosted_edit(hwnd, host, edit, lay.search, self.clip_search_focused);
