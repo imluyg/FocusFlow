@@ -255,6 +255,20 @@ pub fn day_key(ts_ms: i64) -> String {
         .unwrap_or_else(|| "1970-01-01".to_string())
 }
 
+/// 「最近 N 天（含今天）」窗口的起始日（`YYYY-MM-DD`）。
+///
+/// 不能写成 `now_ms - (N-1)*86_400_000` 再取本地日期：跨夏令时时同一段绝对毫秒对应的
+/// 本地日期会差一天（7 天窗口变成 6 或 8 个日期），而 `db::queries` 那一族的口径是
+/// `today - (n - 1)` 的**日历日**。这里按日期往回数，与时区规则无关。
+pub(crate) fn window_since_day(today: chrono::NaiveDate, days: i64) -> String {
+    let back = days.max(1) as u64 - 1;
+    today
+        .checked_sub_days(chrono::Days::new(back))
+        .unwrap_or(today)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
 // ---------------------------------------------------------------------------
 // 数据模型
 // ---------------------------------------------------------------------------
@@ -1081,14 +1095,13 @@ pub fn touch_snippet(id: i64) -> Result<(), String> {
 pub fn stats(window_days: i64) -> Result<ClipStats, String> {
     let window_days = window_days.clamp(1, 3650);
     let conn = open().map_err(|e| format!("打开剪贴板库失败：{e}"))?;
-    let now = now_ms();
-    let today = day_key(now);
+    let today_date = chrono::Local::now().date_naive();
+    let today = today_date.format("%Y-%m-%d").to_string();
     // "最近 N 天"是**日历日**，含今天：今天 + 往前 N-1 天。用 `- N` 会多算一天
-    // （7 天窗口变成 8 个日期），与 `db::queries` 那一族 `today - (n - 1)` 的口径对齐。
-    let since =
-        day_key(now.saturating_sub(window_days.saturating_sub(1).saturating_mul(86_400_000)));
-    let ledger_since =
-        day_key(now.saturating_sub(LEDGER_DAYS.saturating_sub(1).saturating_mul(86_400_000)));
+    // （7 天窗口变成 8 个日期），与 `db::queries` 那一族 `today - (n - 1)` 的口径对齐；
+    // 也不能拿固定 24h 的毫秒往回减 —— 跨夏令时会差一天（见 `window_since_day`）。
+    let since = window_since_day(today_date, window_days);
+    let ledger_since = window_since_day(today_date, LEDGER_DAYS);
     let today_count: i64 = conn
         .query_row(
             "SELECT COALESCE(SUM(count), 0) FROM clipboard_daily WHERE day=?1",

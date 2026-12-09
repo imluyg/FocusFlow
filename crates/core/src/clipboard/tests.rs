@@ -1240,3 +1240,28 @@ fn migration_adds_v12_columns_to_old_table() {
     // 再跑一遍：补列幂等，不该报 duplicate column。
     init_db().unwrap();
 }
+
+/// 「最近 N 天」必须按**日历日**往回数：拿固定 24h 的毫秒去减，跨夏令时会差一天。
+///
+/// 修前 `stats()` 算的是 `day_key(now_ms - (N-1)*86_400_000)`：在 DST 切换那一周，
+/// 7 天窗口会变成 6 个或 8 个日期 —— 而它旁边的注释正写着"与 db::queries 的
+/// today-(n-1) 口径对齐"。这条把口径钉在日期上，与机器时区无关。
+#[test]
+fn the_window_start_counts_calendar_days_not_24h_blocks() {
+    let d = |y: i32, m: u32, day: u32| chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap();
+    assert_eq!(
+        window_since_day(d(2026, 3, 9), 1),
+        "2026-03-09",
+        "N=1 就是今天"
+    );
+    assert_eq!(
+        window_since_day(d(2026, 3, 9), 7),
+        "2026-03-03",
+        "含今天共 7 天"
+    );
+    assert_eq!(window_since_day(d(2026, 1, 1), 7), "2025-12-26", "跨年");
+    assert_eq!(window_since_day(d(2028, 3, 1), 2), "2028-02-29", "闰日");
+    // 非法天数按 1 天算：不 panic、不越界（调用点已经夹过，这里再钉一层）
+    assert_eq!(window_since_day(d(2026, 3, 9), 0), "2026-03-09");
+    assert_eq!(window_since_day(d(2026, 3, 9), -5), "2026-03-09");
+}
