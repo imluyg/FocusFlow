@@ -62,8 +62,8 @@ fn the_hover_state_reaches_the_draw_and_is_reset_wherever_it_cannot_apply() {
     let to_draw = ["vs.", "chart_hover"].concat();
     assert_eq!(
         prod.matches(to_draw.as_str()).count(),
-        2,
-        "趋势与小时两处画图都读这个下标，少一处就是那张图接不上"
+        3,
+        "趋势 / 小时 / 日历三处画图都读这个下标，少一处就是那张图接不上"
     );
     assert_eq!(
         prod.matches(["self.chart_hover = idx"].concat().as_str())

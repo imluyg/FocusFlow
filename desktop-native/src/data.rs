@@ -415,6 +415,12 @@ pub struct Snapshot {
     pub daily: Vec<(String, i64)>,
     /// 当前周期内每小时的合计（今日 = 今天 24 小时）。
     pub hourly: Vec<i64>,
+    /// 近一年（`GOAL_LOOKBACK_DAYS` 那一段）的每日次数，升序、含今天：`(YYYY-MM-DD, 次数)`。
+    ///
+    /// 分析页「日历」那张图读的就是它。它**不跟随顶部周期**：一年就是一年 —— 所以
+    /// 不能借用 `daily`（那是图窗口，选「今日」时只有 1 天）。行来自给打卡条的那一趟
+    /// 宽段查询（`daily_counts_windows` 的第二个返回值），没为它多扫一遍库。
+    pub calendar: Vec<(String, i64)>,
     /// 星期分布（0=周一 … 6=周日），跟随周期窗口。
     pub weekday: [i64; 7],
     /// 每日目标与连续打卡。`None` = 这一轮没算出来（页面上要说明）。
@@ -495,6 +501,36 @@ pub fn rank_is_mouse(key: &str) -> bool {
 /// 所以闸只能住在这里。
 pub(crate) fn goal_reading_blocked(unreadable: &[String]) -> bool {
     !unreadable.is_empty()
+}
+
+/// 把今天还没落库的增量并进日历那一段的今天那一格。
+///
+/// 日历与打卡条同屏出现（分析页顶上那条目标条），而打卡条读的是「库值 + 未落库增量」
+/// （`stats::goal_status` 的第四个参数）。日历若只读库值，悬停今天那一格会念出一个
+/// 比同屏进度条小一截的数 —— 同一页两把尺子。
+///
+/// 三种边界都要有交代：最后一行就是今天（加）、还没到今天（补一行）、
+/// 最后一行比今天还新（时钟回拨之类，原样交回，不许把增量贴到别的日子上）。
+pub(crate) fn merge_pending_into_calendar(
+    mut rows: Vec<(String, i64)>,
+    today: &str,
+    pending: i64,
+) -> Vec<(String, i64)> {
+    if pending <= 0 {
+        return rows;
+    }
+    match rows.last_mut() {
+        Some(last) if last.0 == today => {
+            last.1 += pending;
+            rows
+        }
+        Some(last) if last.0.as_str() < today => {
+            rows.push((today.to_string(), pending));
+            rows
+        }
+        Some(_) => rows,
+        None => vec![(today.to_string(), pending)],
+    }
 }
 
 /// 「日均」这一格除过去的那个**分母**（屏上那半句要说清的正是它）。
@@ -736,6 +772,9 @@ pub fn load(period: i64) -> Snapshot {
     } else {
         Some(goal_status(goal_cfg, &goal_rows, &today_str, pending))
     };
+    // 日历与打卡条共用宽段那一趟查询。今天那一格并上未落库增量，否则同一页上
+    // 「打卡条说 20,050、悬停日历说 20,000」—— 同一页两把尺子（见 `merge_pending_into_calendar`）。
+    let calendar = merge_pending_into_calendar(goal_rows, &today_str, pending);
 
     // 采集开着时，今日直接用写线程缓存：它含未落库与在途增量，落库前后都不跳
     // （用「库值 + pending」会在 flush 取走批次、尚未提交的那一瞬读到 0）。
@@ -796,6 +835,7 @@ pub fn load(period: i64) -> Snapshot {
         device_total: device_read.total,
         daily,
         hourly: hours,
+        calendar,
         weekday,
         goal,
         settings: load_settings(),

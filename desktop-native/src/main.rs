@@ -1072,6 +1072,14 @@ mod gap_note_tests;
 #[path = "tests/chart_hover_tests.rs"]
 mod chart_hover_tests;
 
+/// 活跃日历那张图：一年每天一格的几何、命中与强度分档。
+///
+/// 与 `chart_hover_tests` 同一个理由：画与命中必须共用一份几何 —— 只断"能命中"的话，
+/// "整块网格随便取整"照样能蒙过去，所以反向腿（缝里、空格里、序列外）也在。
+#[cfg(test)]
+#[path = "tests/calendar_tests.rs"]
+mod calendar_tests;
+
 #[cfg(test)]
 #[path = "tests/snapshot_rate_tests.rs"]
 mod snapshot_rate_tests;

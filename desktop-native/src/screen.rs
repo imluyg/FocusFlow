@@ -572,11 +572,14 @@ pub(crate) fn nav_step(view: usize, dir: isize, show_board: bool) -> usize {
     views[(at + dir).rem_euclid(views.len() as isize) as usize]
 }
 
-/// 活跃分析页的子页签（趋势 / 小时 / 星期 / 热力）。
-pub(crate) const ATABS: [&str; 4] = ["趋势", "小时", "星期", "热力"];
+/// 活跃分析页的子页签（趋势 / 小时 / 星期 / 热力 / 日历）。
+///
+/// 「日历」数的是**近一年**、不跟随顶部周期（其余四张图都跟）：这一条由它自己标题
+/// 右边那半句说清，不靠用户猜。
+pub(crate) const ATABS: [&str; 5] = ["趋势", "小时", "星期", "热力", "日历"];
 
-pub(crate) fn atab_tabs() -> [D2D_RECT_F; 4] {
-    let mut out = [rect(0.0, 0.0, 0.0, 0.0); 4];
+pub(crate) fn atab_tabs() -> [D2D_RECT_F; 5] {
+    let mut out = [rect(0.0, 0.0, 0.0, 0.0); 5];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = rect(16.0 + i as f32 * 68.0, 258.0, 64.0, 24.0);
     }

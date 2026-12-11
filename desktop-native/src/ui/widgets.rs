@@ -426,3 +426,156 @@ pub(crate) fn draw_window_buttons(p: &P<'_>, w: f32, vs: ViewState) {
         }
     }
 }
+
+// ===== 活跃日历（分析页第五个子页签）=====
+//
+// 一年 365 天 × 一天的格子：横着一周一列、竖着一行一个工作日，与 GitHub 的贡献图
+// 同一个读法。它数的是**近一年**，不跟顶部那排周期药丸走 —— 所以标题旁边那半句必须
+// 自己说清窗口（见 `ui/views/analytics.rs` 的 `draw_calendar`），不然用户会以为
+// 切周期没生效。
+
+/// 一周七天的名字，下标 = `num_days_from_monday`（周一 = 0）。
+pub(crate) const WEEKDAY_CN: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+/// 今天在星期几（0 = 周一）。日历与悬停两边都要用它，读的是同一个本地时钟。
+pub(crate) fn local_weekday() -> usize {
+    chrono::Datelike::weekday(&chrono::Local::now()).num_days_from_monday() as usize
+}
+
+/// `YYYY-MM-DD` 是星期几（0 = 周一）；解析不了交回 `None`，不拿 0 顶替 ——
+/// 那会把"这一天读不出来"画成"它是周一"。
+pub(crate) fn calendar_weekday(date: &str) -> Option<usize> {
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .ok()
+        .map(|d| chrono::Datelike::weekday(&d).num_days_from_monday() as usize)
+}
+
+/// 日历第一格前面要留几个空格：这一段序列**结束在今天**，所以反推第一天的星期几。
+///
+/// 画与命中共用这一份：悬停命中按"格位"反推下标，第一格的对齐一改，两处必须一起动。
+pub(crate) fn calendar_first_offset(n: usize, today_weekday: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    (today_weekday + 7 - (n - 1) % 7) % 7
+}
+
+/// 日历下面那排月度柱至少要这么高才画：矮窗口下先撤柱子、保日历 —— 一列 13 根柱子
+/// 挤在 40 px 里读不出任何东西，而日历本身还有用。
+pub(crate) const CALENDAR_MONTH_MIN_H: f32 = 80.0;
+
+/// 日历网格的几何。**画与命中共用这一份**（与 `heat_geom` / `hourly_plot` 同一个做法）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CalendarGeom {
+    /// 第一格左上角 → 最后一格右下角。悬停只认这一块。
+    pub(crate) plot: D2D_RECT_F,
+    /// 一格画多大、相邻两格走多远（步距 = 边长 + 2 的缝）。
+    pub(crate) cell: f32,
+    pub(crate) step: f32,
+    /// 列数（一列 = 一周）。
+    pub(crate) cols: usize,
+    /// 第一格在星期几（0 = 周一）：第一列上面那几个空格。
+    pub(crate) offset: usize,
+}
+
+/// 日历那一块的格子大小：由卡片自己量出来，窗口拖窄/拖矮时跟着缩，
+/// 但一格不小于 3 px（再小就只剩一片糊）、不大于 24 px（一年也铺不满一张宽卡）。
+pub(crate) fn calendar_geom(card: D2D_RECT_F, n: usize, offset: usize) -> CalendarGeom {
+    // 左边留给「一/三/五/日」；上边留给**标题那一行 + 月份那一行**：
+    // 16（上内边距）+ 50 ⇒ 月份标签落在卡片顶边 +66 处，标题（14..34）与右上那句
+    // 副标题（16..34）都在它上面 —— 这两处贴太近会叠字，`TOP_H` 就是这条间距的唯一出处。
+    // 下边留给图例、年度小结与那排月度柱。这几条与 `draw_calendar` 里画标题/月份/
+    // 小结/柱子的 y 是同一套账：改一处要一起改。
+    const LABEL_W: f32 = 26.0;
+    const TOP_H: f32 = 50.0;
+    const FOOT_H: f32 = 64.0;
+    let pad = 16.0;
+    let n = n.max(1);
+    let cols = (offset + n).div_ceil(7).max(1);
+    let region_top = card.top + pad + TOP_H;
+    let region_h = ((card.bottom - pad) - region_top).max(0.0);
+    let avail_w = (card.right - card.left) - pad * 2.0 - LABEL_W;
+    // 高度这一头先把「图例 + 小结 + 最少能画的月度柱」扣掉：一年 53 列时瓶颈是宽度，
+    // 但矮窗口下这条上限才保得住柱子不被挤成 0 高。
+    //
+    // 两条**按剩余高度取撤**，不是恒扣：960×480 那一档内容区只有 172 高，恒扣 144 会把
+    // 日历压成一条点线（实测截图里就是一排看不清的小点）——没有地方的东西宁可不画。
+    let foot = if region_h >= 7.0 * 6.0 + FOOT_H {
+        FOOT_H
+    } else {
+        0.0
+    };
+    let month_min = if region_h - foot >= 7.0 * 6.0 + CALENDAR_MONTH_MIN_H {
+        CALENDAR_MONTH_MIN_H
+    } else {
+        0.0
+    };
+    let grid_max_h = ((region_h - foot - month_min).max(0.0) / 7.0).max(3.0);
+    let step = (avail_w / cols as f32).min(grid_max_h).clamp(3.0, 24.0);
+    let cell = (step - 2.0).max(2.0);
+    let x0 = card.left + pad + LABEL_W;
+    CalendarGeom {
+        plot: rect(x0, region_top, cols as f32 * step - 2.0, 7.0 * step - 2.0),
+        cell,
+        step,
+        cols,
+        offset,
+    }
+}
+
+/// 第 `idx` 天那一格的矩形。
+pub(crate) fn calendar_cell(g: &CalendarGeom, idx: usize) -> D2D_RECT_F {
+    let slot = g.offset + idx;
+    let (col, row) = (slot / 7, slot % 7);
+    rect(
+        g.plot.left + col as f32 * g.step,
+        g.plot.top + row as f32 * g.step,
+        g.cell,
+        g.cell,
+    )
+}
+
+/// 光标压着的是第几天：`None` = 没命中（在网格外、落在空格里，或那一格不属于这一段）。
+///
+/// 与 `slot_nearest` 同一条口径：**格里**才算命中，缝里不算 —— 反推下标时若不查格子，
+/// 两格之间那条 2 px 的缝会被并进左边那一格，"没命中"就再也测不出来。
+pub(crate) fn calendar_cell_at(g: &CalendarGeom, n: usize, x: f32, y: f32) -> Option<usize> {
+    if !hit(g.plot, x, y) {
+        return None;
+    }
+    let col = ((x - g.plot.left) / g.step).floor() as i64;
+    let row = ((y - g.plot.top) / g.step).floor() as i64;
+    if !(0..g.cols as i64).contains(&col) || !(0..7).contains(&row) {
+        return None;
+    }
+    // 格子内缘之外（步距里那 2 px 的缝）不算命中。
+    let cx = g.plot.left + col as f32 * g.step;
+    let cy = g.plot.top + row as f32 * g.step;
+    if x > cx + g.cell || y > cy + g.cell {
+        return None;
+    }
+    let idx = col * 7 + row - g.offset as i64;
+    if idx < 0 || idx >= n as i64 {
+        None
+    } else {
+        Some(idx as usize)
+    }
+}
+
+/// 强度分四档（0 = 这天没有记录）。阈值按"占最忙那天多少"取，
+/// 不按绝对次数：一年里 1 月 2 万的用户与一天 3 千的用户看到的深浅分布应当一样。
+pub(crate) fn calendar_level(count: i64, max: i64) -> u8 {
+    if count <= 0 || max <= 0 {
+        return 0;
+    }
+    let ratio = count as f32 / max as f32;
+    if ratio <= 0.25 {
+        1
+    } else if ratio <= 0.5 {
+        2
+    } else if ratio <= 0.75 {
+        3
+    } else {
+        4
+    }
+}

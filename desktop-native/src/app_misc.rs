@@ -66,6 +66,13 @@ impl App {
                         let n = self.snap.lock().map(|g| g.hourly.len()).unwrap_or(0);
                         slot_nearest(hourly_plot(card), n, HOURLY_GAP, x, y)
                     }
+                    // 日历：下标是「这一段序列里的第几天」，与趋势/小时那两个数组的下标
+                    // 不是一个东西 —— 画与命中都走 `calendar_geom` 那一份几何。
+                    4 => {
+                        let n = self.snap.lock().map(|g| g.calendar.len()).unwrap_or(0);
+                        let g = calendar_geom(card, n, calendar_first_offset(n, local_weekday()));
+                        calendar_cell_at(&g, n, x, y)
+                    }
                     // 星期那一屏不接悬停：那七根的数本来就在柱顶上。
                     _ => None,
                 };

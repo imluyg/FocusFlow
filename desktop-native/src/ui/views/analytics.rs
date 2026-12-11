@@ -3,14 +3,15 @@
 use crate::data::{self, Snapshot};
 use crate::ui::theme::with_alpha;
 use crate::ui::widgets::{
-    axis_top, gap_note, heat_geom, hourly_bar_slot, hourly_plot, line_grid_y, line_point_x,
-    line_point_y, line_tick_value, plot_height, plot_width, rect, share_text, thousands,
-    weekday_bar_height,
+    axis_top, bar_slot, calendar_cell, calendar_first_offset, calendar_geom, calendar_level,
+    calendar_weekday, gap_note, heat_geom, hourly_bar_slot, hourly_plot, line_grid_y, line_point_x,
+    line_point_y, line_tick_value, local_weekday, plot_height, plot_width, rect, share_text,
+    thousands, weekday_bar_height, CALENDAR_MONTH_MIN_H, WEEKDAY_CN,
 };
 use crate::{
-    analytics_content, atab_tabs, chart_card, chart_tip, goal_dot_states, goal_strip_rect,
-    heat_keys, line_plot, period_text, Ctl, ViewState, ATABS, P, R_CARD, R_CONTROL, R_MICRO,
-    WEEKDAY_VALUE_HEADROOM,
+    analytics_content, atab_tabs, chart_card, chart_tip, chart_tip_w, goal_dot_states,
+    goal_strip_rect, heat_keys, line_plot, period_text, Ctl, ViewState, ATABS, P, R_CARD,
+    R_CONTROL, R_MICRO, WEEKDAY_VALUE_HEADROOM,
 };
 use focusflow_core::db::queries;
 use std::collections::HashMap;
@@ -56,8 +57,13 @@ pub(crate) fn draw_analytics(p: &P<'_>, w: f32, h: f32, snap: &Snapshot, vs: Vie
             // 是装饰，不是读数。
             draw_weekday(p, card, snap);
         }
-        _ => {
+        // 热力板读的是「键位」，日历读的是「日期」：两张图的悬停下标各走各的字段，
+        // 所以这里按子页签分开派发，别合并成一个兜底分支。
+        3 => {
             draw_heat(p, card, snap, vs.heat_hover);
+        }
+        _ => {
+            draw_calendar(p, card, snap, vs.chart_hover);
         }
     }
     let _ = m;
@@ -551,6 +557,403 @@ pub(crate) fn draw_goal_strip(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
             R_MICRO,
             if *dmet { &p.br.success } else { &p.br.grid },
             None,
+        );
+    }
+}
+
+/// 活跃日历：近一年每天一格，深浅按当天次数占「最忙那天」的比例分四档。
+///
+/// 这一屏**不跟随顶部周期**（它数的就是近一年），标题右边那半句自己说窗口；
+/// 数据来自 `Snapshot::calendar` —— 给打卡条的那一趟宽段查询，没为它多扫一遍库。
+/// 所以它与打卡条共用同一道读数闸：宽段有年份没读上来时 `snap.goal` 是 `None`，
+/// 这里必须点名「空格只是没读到」，不许把读不来画成「那天没活跃」。
+pub(crate) fn draw_calendar(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
+    p.card(r, R_CARD);
+    p.text(
+        "活跃日历",
+        rect(r.left + 16.0, r.top + 14.0, 160.0, 20.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    let note_w = ((r.right - r.left) - 200.0).max(80.0);
+    p.text(
+        &p.clip(
+            "近一年 · 每格一天（不跟随上方周期）",
+            &p.fmt.caption_right,
+            note_w,
+        ),
+        rect(r.right - 16.0 - note_w, r.top + 16.0, note_w, 18.0),
+        &p.fmt.caption_right,
+        &p.br.muted,
+    );
+
+    if snap.calendar.is_empty() {
+        p.text(
+            "暂无数据",
+            rect(r.left + 16.0, r.top + 54.0, 200.0, 20.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+        return;
+    }
+    if snap.goal.is_none() {
+        // 与打卡条同一道闸（`data::goal_reading_blocked`）：宽段有年份没读上来时，
+        // 空格只是「没读到」，不许画成「那天没活跃」。
+        p.text(
+            "这一年的每日序列这一轮没读全 —— 浅色与空格只是没读到的那几天",
+            // 高 14 而不是 16：下沿正好停在月份标签那一行之上（卡片顶 +48），
+            // 矮窗口里这两句本来就要挤在一起。
+            rect(r.left + 16.0, r.top + 34.0, (r.right - r.left) - 32.0, 14.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    let n = snap.calendar.len();
+    let g = calendar_geom(r, n, calendar_first_offset(n, local_weekday()));
+    let max = snap
+        .calendar
+        .iter()
+        .map(|(_, c)| *c)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+
+    // 0 档画网格底色（「这天没记录」），1..4 档按强度叠主色。四档的 alpha 与图例那一排
+    // 共用下面这张表 —— 图例里深一格、格子里浅一格就是两把尺子。
+    const LEVEL_ALPHA: [f32; 5] = [0.0, 0.28, 0.50, 0.72, 1.0];
+    for (i, (_, count)) in snap.calendar.iter().enumerate() {
+        let cell = calendar_cell(&g, i);
+        let lvl = calendar_level(*count, max) as usize;
+        if lvl == 0 {
+            p.round(cell, R_MICRO, &p.br.grid, None);
+        } else if let Some(b) = p.brush(with_alpha(p.pal.accent, LEVEL_ALPHA[lvl])) {
+            p.round(cell, R_MICRO, &b, None);
+        }
+    }
+    // 今天那一格固定描一圈：一年的格子长得都一样，不标一下很难找到「我在哪」。
+    // 这一圈与悬停那一圈分两个颜色 —— 两者可能同时落在同一格上。
+    p.outline(calendar_cell(&g, n - 1), R_MICRO, &p.br.fg, 1.0);
+    if let Some(i) = hover {
+        // 悬停只描一圈、不重填：重填会把那一格的颜色改掉，读起来像「这天特别多」。
+        p.outline(calendar_cell(&g, i), R_MICRO, &p.br.accent, 1.5);
+    }
+
+    // 月份标签：每月第一格所在的那一列上标一次；两枚靠太近（< 3 列）就不标，
+    // 否则窄窗口下「5 月」「6 月」会叠成一团。格子太小（< 6 px）时整排撤掉。
+    if g.cell >= 6.0 {
+        let mut last_col: Option<usize> = None;
+        let mut last_month = 0u32;
+        for col in 0..g.cols {
+            // 这一列里第一个"属于这段序列"的日子：第一列前面那几个空格要跳过。
+            let first_idx = (col * 7).saturating_sub(g.offset);
+            if first_idx >= n {
+                break;
+            }
+            let Ok(d) = chrono::NaiveDate::parse_from_str(&snap.calendar[first_idx].0, "%Y-%m-%d")
+            else {
+                continue;
+            };
+            let m = chrono::Datelike::month(&d);
+            if m == last_month {
+                continue;
+            }
+            last_month = m;
+            if let Some(prev) = last_col {
+                if col - prev < 3 {
+                    continue;
+                }
+            }
+            last_col = Some(col);
+            // 最右那一列贴着卡片边：标签要从右往左收，不然会画出卡片。
+            let x = (g.plot.left + col as f32 * g.step).min(r.right - 16.0 - 46.0);
+            p.text(
+                &format!("{m}月"),
+                rect(x, g.plot.top - 18.0, 44.0, 16.0),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+    }
+
+    // 星期标签只标一/三/五/日四行：七行全标，在 10 px 高的格子上会挤成一列糊字。
+    if g.cell >= 9.0 {
+        for (row, label) in [(0usize, "一"), (2, "三"), (4, "五"), (6, "日")] {
+            p.text(
+                label,
+                rect(
+                    g.plot.left - 16.0,
+                    g.plot.top + row as f32 * g.step + (g.cell - 12.0) / 2.0,
+                    14.0,
+                    14.0,
+                ),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+    }
+
+    // 图例：少 ■■■■ 多。矮窗口下没有位置就整条撤掉（画到卡片外比不画更糟）。
+    let legend_y = g.plot.bottom + 10.0;
+    if legend_y + 14.0 <= r.bottom - 10.0 {
+        p.text(
+            "少",
+            rect(g.plot.left - 20.0, legend_y, 16.0, 14.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+        for (lvl, alpha) in LEVEL_ALPHA.iter().enumerate().skip(1) {
+            let sw = rect(
+                g.plot.left + (lvl - 1) as f32 * 14.0,
+                legend_y + 1.0,
+                10.0,
+                10.0,
+            );
+            if let Some(b) = p.brush(with_alpha(p.pal.accent, *alpha)) {
+                p.round(sw, R_MICRO, &b, None);
+            }
+        }
+        p.text(
+            "多",
+            rect(g.plot.left + 4.0 * 14.0 + 2.0, legend_y, 16.0, 14.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    // 年度小结：这一年里的四个数。没有这一行，这张卡下半截就是一大片空白 ——
+    // 而「活了几天 / 达标几天 / 最长连了几天」正是日历读完之后紧接着要问的三个问题。
+    let sum_y = legend_y + 26.0;
+    if sum_y + 20.0 <= r.bottom - 10.0 {
+        let active_days = snap.calendar.iter().filter(|(_, c)| *c > 0).count();
+        let total: i64 = snap.calendar.iter().map(|(_, c)| *c).sum();
+        let avg = total / n.max(1) as i64;
+        let line = match snap.goal.as_ref() {
+            Some(g0) => {
+                let goal = g0.goal.max(1);
+                let met_days = snap.calendar.iter().filter(|(_, c)| *c >= goal).count();
+                // 序列是逐日连续的（core 的宽段查询会把没有记录的那天补成 0），
+                // 所以在这一串下标上数连击与在日历上数连击是同一件事。
+                let mut run = 0i64;
+                let mut best = 0i64;
+                for (_, c) in snap.calendar.iter() {
+                    if *c >= goal {
+                        run += 1;
+                        best = best.max(run);
+                    } else {
+                        run = 0;
+                    }
+                }
+                format!(
+                    "活跃 {active_days} 天 · 达标 {met_days} 天 · 最长连续 {best} 天 · 日均 {} 次",
+                    thousands(avg.max(0) as u64)
+                )
+            }
+            // 目标读不出来时前三个数照给、后两个不念：那一句「达标 0 天」会把
+            // 「没读到目标」说成「一天都没达标」。
+            None => format!(
+                "活跃 {active_days} 天 · 日均 {} 次（目标这一轮没读出来，达标与连续先不念）",
+                thousands(avg.max(0) as u64)
+            ),
+        };
+        p.text(
+            &p.clip(&line, &p.fmt.caption, (r.right - r.left) - 32.0),
+            rect(r.left + 16.0, sum_y, (r.right - r.left) - 32.0, 18.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    // 趋势那一行：近 30 天与前 30 天比。日历回答「哪天练了」，这一句回答「最近是
+    // 在往上走还是往下走」—— 一年图上看不出这一点，而它才是读完日历之后的问题。
+    let trend_y = sum_y + 18.0;
+    if trend_y + 18.0 <= r.bottom - 10.0 {
+        p.text(
+            &p.clip(
+                &period_delta_text(&snap.calendar, 30),
+                &p.fmt.caption,
+                (r.right - r.left) - 32.0,
+            ),
+            rect(r.left + 16.0, trend_y, (r.right - r.left) - 32.0, 18.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    // 月度柱：日历读的是「哪几天练了」，这一排读的是「这个月一共多少」——
+    // 一张卡里两个粒度，正好把卡片剩下的高度用掉（不然大窗口下一整片空白）。
+    let chart_top = trend_y + 30.0;
+    let chart_h = ((r.bottom - 16.0) - chart_top).min(200.0);
+    if chart_h >= CALENDAR_MONTH_MIN_H {
+        let chart = rect(r.left + 16.0, chart_top, (r.right - r.left) - 32.0, chart_h);
+        draw_month_bars(p, chart, &month_buckets(&snap.calendar));
+    }
+
+    if let Some(i) = hover {
+        if let Some((date, count)) = snap.calendar.get(i) {
+            let cell = calendar_cell(&g, i);
+            let wd = calendar_weekday(date).map(|d| WEEKDAY_CN[d]).unwrap_or("—");
+            // 宽度单独给：这条读数要一次放下「日期 + 星期几点 + 千分位次数」，
+            // 150 那一档会把日期夹成「2026-…」，恰好把读了哪一天吃掉。
+            chart_tip_w(
+                p,
+                r,
+                Vector2 {
+                    X: cell.right,
+                    Y: cell.top,
+                },
+                &format!("{date} · {wd} · {} 次", thousands((*count).max(0) as u64)),
+                210.0,
+            );
+        }
+    }
+}
+
+/// 近 `days` 天合计与前 `days` 天合计：`(近段, 前段)`。
+///
+/// 序列是逐日连续的（宽段查询补零），所以按**行数**切而不是按日期比较：两端若各按
+/// 字符串切，跨度不足时会把同一批天数数进两段。
+pub(crate) fn period_delta(rows: &[(String, i64)], days: usize) -> (i64, i64) {
+    let n = rows.len();
+    let recent: i64 = rows[n.saturating_sub(days)..].iter().map(|(_, c)| *c).sum();
+    let prior_end = n.saturating_sub(days);
+    let prior_start = prior_end.saturating_sub(days);
+    let prior: i64 = rows[prior_start..prior_end].iter().map(|(_, c)| *c).sum();
+    (recent, prior)
+}
+
+/// 涨跌百分比：`(近段 - 前段) / 前段`。
+///
+/// 单开一条而不是在句子里直接写算式：`share_base_tests` 钉着「占比」的算式全仓只许
+/// 出现一次（在 `share_text` 里）—— 那是**占比**，这里是**涨跌**，两者分母不是一回事。
+/// 混在一次乘法除法写法里，那条守卫会把它们当成同一件事，而读代码的人也会。
+fn change_pct(recent: i64, prior: i64) -> f64 {
+    if prior <= 0 {
+        return 0.0;
+    }
+    let ratio = recent as f64 / prior as f64;
+    (ratio - 1.0) * 100.0
+}
+
+/// 日历底下那句趋势：近 30 天与前 30 天比。
+///
+/// 前一段是 0 时**不许**印「+100%」：那一段没有记录（换了电脑、库刚建）与"真的一次没按"
+/// 在屏幕上不该得出同一个结论 —— 后者是数据，前者是没有数据。
+pub(crate) fn period_delta_text(rows: &[(String, i64)], days: usize) -> String {
+    let n = rows.len();
+    if n < days * 2 || days == 0 {
+        return format!("近 {days} 天的对比还凑不齐两段（库里只有 {n} 天）");
+    }
+    let (recent, prior) = period_delta(rows, days);
+    if prior <= 0 {
+        return format!(
+            "近 {days} 天 {} 次 · 前 {days} 天没有记录，算不出涨跌",
+            thousands(recent.max(0) as u64)
+        );
+    }
+    let pct = change_pct(recent, prior);
+    if pct.abs() < 0.5 {
+        return format!(
+            "近 {days} 天 {} 次 · 与前 {days} 天持平",
+            thousands(recent.max(0) as u64)
+        );
+    }
+    let arrow = if pct > 0.0 { "↑" } else { "↓" };
+    format!(
+        "近 {days} 天 {} 次 · 较前 {days} 天 {arrow} {:.0}%",
+        thousands(recent.max(0) as u64),
+        pct.abs()
+    )
+}
+
+/// 把逐日序列按自然月合计：`[(YYYY-MM, 次数)]`，升序。
+///
+/// 序列本身是连续的（core 的宽段查询把没有记录的那天补成 0），所以这里只在**月份变**时
+/// 起一格 —— 用 `date[..7]` 当分组键，不做日期换算，也就不会在月末/年界上错一格。
+fn month_buckets(rows: &[(String, i64)]) -> Vec<(String, i64)> {
+    let mut out: Vec<(String, i64)> = Vec::new();
+    for (date, count) in rows {
+        // `get(..7)` 而不是 `&date[..7]`：库里那一列被写坏成多字节文本时，按字节切会在
+        // 非字符边界上 panic —— release 版 `panic = "abort"`，一次坏数据就让程序消失。
+        let Some(key) = date.get(..7) else {
+            continue;
+        };
+        match out.last_mut() {
+            Some(last) if last.0.as_str() == key => last.1 += *count,
+            _ => out.push((key.to_string(), *count)),
+        }
+    }
+    out
+}
+
+/// 日历下面那一排月度柱：每月一根，最后一根是「本月至今」。
+///
+/// 与小时/星期那两张图同一套画法（`bar_slot`，柱顶念数值、柱底念标签），不接悬停：
+/// 每根柱的数已经印在柱顶，压上去再读一遍是装饰。
+fn draw_month_bars(p: &P<'_>, r: D2D_RECT_F, buckets: &[(String, i64)]) {
+    p.text(
+        "每月合计",
+        rect(r.left, r.top, 160.0, 18.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    p.text(
+        &p.clip(
+            &format!("近 {} 个月 · 次数", buckets.len()),
+            &p.fmt.caption_right,
+            200.0,
+        ),
+        rect(r.right - 200.0, r.top + 2.0, 200.0, 16.0),
+        &p.fmt.caption_right,
+        &p.br.muted,
+    );
+    // 上边 28：柱顶那个数字与标题同一档字，24 时最高那根的读数会贴在标题下面。
+    let plot = rect(
+        r.left,
+        r.top + 28.0,
+        r.right - r.left,
+        (r.bottom - r.top) - 28.0 - 18.0,
+    );
+    if buckets.is_empty() || plot_height(plot) <= 0.0 {
+        return;
+    }
+    let max = buckets.iter().map(|(_, v)| *v).max().unwrap_or(0).max(1);
+    let n = buckets.len();
+    p.line(
+        plot.left,
+        plot.bottom,
+        plot.right,
+        plot.bottom,
+        &p.br.grid,
+        1.0,
+    );
+    for (i, (key, value)) in buckets.iter().enumerate() {
+        let (x, bw) = bar_slot(plot, n, i, 10.0);
+        let h = plot_height(plot) * (*value as f32 / max as f32);
+        // 最后一根是「本月至今」——一个月还没过完，拿它跟整月比大小是必然偏小；
+        // 单独给一个颜色，读者才知道那一根不该按同一条线读。
+        let color = if i + 1 == n {
+            with_alpha(p.pal.success, 0.85)
+        } else {
+            with_alpha(p.pal.accent, 0.85)
+        };
+        if *value > 0 {
+            if let Some(b) = p.brush(color) {
+                p.round(rect(x, plot.bottom - h, bw, h), R_MICRO, &b, None);
+            }
+        }
+        p.text(
+            &p.clip(&thousands((*value).max(0) as u64), &p.fmt.center_small, bw),
+            rect(x, (plot.bottom - h - 16.0).max(plot.top), bw, 14.0),
+            &p.fmt.center_small,
+            &p.br.muted,
+        );
+        let month: u32 = key.get(5..7).and_then(|s| s.parse().ok()).unwrap_or(0);
+        p.text(
+            &format!("{month}月"),
+            rect(x, plot.bottom + 2.0, bw, 14.0),
+            &p.fmt.center_small,
+            &p.br.muted,
         );
     }
 }

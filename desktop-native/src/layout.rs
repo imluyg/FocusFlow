@@ -133,6 +133,11 @@ pub(crate) fn uninstall_line(
                 path.display()
             ),
             StateAfter::NeverExisted => format!("已卸载 {}（它没有留下设置目录）", done.stem),
+            StateAfter::Unreadable { path, why } => format!(
+                "已卸载 {}（包已删除）；设置目录问不出来（{}：{why}）—— 这次没敢说它没有",
+                done.stem,
+                path.display()
+            ),
         },
     }
 }
@@ -417,7 +422,14 @@ pub(crate) fn line_plot(card: D2D_RECT_F) -> D2D_RECT_F {
 /// 图上那枚读数小条：贴着命中的那个点或那根柱的顶画，出界就往里收。
 /// 三张图共用这一个画法，免得长出"趋势有、小时没有"这种半边货。
 pub(crate) fn chart_tip(p: &P<'_>, card: D2D_RECT_F, at: Vector2, text: &str) {
-    let w = (150.0f32).min((card.right - card.left) - 16.0).max(60.0);
+    chart_tip_w(p, card, at, text, 150.0);
+}
+
+/// 同 [`chart_tip`]，但气泡宽度由调用方给：日历那条读数要一次放下「日期 + 星期几 +
+/// 千分位次数」（`2026-11-20 · 周五 · 12,345 次`），150 那一档会把日期夹成「2026-…」，
+/// 恰好把"读了哪一天"这个答案吃掉。
+pub(crate) fn chart_tip_w(p: &P<'_>, card: D2D_RECT_F, at: Vector2, text: &str, want: f32) {
+    let w = want.min((card.right - card.left) - 16.0).max(60.0);
     let lo = card.left + 8.0;
     let x = (at.X + 10.0).clamp(lo, (card.right - w - 8.0).max(lo));
     let y = (at.Y - 26.0).clamp(card.top + 4.0, (card.bottom - 20.0).max(card.top + 4.0));
