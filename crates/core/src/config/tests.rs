@@ -393,6 +393,67 @@ fn a_config_that_cannot_be_read_leaves_a_notice_the_screen_can_read() {
     );
 }
 
+/// 配置文件这一刻打不开时，不许当成「还没有配置」。
+///
+/// 这一支要留下 `.corrupt-` 的保留机会与 `corrupt_note()`（唯一能上屏那句）；
+/// 折成"没有配置"就只剩"本进程跑默认值"——默认里 `[app_stats] exclude` 是空，
+/// 隐私保险丝一个会话内失效。夹具用别的程序独占打开（share=0）；真正的 stat 失败
+/// 走同一个分支，源码形状由 `the_config_loader_does_not_ask_exists` 钉住。
+#[test]
+#[cfg(windows)]
+fn a_config_whose_presence_cannot_be_told_is_not_read_as_no_config_yet() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _lock = crate::paths::test_app_dir_lock();
+    let app = crate::paths::test_app_dir("cfg_presence_unknown");
+    let path = app.path().join("config.ini");
+    std::fs::write(&path, "[app_stats]\nexclude = secret.exe\n").unwrap();
+    // 别的程序握着它（share=0）：`File::open` 报 os error 32，取不到句柄。
+    // 「问不出来」不是「还没有配置」——旧写法 `path.exists()` 在这一刻回 true，
+    // 但 `File::open` 失败；而我们要钉的是"没有 `.corrupt-` 保留与那句能上屏的话"。
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("先占住这份配置");
+    let cfg = FocusFlowConfig::load(&path).unwrap();
+    let note = cfg
+        .corrupt_note()
+        .expect("问不出来不等于「还没有配置」：这一轮降级必须有能上屏的一句话");
+    assert!(note.contains("默认值"), "要说清本次按什么跑: {note}");
+    drop(held);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .contains("secret.exe"),
+        "被占住的那一份不该被默认值盖掉"
+    );
+}
+
+/// 加载那一步不许再问 `path.exists()`。
+///
+/// `exists()` 把 stat 的任何一次失败折成"没有"，于是整段读取被跳过、本进程跑默认值，
+/// 而 `.corrupt-` 保留与 `corrupt_note()` 这两件"为什么降级"的交代也一起不发生。
+/// 判据是源码形状：这一支必须走三态尺子 `probe_open`。
+#[test]
+fn the_config_loader_does_not_ask_exists() {
+    let src = include_str!("mod.rs").replace("\r\n", "\n");
+    let at = src.find("pub fn load(").expect("load 不见了");
+    let end = src[at..]
+        .find("\n    /// 保存当前配置到文件")
+        .map(|n| at + n)
+        .unwrap_or(src.len());
+    let body = &src[at..end];
+    assert!(
+        !body.contains(".exists()"),
+        "load 又折回 exists()：stat 一失败就会把「问不出来」念成「还没有配置」"
+    );
+    assert!(
+        body.contains("probe_open("),
+        "「有没有配置文件」这一问要走三态尺子"
+    );
+}
+
 /// `.bak` 这个名字被**目录**占住时，这份原貌其实没留下来 —— 必须出声。
 ///
 /// 旧写法是 `if bak.exists() { return }` 再 `fs::write`：那条路上"名字被占着"与
@@ -1298,8 +1359,8 @@ fn load_routes_the_note_through_the_actual_read_outcome() {
         ),
         ("read_ok = true;", "读成功那一臂没把结局记下来"),
         (
-            "let file_exists = path.exists();",
-            "没文件那一支的来源被绕开了",
+            "let mut file_exists = match crate::data_location::probe_open(&path)",
+            "没文件那一支的来源被绕开了（「在不在」必须问成三态，不许折回 exists()）",
         ),
     ] {
         if !prod.contains(needle) {

@@ -191,7 +191,7 @@ pub struct Installed {
     pub problems: usize,
 }
 
-/// 卸载之后那一格数据的下场。**三档分开**：`None` 一种写法会把"从来没存过"念成
+/// 卸载之后那一格数据的下场。**每一档各说各的**：`None` 一种写法会把"从来没存过"念成
 /// "刚刚删掉了"，而那两句对用户意味着完全不同的事。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateAfter {
@@ -206,6 +206,11 @@ pub enum StateAfter {
     /// **不能折成 `Err`**：包在那之前已经删掉了，报"卸载失败"会让用户以为插件还在，
     /// 而再点一次只会得到"不是通过安装进来的包"。这是第四种结局，不是第三种的一个坏版本。
     PurgeFailed { path: PathBuf, why: String },
+    /// 设置目录**在不在都问不出来**（stat 自己失败：盘没挂上、被占用、ACL）。
+    ///
+    /// 与 [`Self::NeverExisted`] 分开说：那一档是"确认没有"，这一档是"这一次没问到"。
+    /// 折成"没留过设置"等于告诉用户那份设置已经不存在，而它可能好好的。
+    Unreadable { path: PathBuf, why: String },
 }
 
 /// 卸载的结论：包删没删、数据去了哪一档。
@@ -392,11 +397,23 @@ pub fn uninstall(stem: &str, purge_state: bool) -> Result<Uninstalled, String> {
         return Err(format!("{stem:?} 不能当插件标识"));
     }
     let target = paths::plugins_user_dir().join(format!("{stem}.zip"));
-    if !target.is_file() {
-        return Err(format!(
-            "{} 不在了：它不是通过安装进来的包（单文件插件请自己从插件目录移走）",
-            target.display()
-        ));
+    // 这一问走三态尺子（与安装前那三道同一个判据）：`is_file()` 把 stat 的任何失败都
+    // 折成"没有"，于是包明明装着，用户拿到的却是一句「它不是通过安装进来的包」——
+    // 而且卸载被拒绝，连重试都没有入口。
+    match crate::data_location::probe_open(&target) {
+        Presence::No => {
+            return Err(format!(
+                "{} 不在了：它不是通过安装进来的包（单文件插件请自己从插件目录移走）",
+                target.display()
+            ));
+        }
+        Presence::Unreadable(why) => {
+            return Err(format!(
+                "{} 这一刻问不出来，这次没有卸载（它可能还装着）：{why}",
+                target.display()
+            ));
+        }
+        Presence::Yes => {}
     }
     std::fs::remove_file(&target).map_err(|e| {
         format!(
@@ -406,27 +423,26 @@ pub fn uninstall(stem: &str, purge_state: bool) -> Result<Uninstalled, String> {
     })?;
 
     let state = paths::plugin_state_path(stem);
-    let state_after = if state.exists() {
-        if purge_state {
-            match std::fs::remove_dir_all(&state) {
-                Ok(()) => {
-                    // 内存里那一格也要摘掉：退出前那一问会把有内容的台账落盘，而这一格刚被删掉，
-                    // 留下来就会把 `state/` 目录又写回来（`discard` 不落盘）。
-                    crate::plugins::plugin_health::discard(stem);
-                    StateAfter::Purged
-                }
-                // 包已经删掉了：这里只能把"设置没删干净"当成第四种结局交回去。报 Err 会让
-                // 调用方把"插件已经不在了"念成"卸载失败"，再点一次还只会说"不是安装进来的包"。
-                Err(e) => StateAfter::PurgeFailed {
-                    path: state.clone(),
-                    why: e.to_string(),
-                },
+    let state_after = match crate::data_location::probe_open(&state) {
+        // 确认没有：这才是"从来没写过状态文件"
+        Presence::No => StateAfter::NeverExisted,
+        // 问不出来：既不能说"没留过"，也不能说"删干净了"
+        Presence::Unreadable(why) => StateAfter::Unreadable { path: state, why },
+        Presence::Yes if purge_state => match std::fs::remove_dir_all(&state) {
+            Ok(()) => {
+                // 内存里那一格也要摘掉：退出前那一问会把有内容的台账落盘，而这一格刚被删掉，
+                // 留下来就会把 `state/` 目录又写回来（`discard` 不落盘）。
+                crate::plugins::plugin_health::discard(stem);
+                StateAfter::Purged
             }
-        } else {
-            StateAfter::Kept(state)
-        }
-    } else {
-        StateAfter::NeverExisted
+            // 包已经删掉了：这里只能把"设置没删干净"当成一种结局交回去。报 Err 会让
+            // 调用方把"插件已经不在了"念成"卸载失败"，再点一次还只会说"不是安装进来的包"。
+            Err(e) => StateAfter::PurgeFailed {
+                path: state.clone(),
+                why: e.to_string(),
+            },
+        },
+        Presence::Yes => StateAfter::Kept(state),
     };
     Ok(Uninstalled {
         stem: stem.to_string(),

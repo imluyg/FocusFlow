@@ -219,6 +219,13 @@ fn run(args: &[String]) -> i32 {
                         focusflow_core::plugins::install::StateAfter::NeverExisted => {
                             println!("它没有留下设置目录")
                         }
+                        focusflow_core::plugins::install::StateAfter::Unreadable { path, why } => {
+                            println!(
+                                "它的设置目录问不出来（{}：{why}）—— 包已删掉，设置多半还在原处，\
+                                 这次没敢说它没有",
+                                path.display()
+                            )
+                        }
                     }
                     // 卸载的那一份若正开着，下一次扫描/重启才会从清单里消失。
                     println!("重启程序（或回插件页刷新）之后清单里才不再有它");

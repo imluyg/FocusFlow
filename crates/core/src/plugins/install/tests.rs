@@ -272,6 +272,70 @@ fn uninstall_keeps_state_unless_purged() {
     );
 }
 
+/// 包这一刻打不开时，回执要点名"问不出来"，而且不许删掉它。
+///
+/// 这一问走三态尺子（`probe_open`）：`is_file()` 把 stat 的失败折成"没有"，
+/// 报出去的不是「它不是通过安装进来的包」就是「删不掉」，都不是"问不出来"。
+/// 夹具用别的程序独占打开（share=0）：`File::open` 报 os error 32 —— 正是
+/// 「在、却问不出来」那一臂；真正的 stat 失败（junction/ACL）走同一个分支。
+#[test]
+#[cfg(windows)]
+fn uninstall_refuses_to_claim_a_package_is_missing_when_the_question_cannot_be_answered() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _lock = guard();
+    let app = paths::test_app_dir("install_uninstall_unreadable_zip");
+    let _ = app;
+    std::fs::create_dir_all(paths::plugins_user_dir()).unwrap();
+    let target = paths::plugins_user_dir().join("ghost.zip");
+    std::fs::write(&target, b"fake package").unwrap();
+    // 别的程序握着它（share=0）：`File::open` 报 os error 32，而 `Path::is_file()`
+    // 照样说"在"。这里要的是"问不出来"那一臂，不是"没有"。
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&target)
+        .expect("先占住这份包");
+    let err = uninstall("ghost", false).expect_err("问不出来时不许当成「不存在」");
+    assert!(err.contains("问不出来"), "要点名是'问不出来': {err}");
+    assert!(
+        !err.contains("不是通过安装进来的包"),
+        "压根不知道它装没装，就不许念成没装: {err}"
+    );
+    drop(held);
+    assert!(target.is_file(), "被拒的那一次不许删掉这份包");
+}
+
+/// 设置目录问不出来时，回执不许写「它没有留下设置目录」。
+///
+/// 那一句是"确认没有"的专用说法；stat 自己失败时它可能好好的。两种结局在
+/// `StateAfter` 里必须分开，否则用户会以为设置已经不存在了。
+#[test]
+fn uninstall_reports_an_unreadable_state_dir_instead_of_never_existed() {
+    let _lock = guard();
+    let app = paths::test_app_dir("install_uninstall_unreadable_state");
+    let src = app.path().join("incoming");
+    let zip = write_package(
+        &src,
+        "ghost_state",
+        "PLUGIN_NAME = \"要留设置的\"\nfunction get_view() return { widgets = {} } end\n",
+    );
+    install(&zip).unwrap();
+    let state = paths::plugin_state_path("ghost_state");
+    // 装包会写下 meta.json，所以这一格先是真的在；清掉之后再用 junction 顶替，
+    // 让它"在"这件事也问不出来。
+    let _ = std::fs::remove_dir_all(&state);
+    if !paths::test_self_loop_junction(&state) {
+        eprintln!("这台机器建不出自指 junction ⇒ 这一条没测过，只是跳过了");
+        return;
+    }
+    let done = uninstall("ghost_state", false).expect("包本身是好的，卸载该成功");
+    match done.state {
+        StateAfter::Unreadable { path, .. } => assert_eq!(path, state),
+        other => panic!("问不出来的设置目录不许念成「没留过」或「还在」: {other:?}"),
+    }
+}
+
 /// 换包失败时，旧包与旧记录都必须原样留下。
 #[cfg(windows)]
 #[test]
@@ -471,12 +535,12 @@ fn install_preconditions_use_the_tri_state_ruler() {
     );
     assert_eq!(
         prod.matches("probe_open(").count(),
-        3,
-        "内置、同名单文件、旧包这三道「在不在」都要走 probe_open"
+        5,
+        "安装前三道 + 卸载那两道（包、设置目录）都要走 probe_open"
     );
     assert_eq!(
         prod.matches("Presence::Unreadable").count(),
-        3,
-        "三处都要把「问不出来」原样交出去，而不是按没有处理"
+        5,
+        "五处都要把「问不出来」原样交出去，而不是按没有处理"
     );
 }

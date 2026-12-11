@@ -41,6 +41,34 @@ pub(crate) fn collect_dir_entries<T>(
     (out, unreadable, first_err)
 }
 
+/// 一次 `metadata` 的三态结局（判据部分，便于用合成错误钉）。
+///
+/// `is_dir()` / `is_file()` 只答得了两件：是 / 不是。stat 自己失败时它们都回 false，
+/// 于是"问不出来"被折成"没有/不是"，而备份回执照样念「完成」。三态分开之后，
+/// 问不出来的那一格进 `gaps`（那会让 `Done::is_complete` 为假）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EntryState {
+    Dir,
+    File,
+    /// 在，但既不是目录也不是普通文件（重解析点、设备…）：安静跳过
+    Other,
+    /// 确认没有（只有 `NotFound` 算）
+    Absent,
+    /// stat 自己失败：既不是"在"也不是"没有"
+    Unreadable(String),
+}
+
+/// 判据本体：`Ok` 交回类型、`NotFound` 交回 `Absent`、其余交回 `Unreadable`。
+pub(crate) fn entry_state(stat: std::io::Result<std::fs::Metadata>) -> EntryState {
+    match stat {
+        Ok(m) if m.is_dir() => EntryState::Dir,
+        Ok(m) if m.is_file() => EntryState::File,
+        Ok(_) => EntryState::Other,
+        Err(e) if crate::data_location::is_confirmed_absent(&e) => EntryState::Absent,
+        Err(e) => EntryState::Unreadable(e.to_string()),
+    }
+}
+
 /// 启动自愈/轮转那边的一句话：条目列不出来时点名目录、条数与后果，别静默跳过。
 ///
 /// 与 [`report_entry_gaps`] 的区别只在去向：那边要交回给备份回执，这里只留日志
@@ -198,8 +226,19 @@ pub(crate) fn plugin_state_backup_files() -> (Vec<(String, String, std::path::Pa
     let mut out = Vec::new();
     for entry in entries {
         let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
+        // 三态：只有"确认不是目录"（同名普通文件等）才安静跳过。`is_dir()` 把 stat 的
+        // 任何失败都折成"不是目录"，于是这一格到底有没有状态数据没人知道 —— 整轮备份
+        // 却会在回执上念「完成」，那个插件的运行时数据一个字都没进包。
+        match entry_state(std::fs::metadata(&dir)) {
+            EntryState::Dir => {}
+            EntryState::Absent | EntryState::File | EntryState::Other => continue,
+            EntryState::Unreadable(why) => {
+                gaps.push(format!(
+                    "插件状态目录里的 {} 问不出来（{why}）—— 这一份没进本次备份",
+                    dir.display()
+                ));
+                continue;
+            }
         }
         let stem = match dir.file_name().and_then(|n| n.to_str()) {
             Some(s) => s.to_string(),
@@ -228,8 +267,21 @@ pub(crate) fn plugin_state_backup_files() -> (Vec<(String, String, std::path::Pa
         }
         for file in files {
             let path = file.path();
-            if !path.is_file() || path.extension().map(|e| e != "json").unwrap_or(true) {
+            // 扩展名先判（不碰磁盘）；是 .json 才问"在不在"，而这一问同样三态：
+            // stat 失败不是"没有这个文件"，它只是"这一次没问到"。
+            if path.extension().map(|e| e != "json").unwrap_or(true) {
                 continue;
+            }
+            match entry_state(std::fs::metadata(&path)) {
+                EntryState::File => {}
+                EntryState::Absent | EntryState::Dir | EntryState::Other => continue,
+                EntryState::Unreadable(why) => {
+                    gaps.push(format!(
+                        "插件 {stem} 的状态文件 {} 问不出来（{why}）—— 这一份没进本次备份",
+                        path.display()
+                    ));
+                    continue;
+                }
             }
             let field = path
                 .file_stem()

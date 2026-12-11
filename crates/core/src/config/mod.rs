@@ -687,7 +687,20 @@ impl FocusFlowConfig {
         let defaults = default_config();
         let mut values = defaults.clone();
 
-        let file_exists = path.exists();
+        // 「在不在」问成三态：`Path::exists()` 把 stat 的任何一次失败都折成「没有」，
+        // 于是下面整段读取被跳过 —— 本进程跑默认值（`[app_stats] exclude` 隐私保险丝
+        // 变空、热键与剪贴板上限全回默认），而 `.corrupt-` 保留与 `corrupt_note()` 这两件
+        // 「本次为什么降级」的交代也一起不发生。只有 `NotFound` 才是"还没有配置"。
+        let mut file_exists = match crate::data_location::probe_open(&path) {
+            crate::db::connection::Presence::No => false,
+            crate::db::connection::Presence::Yes => true,
+            crate::db::connection::Presence::Unreadable(why) => {
+                // 问不出来 ⇒ 当成"在、但读失败"，走下面那支（它会试着把原文件改名保留）；
+                // 真读得到就照常读，读不到才轮到降级那句说话。
+                tracing::error!("配置文件这一刻问不出来（{why}），本次按「在、但读不出来」处理");
+                true
+            }
+        };
         let mut read_ok = false;
         let mut corrupt_note: Option<String> = None;
         if file_exists {
@@ -697,6 +710,11 @@ impl FocusFlowConfig {
                     for (section, keys) in parse_ini(&text) {
                         values.entry(section).or_default().extend(keys);
                     }
+                }
+                // 刚才问得到、这一刻读不到：期间被删掉了（presence 之后、读取之前）。
+                // 那不是"读坏了"，按"还没有配置"办，别报一句不属于本次的降级。
+                Err(e) if crate::data_location::is_confirmed_absent(&e) => {
+                    file_exists = false;
                 }
                 Err(e) => {
                     // 文件存在但读取失败（编码损坏/被占用）：先把原文件改名备份，

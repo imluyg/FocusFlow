@@ -304,6 +304,19 @@ fn the_install_and_uninstall_lines_name_the_outcome() {
         partial.contains("设置目录删不干净") && partial.contains("还留在原处"),
         "没删干净的那一半也要说：{partial}"
     );
+    // 第五种：问不出来。既不许念成"没留过"，也不许念成"删干净了"。
+    let unknown = uninstall_line(Ok(gone(StateAfter::Unreadable {
+        path: PathBuf::from("/s/demo"),
+        why: "拒绝访问".to_string(),
+    })));
+    assert!(
+        unknown.contains("问不出来") && unknown.contains("包已删除"),
+        "包确实删了，设置那一格只该说「问不出来」：{unknown}"
+    );
+    assert!(
+        !unknown.contains("没有留下设置") && !unknown.contains("都删了"),
+        "问不出来不是「没有」也不是「删掉了」：{unknown}"
+    );
     assert!(uninstall_line(Err("不在".into())).contains("卸载失败"));
 }
 

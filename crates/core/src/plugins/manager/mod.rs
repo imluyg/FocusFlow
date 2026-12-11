@@ -647,9 +647,22 @@ fn migrate_legacy_plugins(legacy_dir: &Path, user_dir: &Path) -> MigrationReport
             continue;
         }
         let dst = user_dir.join(path.file_name().unwrap_or_default());
-        if dst.exists() {
-            report.conflicts.push(stem);
-            continue;
+        // 「目标那一份在不在」也要三态：`dst.exists()` 把 stat 的任何失败折成"没有"，
+        // 而下一句 `std::fs::copy` 是**覆盖写** —— 用户已经在新目录放好的同名文件
+        // 会被旧目录那份顶掉，正好违背本函数头上那条「同名不覆盖：数据目录那一份赢」。
+        match crate::data_location::probe_open(&dst) {
+            crate::db::connection::Presence::Yes => {
+                report.conflicts.push(stem);
+                continue;
+            }
+            crate::db::connection::Presence::No => {}
+            crate::db::connection::Presence::Unreadable(why) => {
+                report.failed.push((
+                    stem,
+                    format!("{} 问不出来，这一份没搬：{why}", dst.display()),
+                ));
+                continue;
+            }
         }
         // 目标目录还没建（全新安装、或上一轮没走到这里）：建不出来的原因交给下面的 copy 报，
         // 不在这里单独分一支 —— 那一支的结局同样是"没搬动，只记 error"。

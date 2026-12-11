@@ -371,6 +371,56 @@ fn a_migration_copy_failure_is_logged_and_does_not_block_startup() {
     );
 }
 
+/// 数据目录那一格问不出来时，不许照旧 `fs::copy` 把用户那份盖掉。
+///
+/// 文档写的是「同名不覆盖：数据目录那一份赢」。这一问现在走三态尺子：`dst.exists()`
+/// 只答"在/不在"，而"这一刻打不开"必须走"不搬、并记一条原因"，不能落到复制那一步
+/// —— 复制是覆盖写。夹具用别的程序独占打开（share=0）；真正的 stat 失败走同一分支。
+#[test]
+#[cfg(windows)]
+fn a_target_whose_presence_cannot_be_told_is_never_overwritten() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _lock = paths::test_app_dir_lock();
+    let tmp = paths::test_app_dir("legacy_target_unreadable");
+    let legacy = tmp.path().join("plugins");
+    let user = tmp.path().join("data").join("plugins");
+    write_lua(&legacy, "mytool", "PLUGIN_NAME = \"旧目录那份\"\n");
+    std::fs::create_dir_all(&user).unwrap();
+    let dst = user.join("mytool.lua");
+    let mine = "PLUGIN_NAME = \"用户自己那份\"\n";
+    std::fs::write(&dst, mine).unwrap();
+    // 别的程序握着目标那一份（share=0）：`probe_open` 交回 Unreadable，
+    // 而旧写法 `dst.exists()` 此刻**为真**、照样跳过；真正危险的是"属性问不出"
+    // 那一档——这里用"打不开"把同一臂走满。
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&dst)
+        .expect("先占住数据目录那一份");
+    let report = migrate_legacy_plugins(&legacy, &user);
+    assert!(
+        report.copied.is_empty(),
+        "目标问不出来时不许声称搬成功了: {report:?}"
+    );
+    assert_eq!(
+        report.failed.iter().map(|(s, _)| s).collect::<Vec<_>>(),
+        vec!["mytool"],
+        "这一格该落 failed（不搬、带原因），不是 conflicts 也不是 copied"
+    );
+    assert!(
+        report.failed[0].1.contains("问不出来"),
+        "原因要点名是'问不出来': {:?}",
+        report.failed[0].1
+    );
+    drop(held);
+    assert_eq!(
+        std::fs::read_to_string(&dst).unwrap(),
+        mine,
+        "数据目录那一份被旧目录顶掉了 —— 12.2 说的是以数据目录为准"
+    );
+}
+
 /// `[plugins] legacy_layout = true`：只扫旧目录，忽略新布局，也不做迁移。
 ///
 /// 这条开关存在的意义是"线上新布局出问题时用户能自己退回去"，所以退回的必须是

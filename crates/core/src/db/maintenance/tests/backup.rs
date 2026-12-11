@@ -1690,6 +1690,66 @@ fn the_builtin_plugin_scripts_are_not_backed_up() {
     );
 }
 
+/// 插件状态目录里有一格问不出来时，整轮备份不许念「完成」。
+///
+/// 夹具：`plugins/state/broken` 做成自指 junction（metadata 报 os error 1921）。
+/// 旧写法 `if !dir.is_dir() { continue }` 把它静默跳过、`gaps` 仍为空 ⇒
+/// `Done::is_complete` 照样为真，回执写「备份完成」，而那个插件的运行时数据
+/// 一个字都没进包。
+#[test]
+fn an_unreadable_plugin_state_entry_makes_the_backup_incomplete() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("state_entry_unreadable");
+    let root = crate::paths::plugins_state_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let broken = root.join("broken");
+    if !crate::paths::test_self_loop_junction(&broken) {
+        eprintln!("这台机器建不出自指 junction ⇒ 这一条没测过，只是跳过了");
+        return;
+    }
+    let (found, gaps) = plugin_state_backup_files();
+    assert!(
+        found.is_empty(),
+        "那一格既然读不出来，就不该交出一份半截清单: {found:?}"
+    );
+    assert!(
+        !gaps.is_empty(),
+        "问不出来必须进 gaps，否则备份会念「完成」: {gaps:?}"
+    );
+    assert!(
+        gaps.iter().any(|g| g.contains("问不出来")),
+        "那句话要点名是'问不出来'而不是'没有': {gaps:?}"
+    );
+}
+
+/// 条目判据：stat 失败既不是"没有"，也不是"不是文件"。
+///
+/// 这一条用合成错误钉判据本体（`is_dir()` / `is_file()` 会把它折成 false 的那一臂）；
+/// 端到端那一条在 `an_unreadable_plugin_state_entry_makes_the_backup_incomplete`。
+#[test]
+fn an_unreadable_entry_is_not_folded_into_absent_or_not_a_file() {
+    use crate::db::maintenance::backup_aux::{entry_state, EntryState};
+
+    assert_eq!(entry_state(std::fs::metadata(".")), EntryState::Dir);
+    assert_eq!(
+        entry_state(std::fs::metadata(std::env::current_exe().unwrap())),
+        EntryState::File
+    );
+    assert_eq!(
+        entry_state(Err(std::io::Error::from(std::io::ErrorKind::NotFound))),
+        EntryState::Absent
+    );
+    assert!(
+        matches!(
+            entry_state(Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            ))),
+            EntryState::Unreadable(_)
+        ),
+        "问不出来不许折成 Absent / Other"
+    );
+}
+
 /// 分组解析与轮转：每个插件的每个字段各留最近 N 份，名字认不出的那份不参与。
 #[test]
 fn state_snapshots_rotate_per_plugin_and_field() {

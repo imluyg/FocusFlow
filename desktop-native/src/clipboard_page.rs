@@ -166,12 +166,14 @@ pub fn kind_badge(kind: ClipKind) -> &'static str {
     }
 }
 
-/// 行内那句话：文件条目把"有几个已经失效"写在后面。失效数由调用方只对**要画出来的**
-/// 行现问（`ClipPage::missing_files_for`），不在建行时对 500 条记录逐条 stat。
+/// 行内那句话：文件条目把"有几个现在拿不到"写在后面。`missing_files` = 已确认没有 +
+/// 这一刻问不出来（两档在**行内计数**里合成一个数；回执里必须分开说，见
+/// `clipboard::file_paste_message`）。计数只对**要画出来的**行现问
+/// （`ClipPage::missing_files_for`），不在建行时对 500 条记录逐条 stat。
 pub fn row_preview(row: &Row, missing_files: usize) -> String {
     let text = preview_text(&row.content);
     if row.kind == ClipKind::File && missing_files > 0 {
-        format!("{text}（{missing_files} 个已失效）")
+        format!("{text}（{missing_files} 个不可用）")
     } else {
         text
     }
@@ -313,7 +315,7 @@ impl ClipPage {
         if let Some(n) = self.missing.borrow().get(&row.id).copied() {
             return (n, false);
         }
-        let n = clipboard::split_alive_paths(&row.file_paths).1.len();
+        let n = clipboard::split_paths(&row.file_paths).gone_len();
         self.missing.borrow_mut().insert(row.id, n);
         (n, true)
     }
@@ -711,7 +713,7 @@ mod tests {
     fn kind_labels_and_missing_file_note() {
         let mut row = test_row(1, "2 个文件：a.txt, b.txt");
         row.kind = ClipKind::File;
-        assert_eq!(row_preview(&row, 1), "2 个文件：a.txt, b.txt（1 个已失效）");
+        assert_eq!(row_preview(&row, 1), "2 个文件：a.txt, b.txt（1 个不可用）");
         assert_eq!(row_preview(&row, 0), "2 个文件：a.txt, b.txt");
         assert_eq!(kind_badge(ClipKind::Image), "图");
         assert_eq!(kind_badge(ClipKind::File), "件");

@@ -1302,18 +1302,98 @@ pub fn parse_hdrop(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// 文件条目里"还在的 / 已经没了的"。只问磁盘，不碰库。
-pub fn split_alive_paths(paths: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut alive = Vec::new();
-    let mut gone = Vec::new();
+/// 一个路径「在不在」的三态。
+///
+/// `Path::exists()` 只答得了两件（在 / 没有）：`metadata` 的任何一次失败都被它折成
+/// 「没有」，于是网络盘掉线、杀软首扫、ACL 拒绝这些「这一刻问不出来」，在回执里就
+/// 变成了「文件已失效」。判据与 `data_location::is_confirmed_absent` 同一把尺子：
+/// 只有 `NotFound` 才算确认没有。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathState {
+    /// stat 说在
+    Alive,
+    /// stat 说确认没有（只有 `NotFound` 算）
+    Absent,
+    /// stat 本身失败了：既不是「在」也不是「没有」
+    Unreadable,
+}
+
+/// 判据部分（不经系统调用就能钉）：`Ok` = 在、`NotFound` = 确认没有、其余 = 问不出来。
+pub(crate) fn classify_path(stat: std::io::Result<std::fs::Metadata>) -> PathState {
+    match stat {
+        Ok(_) => PathState::Alive,
+        Err(e) if crate::data_location::is_confirmed_absent(&e) => PathState::Absent,
+        Err(_) => PathState::Unreadable,
+    }
+}
+
+/// 一条文件记录里那串路径按三态分好的组。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathSplit {
+    /// 问到了、可以拿去写 CF_HDROP 的
+    pub alive: Vec<String>,
+    /// 确认已经不存在的
+    pub absent: Vec<String>,
+    /// 这一刻问不出来的（不是「没有」）
+    pub unreadable: Vec<String>,
+}
+
+impl PathSplit {
+    /// 「这条粘不全」的那个数：已确认不存在 + 问不出来。
+    ///
+    /// 行内提示把它合成一个数（见 `desktop-native` 的 `missing_files`），但回执不能
+    /// 把两件事说成一件 —— 那是 `file_paste_message` 的活。
+    pub fn gone_len(&self) -> usize {
+        self.absent.len() + self.unreadable.len()
+    }
+}
+
+/// 文件条目里的路径分三组，只问磁盘、不碰库。
+pub fn split_paths(paths: &[String]) -> PathSplit {
+    let mut out = PathSplit::default();
     for p in paths {
-        if std::path::Path::new(p).exists() {
-            alive.push(p.clone());
-        } else {
-            gone.push(p.clone());
+        match classify_path(std::fs::metadata(p)) {
+            PathState::Alive => out.alive.push(p.clone()),
+            PathState::Absent => out.absent.push(p.clone()),
+            PathState::Unreadable => out.unreadable.push(p.clone()),
         }
     }
-    (alive, gone)
+    out
+}
+
+/// 一条文件记录复制回剪贴板时那句话。
+///
+/// 三件事必须分开说：复制成功的、确认没了的、这一刻问不出来的。后两者都念成
+/// 「已失效」就是「读不出来被念成没有」—— 用户看到「文件没了」，而它可能只是盘没挂上。
+pub(crate) fn file_paste_message(copied: usize, absent: usize, unreadable: usize) -> String {
+    if copied == 0 {
+        let mut parts: Vec<String> = Vec::new();
+        if absent > 0 {
+            parts.push(format!("{absent} 个文件已不存在"));
+        }
+        if unreadable > 0 {
+            parts.push(format!(
+                "{unreadable} 个路径问不出来（盘没挂上、被占用或没有权限）"
+            ));
+        }
+        // 两种都是 0 只可能来自空清单（调用方在碰剪贴板之前就拒绝了），兜一句不撒谎的话
+        if parts.is_empty() {
+            return "没有可复制的路径".to_string();
+        }
+        return format!("{}，已把路径作为文本复制", parts.join("、"));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if absent > 0 {
+        parts.push(format!("{absent} 个已不存在"));
+    }
+    if unreadable > 0 {
+        parts.push(format!("{unreadable} 个路径问不出来"));
+    }
+    if parts.is_empty() {
+        format!("已复制 {copied} 个文件")
+    } else {
+        format!("已复制 {copied} 个文件（{}，未复制）", parts.join("、"))
+    }
 }
 
 /// 把一条历史复制回剪贴板。弹窗与管理页共用，行为差异只在这里分。
@@ -1362,25 +1442,24 @@ pub fn copy_parts(
             if file_paths.is_empty() {
                 return Err("这条文件记录里没有路径（记录可能已损坏），没有写入剪贴板".to_string());
             }
-            let (alive, gone) = split_alive_paths(file_paths);
-            if alive.is_empty() {
-                // 文件都不在了：写回路径文本仍比"什么也没发生"有用，但必须说清是文本。
+            let split = split_paths(file_paths);
+            if split.alive.is_empty() {
+                // 一个都问不到：写回路径文本仍比"什么也没发生"有用，但必须说清是文本，
+                // 而且不能把「问不出来」念成「没了」（见 `file_paste_message`）。
                 let text = file_paths.join("\r\n");
                 win::write_text(&text)?;
-                return Ok(format!(
-                    "{} 个文件都已不存在，已把路径作为文本复制",
-                    file_paths.len()
+                return Ok(file_paste_message(
+                    0,
+                    split.absent.len(),
+                    split.unreadable.len(),
                 ));
             }
-            let n = win::write_files(&alive)?;
-            if gone.is_empty() {
-                Ok(format!("已复制 {n} 个文件"))
-            } else {
-                Ok(format!(
-                    "已复制 {n} 个文件（{} 个路径已失效，跳过）",
-                    gone.len()
-                ))
-            }
+            let n = win::write_files(&split.alive)?;
+            Ok(file_paste_message(
+                n,
+                split.absent.len(),
+                split.unreadable.len(),
+            ))
         }
     }
 }

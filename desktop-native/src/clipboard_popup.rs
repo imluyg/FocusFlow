@@ -375,7 +375,7 @@ impl State {
         };
         for row in rows.iter_mut().skip(first).take(visible) {
             if row.kind == ClipKind::File && row.missing_files.is_none() {
-                row.missing_files = Some(clipboard::split_alive_paths(&row.file_paths).1.len());
+                row.missing_files = Some(clipboard::split_paths(&row.file_paths).gone_len());
             }
         }
     }
@@ -556,7 +556,7 @@ fn row_label(row: &Row) -> String {
         ClipKind::Text => text,
         ClipKind::Image => format!("［图］{text}"),
         ClipKind::File if row.missing_files.unwrap_or(0) > 0 => {
-            format!("［件·{} 个失效］{text}", row.missing_files.unwrap_or(0))
+            format!("［件·{} 个不可用］{text}", row.missing_files.unwrap_or(0))
         }
         ClipKind::File => format!("［件］{text}"),
     }
@@ -1298,7 +1298,7 @@ mod tests {
     fn missing_files_warning_stays_at_the_front() {
         // 窄弹窗里右端的省略号会吃掉行尾；失效标记必须排在最前面才看得见。
         let label = row_label(&label_row(ClipKind::File, 1));
-        assert!(label.starts_with("［件·1 个失效］"), "实际是 {label}");
+        assert!(label.starts_with("［件·1 个不可用］"), "实际是 {label}");
         assert_eq!(
             row_label(&label_row(ClipKind::File, 0)),
             "［件］1 个文件：a.txt"

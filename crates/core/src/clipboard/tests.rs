@@ -1004,9 +1004,60 @@ fn files_row_shows_label_and_copy_round_trips_paths() {
     assert_eq!(item.file_paths.len(), 2);
     assert_eq!(item.content, "2 个文件：gone-a.txt, gone-b.txt");
     // 两个路径都不存在：复制应退成文本（这里只验证退路被选中，不碰真实剪贴板）。
-    let (alive, gone) = split_alive_paths(&item.file_paths);
-    assert!(alive.is_empty());
-    assert_eq!(gone.len(), 2);
+    let split = split_paths(&item.file_paths);
+    assert!(split.alive.is_empty());
+    assert_eq!(split.absent.len(), 2, "确认没有的只有这两条");
+    assert!(split.unreadable.is_empty(), "C:\\ 下不存在 ≠ 问不出来");
+}
+
+/// 三态判据：`Ok` 是在、`NotFound` 是确认没有、其余错误是「问不出来」。
+///
+/// 这条钉的是本仓那一族缺陷的根：`Path::exists()` 把后两种合成一种。
+#[test]
+fn a_stat_failure_is_not_reported_as_a_vanished_file() {
+    let present = std::fs::metadata(std::env::current_exe().unwrap());
+    assert_eq!(classify_path(present), PathState::Alive);
+    assert_eq!(
+        classify_path(Err(std::io::Error::from(std::io::ErrorKind::NotFound))),
+        PathState::Absent
+    );
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::Other,
+    ] {
+        assert_eq!(
+            classify_path(Err(std::io::Error::from(kind))),
+            PathState::Unreadable,
+            "{kind:?} 不是「没有」：折成 Absent 就是念假话"
+        );
+    }
+}
+
+/// 回执要把「确认没了」与「问不出来」分开说。
+#[test]
+fn the_file_copy_message_separates_missing_from_unreadable() {
+    assert_eq!(file_paste_message(2, 0, 0), "已复制 2 个文件");
+    assert_eq!(
+        file_paste_message(0, 2, 0),
+        "2 个文件已不存在，已把路径作为文本复制"
+    );
+    let unreadable_only = file_paste_message(0, 0, 2);
+    assert!(unreadable_only.contains("问不出来"), "{unreadable_only}");
+    assert!(
+        !unreadable_only.contains("不存在"),
+        "问不出来不许念成不存在: {unreadable_only}"
+    );
+    let mixed = file_paste_message(0, 1, 2);
+    assert!(
+        mixed.contains("1 个文件已不存在") && mixed.contains("2 个路径问不出来"),
+        "{mixed}"
+    );
+    let partial = file_paste_message(3, 1, 1);
+    assert!(partial.contains("已复制 3 个文件"), "{partial}");
+    assert!(
+        partial.contains("1 个已不存在") && partial.contains("1 个路径问不出来"),
+        "{partial}"
+    );
 }
 
 #[test]
