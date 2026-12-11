@@ -78,7 +78,6 @@ use ui::widgets::*;
 use ui::wndproc::{pin_proc, wndproc};
 
 use focusflow_core::db::queries;
-use focusflow_core::db::queries::DeviceDetail;
 use focusflow_core::plugins::manager::PluginManager;
 use focusflow_core::window_state::MainWindowState;
 // 导出的三条规则各只有一份：CSV 字段转义（core 那份带 Excel 公式注入的前缀防护）、HTML
@@ -579,8 +578,8 @@ struct App {
     /// 快照代数：`refresh_now` 每落一次新快照就 +1；后台载入的结果带来的是载入前的代数，
     /// 对不上就整份作废（同一周期内的新旧覆盖也能挡住）。
     snap_gen: Arc<AtomicU64>,
-    /// 设备详情弹窗（None = 没开）。打开时是模态：点击/滚动都被它接走。
-    detail: Option<DeviceDetail>,
+    /// 详情弹窗（None = 没开）。设备详情与应用详情共用这一个模态位（见 `DetailView`）。
+    detail: Option<DetailView>,
     /// 热力页上光标下的键（`heat_keys()` 的下标）。
     heat_hover: Option<usize>,
     /// 分析页趋势/小时图上光标下的那一格（下标跟着子页签换序列）。
@@ -1300,6 +1299,11 @@ mod src_scan_util;
 #[cfg(test)]
 #[path = "tests/detail_layout_tests.rs"]
 mod detail_layout_tests;
+
+/// 应用详情弹窗：与设备详情共用模态位，但有自己的几何、自己的时长写法与接线。
+#[cfg(test)]
+#[path = "tests/app_detail_tests.rs"]
+mod app_detail_tests;
 
 #[cfg(test)]
 #[path = "tests/single_instance_tests.rs"]

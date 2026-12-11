@@ -15,8 +15,10 @@ use rusqlite::Connection;
 use crate::db::connection;
 use crate::paths;
 
+mod app_detail;
 mod device_detail;
 
+pub use app_detail::{get_app_detail, AppDetail};
 pub use device_detail::{get_device_detail, DeviceDetail};
 
 // 年度库的发现/缓存/可读性判断在 `years.rs`。

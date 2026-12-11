@@ -1,0 +1,148 @@
+use super::*;
+
+fn app() -> focusflow_core::db::AppDetail {
+    focusflow_core::db::AppDetail {
+        name: "编辑器".to_string(),
+        today: 600,
+        week: 1800,
+        month: 4800,
+        all: 9000,
+        period: 7,
+        period_seconds: 1800,
+        period_total: 3600,
+        rank: 2,
+        app_count: 5,
+        active_days: 4,
+        avg_per_active_day: 2250.0,
+        first_date: "2026-01-02".to_string(),
+        last_date: "2026-03-04".to_string(),
+        trend: vec![("2026-03-04".to_string(), 600); 30],
+        unreadable: Vec::new(),
+    }
+}
+
+/// 时长写法与应用排行/KPI 同一把尺子：这条一改，同一个 5400 秒会在两屏上是两种写法。
+#[test]
+fn app_duration_uses_the_same_ruler_as_the_boards() {
+    assert_eq!(app_duration(0), "0m");
+    assert_eq!(app_duration(30), "<1m", "不足一分钟不许念成 0");
+    assert_eq!(app_duration(90), "1m");
+    assert_eq!(app_duration(5400), "1.5h");
+    assert_eq!(app_duration(-5), "0m", "坏值不许印出负时长");
+}
+
+/// 应用详情那份几何：比设备详情矮（没有键名明细表）、始终在窗口里，矮屏按 h-40 收。
+#[test]
+fn the_app_modal_is_smaller_and_stays_inside_the_window() {
+    let (d, c) = app_detail_rects(1200.0, 860.0);
+    assert!(d.left >= 0.0 && d.top >= 0.0 && d.right <= 1200.0 && d.bottom <= 860.0);
+    assert!((d.bottom - d.top - 470.0).abs() < 0.01, "默认高度 470");
+    assert!(
+        c.left >= d.left && c.right <= d.right && c.top >= d.top && c.bottom <= d.bottom,
+        "关闭按钮要在对话框里"
+    );
+    let (dd, _) = detail_rects(1200.0, 860.0);
+    assert!(
+        d.bottom - d.top < dd.bottom - dd.top,
+        "应用详情没有键名明细表，必须比设备详情矮"
+    );
+    let (tiny, tc) = app_detail_rects(1000.0, 300.0);
+    assert!(
+        (tiny.bottom - tiny.top - 260.0).abs() < 0.01,
+        "矮屏按 h-40 收"
+    );
+    assert!(tc.bottom <= tiny.bottom, "收矮之后关闭按钮不许掉出去");
+    assert!(tiny.left >= 0.0 && tiny.right <= 1000.0);
+}
+
+/// 模态位里那一页自己决定用哪份矩形：点击命中与画图都从 `DetailView::rects` 拿，
+/// 两页各写一套就会"画在 A、点在 B"。
+#[test]
+fn the_modal_rects_follow_the_page_it_holds() {
+    let view = DetailView::App(app());
+    let (d, c) = view.rects(1200.0, 860.0);
+    let (want, want_close) = app_detail_rects(1200.0, 860.0);
+    assert_eq!(
+        (d.left, d.top, d.right, d.bottom),
+        (want.left, want.top, want.right, want.bottom)
+    );
+    assert_eq!(
+        (c.left, c.top, c.right, c.bottom),
+        (
+            want_close.left,
+            want_close.top,
+            want_close.right,
+            want_close.bottom
+        )
+    );
+}
+
+/// 接线：应用榜点行开应用详情、设备榜点行开设备详情；改名/还原那两颗按钮只属于设备页。
+#[test]
+fn clicking_an_app_row_opens_the_app_modal() {
+    let prod = crate::src_scan_util::prod_src();
+    assert!(
+        prod.contains("V_APPS => self.open_app_detail(hwnd, idx),"),
+        "应用页那一条没接上（点行只会选中）"
+    );
+    assert!(
+        prod.contains("V_DEVICES => self.open_detail(hwnd, idx),"),
+        "设备页那一条被改坏了"
+    );
+    assert!(
+        prod.contains("if self.view == V_DEVICES {"),
+        "改名/还原按钮必须只在设备页接：应用页同一块矩形是「占比」列"
+    );
+    assert!(
+        prod.contains("self.detail = Some(DetailView::App("),
+        "应用详情没有进那个共用的模态位"
+    );
+    assert!(
+        prod.contains("DetailView::App(a) => draw_app_detail(p, w, h, a)"),
+        "模态最后那一步没给应用详情分派画法"
+    );
+    assert!(
+        prod.contains("let (dialog, close) = d.rects(w, h);"),
+        "点击命中又自己挑了一套矩形（必须走 `DetailView::rects`）"
+    );
+}
+
+/// 应用详情只说它有数的东西：没有键名明细表，口径那半句必须点明与「活跃时长」同源。
+#[test]
+fn the_app_modal_only_promises_numbers_it_read() {
+    let sub = app_detail_sub();
+    assert!(
+        sub.contains("活跃时长"),
+        "口径要指到用户能对照的那一格: {sub}"
+    );
+    assert!(sub.contains("60 秒"), "连续的判据要写出来: {sub}");
+
+    let prod = crate::src_scan_util::prod_src();
+    let at = prod
+        .find("pub(crate) fn draw_app_detail(")
+        .expect("draw_app_detail 找不到了");
+    let body: String = prod[at..]
+        .lines()
+        .take_while(|l| *l != "}")
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // 今日 / 近 7 天 / 近 30 天 / 全部 / 当期 / 活跃日均：六处时长都要走同一个写法。
+    assert_eq!(
+        body.matches("app_duration(").count(),
+        6,
+        "这四个窗口、当期与活跃日均都要走同一个时长写法"
+    );
+    assert!(
+        body.contains("share_text(d.period_seconds, d.period_total)"),
+        "占比的分母必须是自己那一趟的应用总时长"
+    );
+    assert!(
+        !body.contains("键名明细"),
+        "应用维度没有键名明细，这一页不该出现那张表"
+    );
+    assert!(
+        body.contains("没读上来"),
+        "这一轮没读全时必须当面说，不能把下界当答案"
+    );
+}

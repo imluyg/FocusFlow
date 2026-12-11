@@ -86,12 +86,14 @@ fn only_one_place_decides_who_is_on_top() {
     let owner = click
         .find("top_owner(")
         .expect("on_click 不再问谁在最上面这一层");
+    // 弹窗矩形改由 `DetailView::rects` 统一给（设备/应用两页各一份几何）：这里钉的是
+    // "点击那条路仍先问 top_owner、再碰弹窗"这个顺序，不是某一份具体几何的出处。
     let rects = click
-        .find("detail_rects(w, h)")
+        .find("let (dialog, close) = d.rects(w, h);")
         .expect("on_click 里弹窗那一段不见了");
     assert!(
         owner < rects,
-        "弹窗那一段又排回窗口按钮之前（top_owner 在 {owner}，detail_rects 在 {rects}）"
+        "弹窗那一段又排回窗口按钮之前（top_owner 在 {owner}，弹窗矩形在 {rects}）"
     );
 }
 

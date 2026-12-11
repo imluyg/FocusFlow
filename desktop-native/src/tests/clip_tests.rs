@@ -327,7 +327,8 @@ fn four_more_fixed_width_cells_clip_their_own_text() {
             // 值框：夹取与画它的矩形共用 val_w（那一格还要给右边的按钮让位）
             ("p.clip(shown,&p.fmt.text13,val_w),rect(vb.left+8.0,vb.top,val_w,vb.bottom-vb.top)", 1),
             // 设备详情弹窗：名字与副行同一个 detail_w
-            ("p.clip(&d.name,&p.fmt.body,detail_w),rect(x,dialog.top+40.0,detail_w,20.0)", 1),
+            // 设备详情与应用详情两页共用这一份夹取尺子（名字是库里的原文：应用名同样没有长度上限）
+            ("p.clip(&d.name,&p.fmt.body,detail_w),rect(x,dialog.top+40.0,detail_w,20.0)", 2),
             ("p.clip(&sub,&p.fmt.caption,detail_w),rect(x,dialog.top+62.0,detail_w,18.0)", 1),
             // 图上悬停读数：夹的是气泡里面那一条
             ("p.clip(text,&p.fmt.small,w-12.0),rect(x+6.0,y+1.0,w-12.0,16.0)", 1),
@@ -383,9 +384,9 @@ fn four_more_fixed_width_cells_clip_their_own_text() {
             ("p.clip(&thousands(count.max(0)asu64),&p.fmt.center_small,bw),rect(x,plot.bottom-hh-WEEKDAY_VALUE_HEADROOM,bw,16.0)", 1),
             // 目标条右边那句：右对齐，左边 8 px 就是进度条
             ("p.clip(&format!(\"连续打卡{}天·近一年最长{}天\",g.streak,g.best),&p.fmt.caption_right,198.0),rect(dots_x-206.0,r.top+14.0,198.0,18.0)", 1),
-            // 设备详情弹窗那一叠行：标签 76、值吃到弹窗右边减 100
-            ("p.clip(label,&p.fmt.caption,76.0),rect(cx,yy,76.0,18.0)", 1),
-            ("p.clip(value,&p.fmt.body,dialog.right-cx-100.0),rect(cx+82.0,yy,dialog.right-cx-100.0,18.0)", 1),
+            // 详情弹窗那一叠行（设备与应用两页同一套尺子）：标签 76、值吃到弹窗右边减 100
+            ("p.clip(label,&p.fmt.caption,76.0),rect(cx,yy,76.0,18.0)", 2),
+            ("p.clip(value,&p.fmt.body,dialog.right-cx-100.0),rect(cx+82.0,yy,dialog.right-cx-100.0,18.0)", 2),
         ] {
             assert_eq!(
                 flat.matches(needle).count(),

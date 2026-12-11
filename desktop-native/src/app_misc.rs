@@ -273,8 +273,32 @@ impl App {
         // 「总计」32.8ms、「近 30 天」6.4ms、「今日」4.6ms。
         // 参照线是 >16ms 掉一帧、>100ms 可感知 ⇒ 眼下这一档只是点下去少几帧，
         // 真到要挪的那天得由 `perf_probe` 的数说话，不凭"看起来在 UI 线程上"动手。
-        self.detail = Some(focusflow_core::db::get_device_detail(&key, period));
+        self.detail = Some(DetailView::Device(focusflow_core::db::get_device_detail(
+            &key, period,
+        )));
         tracing_note(&format!("打开设备详情 key={key:?} period={period}"));
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    /// 应用详情：点「应用排行」的任意一行。
+    ///
+    /// 查询在 UI 线程上跑，成本与应用榜那一趟同一量级（`app_usage` 按 `(date_key, app)`
+    /// 索引；`perf_probe` 合成数据里最贵的「总计」一档与设备详情同量级），点了少一两帧，
+    /// 还没有到要挪后台线程的那条线（>16ms 掉帧、>100ms 可感知）。
+    pub(crate) fn open_app_detail(&mut self, hwnd: HWND, idx: usize) {
+        let name = self
+            .snap
+            .lock()
+            .ok()
+            .and_then(|s| s.apps.get(idx).map(|(n, _)| n.clone()));
+        let Some(name) = name else { return };
+        let period = self.period.load(std::sync::atomic::Ordering::Relaxed);
+        self.detail = Some(DetailView::App(focusflow_core::db::get_app_detail(
+            &name, period,
+        )));
+        tracing_note(&format!("打开应用详情 app={name:?} period={period}"));
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }

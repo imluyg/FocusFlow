@@ -4,6 +4,53 @@
 //! 缺读年份最多念几个。画法仍在 `ui/views/detail.rs`。
 use crate::*;
 
+// ===== 详情弹层：设备 / 应用两页 =====
+
+/// 详情弹窗里装的是哪一页。
+///
+/// 两个入口共用一个模态位（`App::detail`）：点击、滚轮、键盘、Esc 那一套「弹窗开着就
+/// 只认弹窗」的判断只该有一份。并排存两个 `Option` 会立刻长出「只 check 了一个」的形状
+/// （`top_owner(self.detail.is_some(), ..)` 这类判断是逐处手写的）。
+pub(crate) enum DetailView {
+    Device(focusflow_core::db::queries::DeviceDetail),
+    App(focusflow_core::db::queries::AppDetail),
+}
+
+impl DetailView {
+    /// 这一页的对话框与关闭按钮：点击命中与画图读同一个来源，别各挑一套。
+    pub(crate) fn rects(&self, w: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+        match self {
+            Self::Device(_) => detail_rects(w, h),
+            Self::App(_) => app_detail_rects(w, h),
+        }
+    }
+}
+
+/// 应用详情弹窗的矩形：比设备那份矮一截（没有键名明细那张表），窄一档（名字短）。
+///
+/// 高度 470 的账：统计那六行到 top+250，底部那张近 30 天分布从 bottom-134 起、
+/// 画出 86 px；矮屏按 `h - 40` 收，图自己缩。改布局时这三处要一起改。
+pub(crate) fn app_detail_rects(w: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let dw = 520.0_f32.min(w - 40.0);
+    let dh = 470.0_f32.min(h - 40.0);
+    let dialog = rect((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    let close = rect(dialog.right - 42.0, dialog.top + 12.0, 26.0, 26.0);
+    (dialog, close)
+}
+
+/// 应用详情里那半句口径说明：时长与「活跃时长」同源，用户要知道这一页的数字站在哪把尺子上。
+pub(crate) fn app_detail_sub() -> &'static str {
+    "前台应用 · 与活跃时长同口径（键鼠事件间隔 ≤60 秒算连续）"
+}
+
+/// 秒数 → 这一页上那句时长。
+///
+/// 走 core 的 `fmt_compact_duration`（与卡片、应用排行同一档写法）：应用详情里四个窗口
+/// 全是秒，若这里自己写 `{}h{}m`，同一个 5400 秒在两屏上会是两种写法。
+pub(crate) fn app_duration(sec: i64) -> String {
+    focusflow_core::format::fmt_compact_duration(sec.max(0))
+}
+
 // ===== 设备详情弹层 =====
 
 /// 对话框与关闭按钮的位置：画图与命中测试共用。

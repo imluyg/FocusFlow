@@ -356,9 +356,9 @@ pub(crate) fn table_row_band(card: D2D_RECT_F, y: f32, row_h: f32) -> D2D_RECT_F
 
 /// 排行/应用/设备三屏里指针落在哪一行（返回 `(榜里下标, 屏上第几行)`）。
 ///
-/// **只有设备屏的行可点**（改名/恢复/看详情）。键鼠与应用两屏没有点击下游，
-/// 从前它们也画悬停、也记选中，等于让高亮许诺一件不会发生的事 —— 这里直接返回
-/// `None`，画与光标一起保持安静。
+/// **设备屏与应用屏的行可点**：设备页点了开设备详情（行上还有改名/还原两颗按钮），
+/// 应用页点了开应用详情。键鼠那一屏没有点击下游 —— 从前三屏都画悬停、也记选中，
+/// 等于让高亮许诺一件不会发生的事 —— 这里直接返回 `None`，画与光标一起保持安静。
 pub(crate) fn table_row_at(
     count: usize,
     g: &TableGeom,
@@ -368,7 +368,7 @@ pub(crate) fn table_row_at(
     x: f32,
     y: f32,
 ) -> Option<(usize, usize)> {
-    if view != V_DEVICES {
+    if view != V_DEVICES && view != V_APPS {
         return None;
     }
     let scroll = scroll.min(count.saturating_sub(g.max_rows));

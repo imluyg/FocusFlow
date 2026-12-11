@@ -40,7 +40,12 @@ impl App {
                 return;
             }
             TopOwner::DetailModal => {
-                let (dialog, close) = detail_rects(w, h);
+                // 弹窗有两个入口（设备 / 应用），矩形跟着里面那一页走；关按钮与"点框外"
+                // 两页共用一条判定，位置来自同一个 `DetailView::rects`。
+                let Some(d) = self.detail.as_ref() else {
+                    return;
+                };
+                let (dialog, close) = d.rects(w, h);
                 if hit(close, x, y) || !hit(dialog, x, y) {
                     self.close_detail(hwnd);
                 }
@@ -669,22 +674,31 @@ impl App {
             Some((idx, vis)) => {
                 self.sel = Some(idx);
                 let y0 = g.list_top + vis as f32 * g.row_h;
-                let has_alias = self
-                    .snap
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.devices.get(idx).map(|d| d.has_alias))
-                    .unwrap_or(false);
-                if has_alias && hit(restore_button(&g, y0), x, y) {
-                    self.restore_device(hwnd, idx);
-                    return;
+                // 改名 / 还原这两颗按钮只属于设备页：应用页那一格是「占比」列，
+                // 拿同一块矩形去判，点右边会变成一个什么都不做的 `start_edit`。
+                if self.view == V_DEVICES {
+                    let has_alias = self
+                        .snap
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.devices.get(idx).map(|d| d.has_alias))
+                        .unwrap_or(false);
+                    if has_alias && hit(restore_button(&g, y0), x, y) {
+                        self.restore_device(hwnd, idx);
+                        return;
+                    }
+                    if hit(rename_button(&g, y0), x, y) {
+                        self.start_edit(hwnd, idx);
+                        return;
+                    }
                 }
-                if hit(rename_button(&g, y0), x, y) {
-                    self.start_edit(hwnd, idx);
-                    return;
+                // 点行本身（不在按钮上）= 看详情：设备页开设备详情，应用页开应用详情。
+                // 键鼠榜那一屏没有详情页，点了只留选中态（保持原行为）。
+                match self.view {
+                    V_DEVICES => self.open_detail(hwnd, idx),
+                    V_APPS => self.open_app_detail(hwnd, idx),
+                    _ => {}
                 }
-                // 点行本身（不在按钮上）= 看详情。
-                self.open_detail(hwnd, idx);
                 return;
             }
             None => self.sel = None,
