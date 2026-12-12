@@ -81,8 +81,8 @@ fn the_poke_is_wired_after_the_show_and_on_the_key_callback() {
         "按拍那一段不再查催位：按键催不动它"
     );
     assert!(
-        waits.contains("Duration::from_millis(POKE_SLICE_MS)"),
-        "按拍那一段整片睡：催位要等睡完才看得见"
+        waits.contains("Duration::from_millis(wait_slice_ms(tier,active_secs))"),
+        "按拍那一段整片睡（或不再按空闲档分片）：催位要等睡完才看得见"
     );
     assert!(
         flat.contains("poke_backlog_ms(last_query.elapsed().as_millis()asu64,POKE_MIN_GAP_MS"),

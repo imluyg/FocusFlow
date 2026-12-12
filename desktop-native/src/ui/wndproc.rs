@@ -823,7 +823,13 @@ pub(crate) unsafe extern "system" fn wndproc(
                 let n = app.snap.lock().map(|s| s.today).unwrap_or(0);
                 if let Some(t) = &app.tray {
                     // tooltip 里带上采集状态：暂停时界面上看得出来。
-                    let _ = t.set_tooltip(Some(tray_tooltip(n)));
+                    // 文本没变就不发 `NIM_MODIFY`：常驻态这一拍每 2 秒来一次，而那串字
+                    // 大多数时候一个字都没变（暂停态、采集状态也都在里面）。
+                    let tip = tray_tooltip(n);
+                    if app.tray_tip.as_deref() != Some(tip.as_str()) {
+                        let _ = t.set_tooltip(Some(&tip));
+                        app.tray_tip = Some(tip);
+                    }
                 }
             }
             unsafe {

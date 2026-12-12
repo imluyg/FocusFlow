@@ -716,6 +716,9 @@ struct App {
     clipboard_item: Option<CheckMenuItem>,
     /// 上一次画出来的「次/分」：100ms 心跳里对一次，变了才重画。
     last_cpm: i64,
+    /// 上一次真的发给托盘的提示语。`WM_REFRESH` 每拍都算一句，文本没变就不发 ——
+    /// `NIM_MODIFY` 是一次跨进程窗口消息，常驻态每拍发一次纯属空转。
+    tray_tip: Option<String>,
 }
 
 /// 启动时主窗口那一格状态行说的话：六句候选里只留最要紧的一句（`None` = 一切正常，留空）。
@@ -846,6 +849,28 @@ static SNAP_POKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// 睡这一拍时多久看一眼"有没有人催"：50ms 是唤窗到第一帧新数的最坏等待。
 /// 没人催的时候这些片一次都不会真醒，空转代价仍只是每 250ms 一次 `IsWindowVisible`。
 const POKE_SLICE_MS: u64 = 50;
+
+/// 空闲档（≥ 这个秒数，且确实比用户配的最快档更慢）每片睡多久。
+///
+/// 那几档一拍本来就要等十几秒，50ms 醒一次纯属空转（一年 48 小时单核里的一份）；
+/// 改成 250ms 之后「按键催醒」的最坏延迟仍是 250ms，而 `wait_for_refresh` 每一片都查
+/// 催位、也每一片重算「这一拍到了没有」，所以回来的第一眼仍是新数。
+const IDLE_SLICE_MS: u64 = 250;
+
+/// 从哪一档开始按空闲片长睡（15 秒档起；2/5/10 秒档仍按 50ms，唤窗那一下不能变慢）。
+const IDLE_SLICE_FROM_SECS: u64 = 15;
+
+/// 这一片睡多久：活跃档 50ms；真的退避到 ≥15 秒的空闲档 250ms。
+///
+/// 纯函数（有单测）：`tier > active_secs` 才说明是「退避出来的档」，用户自己把最快档
+/// 配成 30 秒时仍按 50ms 睡 —— 那一档他本来就在看，别让催醒多等。
+fn wait_slice_ms(tier_secs: u64, active_secs: u64) -> u64 {
+    if tier_secs > active_secs && tier_secs >= IDLE_SLICE_FROM_SECS {
+        IDLE_SLICE_MS
+    } else {
+        POKE_SLICE_MS
+    }
+}
 
 /// 被催醒之后离上一次真拍至少要隔这么多毫秒才许再拍一次（节流）。
 /// 10 键/秒因此合成 4 拍/秒，而不是每键一拍。
@@ -1088,7 +1113,7 @@ fn wait_for_refresh(
         if SNAP_POKE.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(POKE_SLICE_MS));
+        std::thread::sleep(Duration::from_millis(wait_slice_ms(tier, active_secs)));
     }
 }
 

@@ -434,6 +434,7 @@ impl App {
                 pause_item,
                 clipboard_item,
                 last_cpm: -1,
+                tray_tip: None,
             })
         }
     }

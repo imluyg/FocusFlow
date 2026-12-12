@@ -262,7 +262,14 @@ fn the_snapshot_loop_sleeps_on_the_tiered_tick() {
         1,
         "空闲回收没读同一口键鼠空闲钟：它会在有人用机器时也回收"
     );
-    let slice_sleep = ["Duration::from_millis(", "POKE_SLICE_MS", ")"].concat();
+    // 2026-12-12（A4）：片长改成按档取（`wait_slice_ms`），"有没有真的睡"这条判据
+    // 跟着接线形态走 —— 活跃 50ms、退避到 ≥15 秒的空闲档 250ms。
+    let slice_sleep = [
+        "Duration::from_millis(",
+        "wait_slice_ms(tier, active_secs)",
+        ")",
+    ]
+    .concat();
     assert!(
         prod.contains(slice_sleep.as_str()),
         "等待循环里没有真的睡那一片：催位与空闲钟都没人等"
@@ -422,4 +429,18 @@ fn every_snapshot_push_nudges_the_pill_to_repaint() {
         sites, 2,
         "推快照的落点应是「快照线程那一拍」与「refresh_now」两处，数量变了要来看这条"
     );
+}
+/// 空闲档的睡眠片长：活跃仍 50ms，真的退避到 ≥15 秒才 250ms。
+///
+/// 「退避出来的档」才变慢：用户自己把最快档配成 30 秒时仍按 50ms 睡 —— 那一档他本来
+/// 就在看，别让催醒多等 200ms。
+#[test]
+fn the_idle_tiers_sleep_in_longer_slices() {
+    assert_eq!(wait_slice_ms(2, 2), 50);
+    assert_eq!(wait_slice_ms(5, 2), 50);
+    assert_eq!(wait_slice_ms(10, 2), 50);
+    assert_eq!(wait_slice_ms(15, 2), 250);
+    assert_eq!(wait_slice_ms(30, 2), 250);
+    assert_eq!(wait_slice_ms(30, 30), 50, "用户配的最快档不是退避档");
+    assert_eq!(wait_slice_ms(60, 60), 50);
 }
