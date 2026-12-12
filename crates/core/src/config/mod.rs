@@ -116,6 +116,12 @@ pub fn default_config() -> HashMap<String, HashMap<String, String>> {
             // 空闲退避总闸：false = 一直按最快档刷新（旧行为）。留着它是因为退避依赖
             // 系统级"最后一次键鼠输入"，真遇到误判要能一键退回，而不用重新编译。
             ("idle_backoff", "true"),
+            // 空闲回收工作集：面板收着/最小化、且键鼠已空这么多秒，就把本进程的工作集页
+            // 交回系统（`EmptyWorkingSet`）。0 = 关。读点见 `desktop-native/src/main.rs`
+            // 的 `should_trim_working_set` 与 `App::maybe_trim_idle_working_set`。
+            // 注意口径：交回的只是**物理页**，私有提交不变；下次唤出按需重页入。现量与
+            // 代价见 docs/memory-baseline.md §十二。默认 300 秒：够久，开关窗口的人碰不到。
+            ("idle_trim_after_secs", "300"),
             ("theme", "light"),
             // 启动即进托盘：原生端有读点（`desktop-native/src/main.rs` 的 `start_to_tray_cfg`）。
             // 它和开机自启那条快捷方式带的 `--hidden` 是同一个意图的两条入口 —— 改之前两条

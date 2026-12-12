@@ -240,10 +240,27 @@ fn the_snapshot_loop_sleeps_on_the_tiered_tick() {
         2,
         "一处定义 + 循环里一处调用，数量变了说明阶梯没接上"
     );
+    // 2026-12-12：同一口空闲钟现在有两个读者 —— 快照等待循环（阶梯）与 UI 空闲回收
+    // 工作集（`maybe_trim_idle_working_set`）。计数收窄到各自函数体：只数全篇的话，
+    // 摘掉等待循环那一处仍然会被另一处蒙过去。
+    let wait_at = prod
+        .find("fn wait_for_refresh(")
+        .expect("wait_for_refresh 不见了");
+    let wait_body = &prod[wait_at..wait_at + prod[wait_at..].find("\n}").expect("函数体没收尾")];
     assert_eq!(
-        prod.matches("idle_ms()").count(),
+        wait_body.matches("idle_ms()").count(),
         1,
         "等待循环里没有读键鼠空闲钟：阶梯会永远停在第一档"
+    );
+    let trim_at = prod
+        .find("fn maybe_trim_idle_working_set(")
+        .expect("maybe_trim_idle_working_set 不见了：空闲回收没接线");
+    let trim_body =
+        &prod[trim_at..trim_at + prod[trim_at..].find("\n    }").expect("函数体没收尾")];
+    assert_eq!(
+        trim_body.matches("idle_ms()").count(),
+        1,
+        "空闲回收没读同一口键鼠空闲钟：它会在有人用机器时也回收"
     );
     let slice_sleep = ["Duration::from_millis(", "POKE_SLICE_MS", ")"].concat();
     assert!(

@@ -83,3 +83,64 @@ fn every_target_prefers_composition_and_falls_back_to_hwnd() {
         "贴完 Mica 没换玻璃档：目标建对了，首帧之后整页仍按不透明档画"
     );
 }
+
+/// 空闲回收工作集的门槛是纯函数：三个条件缺一不可，冷却窗也不能省。
+///
+/// 实测（2026-12-12，release，隐藏 + 键鼠空 300 s）：工作集 35.3 → **1.4 MB**，
+/// 私有提交 8.4 不变；唤出多约 4 千次缺页、耗时仍在 100 ms 上下。
+#[test]
+fn working_set_trim_needs_hidden_idle_and_the_cooldown() {
+    use std::time::Duration;
+    assert!(crate::should_trim_working_set(true, 300_000, 300, None));
+    assert!(
+        !crate::should_trim_working_set(false, 300_000, 300, None),
+        "面板还显示着就交工作集：下一次重画立刻又缺页回来，白折腾"
+    );
+    assert!(
+        !crate::should_trim_working_set(true, 299_999, 300, None),
+        "没到门槛就回收：正在用机器的人会被这一下拖慢下一次唤出"
+    );
+    assert!(
+        !crate::should_trim_working_set(true, 900_000, 0, None),
+        "配置 0 是关，不许当成'立刻回收'"
+    );
+    assert!(
+        !crate::should_trim_working_set(true, 900_000, 300, Some(Duration::from_secs(599))),
+        "冷却窗内又回收一次：空转时会把同一份工作集反复交回"
+    );
+    assert!(crate::should_trim_working_set(
+        true,
+        900_000,
+        300,
+        Some(Duration::from_secs(600))
+    ));
+}
+
+/// 定时器必须真的问这件事；方法里必须真的调 `EmptyWorkingSet`、真的读那个配置键。
+#[test]
+fn the_timer_asks_for_the_idle_working_set_trim() {
+    let src = crate::src_scan_util::prod_src();
+    assert!(
+        src.contains("app.maybe_trim_idle_working_set(hwnd)"),
+        "定时器不再问空闲回收：配置键就成了没人读的死值"
+    );
+    let at = src
+        .find("pub(crate) fn maybe_trim_idle_working_set(&mut self, hwnd: HWND)")
+        .expect("maybe_trim_idle_working_set 不见了");
+    let body = &src[at..at
+        + src[at..]
+            .find("\n    }")
+            .expect("maybe_trim_idle_working_set 函数体没收尾")];
+    assert!(
+        body.contains("EmptyWorkingSet("),
+        "方法里没有真的交回工作集：那只是一个看起来像回收的空函数"
+    );
+    assert!(
+        body.contains("get_int(\"gui\", \"idle_trim_after_secs\", 300)"),
+        "门槛不读配置键：默认 300 秒与 0=关 这两条都没人兑现"
+    );
+    assert!(
+        body.contains("should_trim_working_set("),
+        "判据没走纯函数：边界就没法单测，只能靠真等五分钟"
+    );
+}

@@ -24,6 +24,7 @@ goal/daily_keys
 gui/active_refresh_interval
 gui/floating_metric
 gui/idle_backoff
+gui/idle_trim_after_secs
 gui/show_board
 gui/start_to_tray
 gui/theme

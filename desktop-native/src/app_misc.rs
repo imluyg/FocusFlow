@@ -340,4 +340,40 @@ impl App {
             }
         }
     }
+
+    /// 长时间没人看、键鼠也空了：把本进程的工作集交回系统。
+    ///
+    /// 为什么值得：合成目标隐藏后私有提交回到 7–9 MB，但**工作集**（任务管理器"内存"
+    /// 那一列）仍是 20–35 MB —— 那些是 D2D/D3D/DWM 的代码页与驱动页，进程已经不用它们，
+    /// 系统却仍把它们算在这个进程头上。`EmptyWorkingSet` 把它们交回；下次唤出按需重页入
+    /// （本机现量：唤出 97–135 ms 对 103–109 ms，差在噪声边缘；多约 4 千次缺页）。
+    ///
+    /// 口径必须说清：**交回的只是物理页，私有提交一个字节都不变**。判据与读数见
+    /// `should_trim_working_set` 与 docs/memory-baseline.md §十二。
+    pub(crate) fn maybe_trim_idle_working_set(&mut self, hwnd: HWND) {
+        let after_secs = focusflow_core::config::instance()
+            .get_int("gui", "idle_trim_after_secs", 300)
+            .max(0) as u64;
+        if after_secs == 0 {
+            return;
+        }
+        let hidden = unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+        let idle_ms = self.idle.idle_ms();
+        let since_last = self.last_trim.map(|t| t.elapsed());
+        if !should_trim_working_set(hidden, idle_ms, after_secs, since_last) {
+            return;
+        }
+        let ok = unsafe {
+            windows::Win32::System::ProcessStatus::EmptyWorkingSet(
+                windows::Win32::System::Threading::GetCurrentProcess(),
+            )
+        }
+        .is_ok();
+        if ok {
+            self.last_trim = Some(std::time::Instant::now());
+            tracing_note(&format!(
+                "空闲回收工作集：hidden={hidden} idle_ms={idle_ms} after_secs={after_secs}"
+            ));
+        }
+    }
 }

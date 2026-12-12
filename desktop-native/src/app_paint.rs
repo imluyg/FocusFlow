@@ -340,6 +340,8 @@ impl App {
                 clip_ingest_last: None,
                 mica,
                 glass: false,
+                idle: InputWatch::new(),
+                last_trim: None,
                 resizing: false,
                 in_size_move: false,
                 size_at_enter: (0.0, 0.0),

@@ -594,6 +594,12 @@ pub(crate) unsafe extern "system" fn wndproc(
                 app.pump_plugin_reloads(on_plugin_page);
                 // 剪贴板监听线程交来的复制件在这一拍入附属库（写库留在 UI 线程）。
                 app.pump_clipboard(hwnd);
+                // 长时间没人看、键鼠也空了：把工作集交回系统。一秒问一次 ——
+                // 问的代价只是一次 GetLastInputInfo；判据是纯函数（见
+                // `should_trim_working_set`），回收本身有 10 分钟起的冷却。
+                if n.is_multiple_of(10) {
+                    app.maybe_trim_idle_working_set(hwnd);
+                }
             }
             // 托盘点击 / 菜单 / 热键只在事件通道里，靠这 100ms 一拍取出来。
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {

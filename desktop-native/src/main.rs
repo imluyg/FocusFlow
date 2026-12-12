@@ -553,6 +553,10 @@ struct App {
     mica: bool,
     /// 现在真的走合成路径（透明/玻璃）。只有 `mica` 且合成成功才为 true。
     glass: bool,
+    /// UI 线程这份键鼠空闲钟：空闲回收工作集用（快照线程自己有一份，互不影响）。
+    idle: InputWatch,
+    /// 上一次把工作集交回系统是什么时候：冷却窗见 `should_trim_working_set`。
+    last_trim: Option<std::time::Instant>,
     /// 正在拖拽缩放：这期间页面底色临时变不透明（DWM 背板不跟尺寸，见 `draw`）。
     resizing: bool,
     /// 正在系统的移动/缩放循环里（进入/退出各一条消息）。
@@ -987,6 +991,28 @@ fn last_input_tick() -> Option<u32> {
     unsafe { GetLastInputInfo(&mut info) }
         .as_bool()
         .then_some(info.dwTime)
+}
+
+/// 该不该把工作集交回系统：面板收着（或最小化）、键鼠空够久、且离上一次回收过了冷却窗。
+///
+/// 纯函数：`hidden` 由调用方问窗口，`idle_ms` 由 `InputWatch` 给，时间从参数进 ——
+/// "刚回收完又回收一次"这种病能在单测里复现，不靠真等五分钟。
+fn should_trim_working_set(
+    hidden: bool,
+    idle_ms: u64,
+    after_secs: u64,
+    since_last: Option<std::time::Duration>,
+) -> bool {
+    if !hidden || after_secs == 0 {
+        return false;
+    }
+    if idle_ms < after_secs.saturating_mul(1000) {
+        return false;
+    }
+    // 冷却：至少再等一个同样的窗口（且不少于 10 分钟）。空转时工作集已经交回去了，
+    // 这一条防的是"某个后台线程碰了几页、下一次定时器又把整份再交一遍"的空转。
+    let cooldown = after_secs.saturating_mul(2).max(600);
+    since_last.is_none_or(|d| d >= std::time::Duration::from_secs(cooldown))
 }
 
 /// 等到"这一拍该刷新了"：期间每 `POKE_SLICE_MS` 看一眼键鼠输入与催位。
