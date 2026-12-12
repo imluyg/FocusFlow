@@ -92,18 +92,18 @@ fn a_config_write_that_failed_is_said_out_loud() {
             "又一处把写盘结局折掉了：{forbidden}"
         );
     }
-    // 十二个用户手势的写点（总开关一颗 + 采集三条 + 开关行 + 值框提交 + 悬浮窗 + 看板页
-    // + 主题 + 热键那颗钮 + 按下录入 + 托盘「记录剪贴板」）各喂一次 `set_now`，加上定义
-    // 那一行 = 十三处。
+    // 十三个用户手势的写点（总开关一颗 + 采集三条 + 开关行 + 值框提交 + 悬浮窗 + 看板页
+    // + 主题 + 低内存渲染 + 热键那颗钮 + 按下录入 + 托盘「记录剪贴板」）各喂一次 `set_now`，
+    // 加上定义那一行 = 十四处。
     assert_eq!(
         flat.matches("config_write_note(").count(),
-        13,
+        14,
         "落点数目变了，实得 {}",
         flat.matches("config_write_note(").count()
     );
     assert_eq!(
         flat.matches("set_now(").count(),
-        12,
+        13,
         "写点没都换成能问出结局的那一条调用，实得 {}",
         flat.matches("set_now(").count()
     );

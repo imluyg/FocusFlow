@@ -344,6 +344,29 @@ impl App {
         }
     }
 
+    /// 低内存渲染：`hardware` ↔ `warp`。写 `[gui] render_device`，并当场把旧目标拆掉 ——
+    /// 下一帧 `ensure_target` 按新档重建（§十六：可见 47.9 → 13.9 MB，代价是 CPU）。
+    pub(crate) fn toggle_render_device(&mut self, hwnd: HWND) {
+        let cfg = focusflow_core::config::instance();
+        let cur = cfg.get_or("gui", "render_device", "hardware");
+        let next = next_render_device(&cur);
+        let note = config_write_note("渲染设备", cfg.set_now("gui", "render_device", next));
+        self.drop_target();
+        let msg = format!(
+            "渲染设备改为 {}{note}",
+            if next == "warp" {
+                "warp（省内存，走 CPU）"
+            } else {
+                "hardware（显卡）"
+            }
+        );
+        self.status = Some(msg.clone());
+        tracing_note(&msg);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
     /// 看板页开关：顶部页签与启动落点都跟着 `[gui] show_board` 走。
     pub(crate) fn toggle_board(&mut self, hwnd: HWND) {
         let next = !self.board_on;

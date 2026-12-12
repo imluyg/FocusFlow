@@ -45,6 +45,8 @@ pub(crate) enum Basic {
     Floating,
     Board,
     Theme,
+    /// 面板可见时的渲染设备：hardware（显卡）↔ warp（省内存、走 CPU）。
+    RenderDevice,
     DataDir,
     WeeklyReport,
 }
@@ -62,6 +64,7 @@ pub(crate) fn basic_label(b: Basic) -> &'static str {
         Basic::Floating => "悬浮窗",
         Basic::Board => "看板页",
         Basic::Theme => "主题",
+        Basic::RenderDevice => "低内存渲染",
         Basic::DataDir => "数据目录",
         Basic::WeeklyReport => "上周周报",
     }
@@ -96,6 +99,7 @@ pub(crate) fn basic_cat(b: Basic) -> usize {
         | Basic::Collector
         | Basic::Pause
         | Basic::Theme
+        | Basic::RenderDevice
         | Basic::Floating
         | Basic::Board => 0,
         Basic::Hotkey | Basic::Snip | Basic::SnipQuick | Basic::SnipPin | Basic::ClosePins => 1,
@@ -127,11 +131,12 @@ pub(crate) fn snip_mode_of(b: Basic) -> Option<SnipStart> {
 
 /// 设置页上"按钮型"的行，按显示顺序。漏在这一张表里的变体不会出现在屏上，
 /// 而画它的分支、点它的分支照旧编得过——所以这两张表各由一条用例钉着。
-pub(crate) const BASIC_ROWS: [Basic; 13] = [
+pub(crate) const BASIC_ROWS: [Basic; 14] = [
     Basic::Autostart,
     Basic::Collector,
     Basic::Pause,
     Basic::Theme,
+    Basic::RenderDevice,
     Basic::Hotkey,
     Basic::Snip,
     Basic::SnipQuick,
@@ -142,6 +147,15 @@ pub(crate) const BASIC_ROWS: [Basic; 13] = [
     Basic::DataDir,
     Basic::WeeklyReport,
 ];
+
+/// 低内存渲染那一行点一下换到哪一档（纯函数，便于用例判方向）。
+pub(crate) fn next_render_device(cur: &str) -> &'static str {
+    if cur.trim().eq_ignore_ascii_case("warp") {
+        "hardware"
+    } else {
+        "warp"
+    }
+}
 
 pub(crate) fn setting_cat(section: &str, key: &str) -> usize {
     match (section, key) {

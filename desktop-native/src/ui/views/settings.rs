@@ -559,6 +559,36 @@ pub(crate) fn draw_settings(
                             &p.br.muted,
                         );
                     }
+                    Basic::RenderDevice => {
+                        // 值直接读配置：`render_device` 是隐藏键，不在快照的设置行里
+                        // （不塞进去是为了不让它在「高级」页再出现一遍）。
+                        let warp = focusflow_core::config::instance()
+                            .get_or("gui", "render_device", "hardware")
+                            .trim()
+                            .eq_ignore_ascii_case("warp");
+                        p.round(
+                            vb,
+                            R_CONTROL,
+                            if warp { &p.br.success } else { &p.br.grid },
+                            None,
+                        );
+                        p.text(
+                            if warp { "省内存" } else { "硬件" },
+                            vb,
+                            &p.fmt.center13,
+                            if warp { &p.br.white } else { &p.br.muted },
+                        );
+                        p.text(
+                            &p.clip(
+                                "点一下切换：省内存＝面板可见约 14 MB（走 CPU），硬件约 48 MB；当场换设备",
+                                &p.fmt.text12,
+                                note_w,
+                            ),
+                            rect(r.left + 12.0, y + 23.0, note_w, 17.0),
+                            &p.fmt.text12,
+                            &p.br.muted,
+                        );
+                    }
                     Basic::WeeklyReport => {
                         p.round(vb, R_CONTROL, &p.br.accent, None);
                         p.text("生成", vb, &p.fmt.center13, &p.br.white);

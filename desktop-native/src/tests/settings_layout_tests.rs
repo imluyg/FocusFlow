@@ -78,3 +78,23 @@ fn floating_and_start_to_tray_live_under_regular() {
         "启动即进托盘没有回到常规"
     );
 }
+
+/// 低内存渲染：行在「常规」、标签能搜到、点一下在 hardware ↔ warp 之间换，
+/// 且只有 warp 这一个词算省内存档。
+#[test]
+fn the_low_memory_row_flips_between_hardware_and_warp() {
+    assert!(
+        BASIC_ROWS.contains(&Basic::RenderDevice),
+        "低内存那一行没排进设置页的行表：屏上找不到这颗开关"
+    );
+    assert_eq!(basic_cat(Basic::RenderDevice), 0, "它应该和主题一起在常规");
+    assert!(
+        basic_label(Basic::RenderDevice).contains("内存"),
+        "搜索框按「内存」找不到这一行"
+    );
+    assert_eq!(next_render_device("hardware"), "warp");
+    assert_eq!(next_render_device("warp"), "hardware");
+    assert_eq!(next_render_device(" WARP "), "hardware");
+    assert_eq!(next_render_device(""), "warp");
+    assert_eq!(next_render_device("warpy"), "warp");
+}

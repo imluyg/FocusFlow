@@ -368,7 +368,7 @@ fn four_more_fixed_width_cells_clip_their_own_text() {
             // 基础行的说明列不再写死 560/640：那比按钮前的实际空位宽出一百多像素，
             // 长路径/长热键会压到右边那颗按钮上。每一处都吃 `note_w`，宽度与矩形同一个数。
             ("&p.fmt.text12,640.0)", 0),
-            ("&p.fmt.text12,note_w)", 15),
+            ("&p.fmt.text12,note_w)", 16),
             // 键名/应用名是库里的原文，长度没有上限：与设备名同一把夹取尺子
             (
                 "letcell=rect(g.x_name,y+3.0,name_col_width(&g),18.0);letclipped=p.clip(app,&p.fmt.table_name,name_col_width(&g));",
