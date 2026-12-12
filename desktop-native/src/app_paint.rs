@@ -381,6 +381,7 @@ impl App {
                 plugin_detail_installed: false,
                 plugin_uninstall: None,
                 cleanup_confirm: false,
+                shot_cleanup: None,
                 plugin_panel_was: None,
                 pv_scroll: 0,
                 pv_select: None,
@@ -611,6 +612,7 @@ impl App {
             let tooltip_on = self.tooltip_ready
                 && self.detail.is_none()
                 && !self.cleanup_confirm
+                && self.shot_cleanup.is_none()
                 && self.plugin_uninstall.is_none()
                 && self.pv_modal.is_none()
                 && self.pv_select.is_none();
@@ -695,6 +697,7 @@ impl App {
                 self.plugin_detail_installed,
                 self.plugin_uninstall.as_ref(),
                 self.cleanup_confirm,
+                self.shot_cleanup.as_ref(),
                 pv,
                 pv_scroll,
                 self.pv_select.as_ref(),

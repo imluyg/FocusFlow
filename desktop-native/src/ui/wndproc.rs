@@ -1263,6 +1263,12 @@ pub(crate) unsafe extern "system" fn wndproc(
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
+                    } else if app.shot_cleanup.take().is_some() {
+                        // 截图清理确认框开着时 Esc = 取消（一颗都不删）。
+                        tracing_note("shot-cleanup-cancel=1");
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
                     } else if app.plugin_uninstall.is_some() {
                         // 确认框开着时 Esc = 取消（不删任何东西）。
                         app.plugin_uninstall = None;

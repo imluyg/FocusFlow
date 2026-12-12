@@ -23,6 +23,7 @@ pub mod plugins;
 pub mod pomodoro;
 pub mod reveal;
 pub mod scheduler;
+pub mod screenshots;
 pub mod startup;
 pub mod stats;
 pub mod window_state;

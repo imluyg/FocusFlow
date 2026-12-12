@@ -127,7 +127,7 @@ fn switching_view_clears_the_hotkey_capture_latch() {
     let needle = "self.view=i;self.scroll=0;self.sel=None;self.hover=None;\
              self.heat_hover=None;self.chart_hover=None;self.pv_select=None;\
              self.pv_modal=None;self.pv_hover=None;self.cleanup_confirm=false;\
-             self.kbd_focus=None;self.tooltip_ready=false;self.tooltip_text=None;\
+             self.shot_cleanup=None;self.kbd_focus=None;self.tooltip_ready=false;self.tooltip_text=None;\
              self.capturing=None;"
         .replace(" ", "");
     assert_eq!(

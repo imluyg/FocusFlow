@@ -110,7 +110,7 @@ fn the_cleanup_line_on_screen_carries_the_missing_safety_net() {
     );
 }
 
-/// 八颗「执行」每颗要有自己那句"正在…"，不许借「正在清理」那句话。
+/// 九颗「执行」每颗要有自己那句"正在…"，不许借「正在清理」那句话。
 ///
 /// 病状在屏上：从前 `run_action` 自己 match `which`，只写了 `0`/`1` 两支，其余六支
 /// （清理、三种导出、导入、换数据文件夹）全落进 `_ => "正在清理 30 天前的数据…"`。
@@ -124,7 +124,7 @@ fn the_cleanup_line_on_screen_carries_the_missing_safety_net() {
 #[test]
 fn each_action_button_names_its_own_busy_line() {
     use super::{action_busy_line, ACTIONS};
-    assert_eq!(ACTIONS.len(), 8, "动作表的本场现量是八颗");
+    assert_eq!(ACTIONS.len(), 9, "动作表的本场现量是九颗");
     for (i, (title, _, busy)) in ACTIONS.iter().enumerate() {
         let line = action_busy_line(i);
         assert_eq!(
@@ -146,6 +146,12 @@ fn each_action_button_names_its_own_busy_line() {
         ACTIONS[2].0.contains("清理"),
         "第 2 颗必须还是那颗清理钮，否则上面那条判据就成了恒真: {}",
         ACTIONS[2].0
+    );
+    // 第 9 颗只能追加在末尾（`SHOT_CLEANUP_ACTION` 按位置读）：插到中间会把
+    // 三份导出/导入/换目录的下标整体挪一位，而屏上的按钮文字又全对得上 —— 最难查。
+    assert_eq!(
+        ACTIONS[8].0, "清理 90 天前截图…",
+        "第 9 颗必须还是那颗截图清理钮（追加在末尾）"
     );
     assert_eq!(
         action_busy_line(ACTIONS.len()),

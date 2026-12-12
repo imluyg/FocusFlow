@@ -470,6 +470,26 @@ impl App {
             // 点空白都算走了。值框那一支随后会重新置位；不清的话，提示画在原分类里
             // 已经看不见，下一下按键却仍被静默写进旧行。
             self.capturing = None;
+            // 截图清理确认开着：只认那两颗按钮；点框外/取消都算取消。
+            if self.shot_cleanup.is_some() {
+                let (dialog, buttons) = cleanup_prompt_geometry(w, h);
+                let run = cleanup_choice_at(dialog, buttons, x, y);
+                let inside = hit(dialog, x, y);
+                let cancel_btn = hit(buttons[0], x, y);
+                if run {
+                    tracing_note("shot-cleanup-run=1");
+                    self.run_action(hwnd, SHOT_CLEANUP_ACTION);
+                } else {
+                    self.shot_cleanup = None;
+                    if !inside || cancel_btn {
+                        tracing_note("shot-cleanup-cancel=1");
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                return;
+            }
             // 清理确认开着：只认那两颗按钮；点框外/取消都算取消。
             if self.cleanup_confirm {
                 let (dialog, buttons) = cleanup_prompt_geometry(w, h);
@@ -536,6 +556,26 @@ impl App {
                     SItem::Action(a) if a == CLEANUP_ACTION => {
                         self.cleanup_confirm = true;
                         tracing_note("cleanup-confirm=1");
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    SItem::Action(a) if a == SHOT_CLEANUP_ACTION => {
+                        match app_actions::plan_shot_cleanup() {
+                            Ok(Some(plan)) => {
+                                self.shot_cleanup = Some(plan);
+                                tracing_note("shot-cleanup-confirm=1");
+                            }
+                            Ok(None) => {
+                                self.status = Some(
+                                    "没有需要清理的截图（最近 24 小时与最新 20 张永远保留）"
+                                        .to_string(),
+                                );
+                            }
+                            Err(e) => {
+                                self.status = Some(format!("算不了截图占用：{e}"));
+                            }
+                        }
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }

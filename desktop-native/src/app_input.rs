@@ -565,6 +565,7 @@ impl App {
     pub(crate) fn handle_nav_key(&mut self, hwnd: HWND, vk: usize) -> bool {
         if self.detail.is_some()
             || self.cleanup_confirm
+            || self.shot_cleanup.is_some()
             || self.plugin_uninstall.is_some()
             || self.pv_modal.is_some()
             || self.pv_select.is_some()
@@ -618,6 +619,7 @@ impl App {
         self.pv_modal = None;
         self.pv_hover = None;
         self.cleanup_confirm = false;
+        self.shot_cleanup = None;
         self.kbd_focus = None;
         self.tooltip_ready = false;
         self.tooltip_text = None;

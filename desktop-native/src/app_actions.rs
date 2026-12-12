@@ -1,15 +1,25 @@
 //! 设置页与托盘里的动作/开关（从 `main.rs` 抽出，逻辑未改）。
 //!
-//! 设置页底部八颗「执行」的分发（备份/压缩/清理/三份导出/导入/换数据文件夹）、自启、
+//! 设置页底部九颗「执行」的分发（备份/压缩/清理/三份导出/导入/换数据文件夹/清理截图）、自启、
 //! 全局热键的开关与重新注册、录入态、看板页开关、采集与暂停、剪贴板开关及其托盘勾。
 use crate::*;
 
 impl App {
-    /// 设置页底部那八颗「执行」：备份 / 压缩 / 清理 / 三种导出 / 导入 / 换数据文件夹，
+    /// 设置页底部那九颗「执行」：备份 / 压缩 / 清理 / 三种导出 / 导入 / 换数据文件夹 / 清理截图，
     /// 都在后台线程跑。点下去那句"正在…"取自 `ACTIONS` 的第三栏（一颗钮一句，
     /// 借不得别人的话 —— 「正在清理」那句在屏上等同于"我正在删不可撤销的明细"）。
     pub(crate) fn run_action(&mut self, hwnd: HWND, which: usize) {
         if self.busy {
+            return;
+        }
+        // 截图清理的预演结果就在这一格里：取走那一刻确认框随之关闭，且清单不会变。
+        let shot_plan = if which == SHOT_CLEANUP_ACTION {
+            self.shot_cleanup.take()
+        } else {
+            None
+        };
+        if which == SHOT_CLEANUP_ACTION && shot_plan.is_none() {
+            self.status = Some("截图清理没有预演数据，未执行".to_string());
             return;
         }
         self.busy = true;
@@ -238,6 +248,14 @@ impl App {
                             Err(e) => format!("没能安排搬迁：{e}"),
                         }
                     }
+                    8 => match shot_plan {
+                        Some(plan) => {
+                            let report = recycle_files(&plan.targets);
+                            let bytes: u64 = report.deleted.iter().map(|(_, len)| *len).sum();
+                            shot_recycle_line(report.deleted.len(), bytes, &report.failed)
+                        }
+                        None => "截图清理没有预演数据，未执行".to_string(),
+                    },
                     _ => "未知操作".to_string(),
                 };
                 if let Ok(mut q) = ops.lock() {
@@ -573,4 +591,188 @@ impl App {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
+}
+// ===== 截图清理（A2 / F-2）=====
+
+/// 「清理 90 天前截图…」预演出来的一份计划。
+///
+/// 确认框上的数字与后台真删的清单是**同一份**：从点开确认框到点「确认」之间不再重扫，
+/// 所以"预演说了几张"与"真删了几张"不会因为两次扫描之间的变化而对不上。
+pub(crate) struct ShotCleanupPlan {
+    /// 目录里一共有多少张、占多少字节（确认框第一句读它）。
+    pub(crate) total: usize,
+    pub(crate) total_bytes: u64,
+    /// 这一批要删的张数与字节。
+    pub(crate) delete_bytes: u64,
+    /// 待删清单（绝对路径），确认后原样交给后台线程。
+    pub(crate) targets: Vec<PathBuf>,
+}
+
+impl ShotCleanupPlan {
+    pub(crate) fn delete_count(&self) -> usize {
+        self.targets.len()
+    }
+
+    /// 确认框里那一句读数："当前 521 张 · 26.6 MB；将删除 36 张 · 1.1 MB"。
+    pub(crate) fn readout(&self) -> String {
+        format!(
+            "当前 {} 张 · {}；将删除 {} 张 · {}",
+            self.total,
+            mb_text(self.total_bytes),
+            self.delete_count(),
+            mb_text(self.delete_bytes)
+        )
+    }
+}
+
+/// 字节 → `26.6 MB`。截图都在 0.1 MB 以上，一档小数就够读。
+pub(crate) fn mb_text(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// 算一次预演：扫截图目录 → 按 V1 策略（90 天 + 两档保底）挑过期 → 返回待删清单。
+/// `Ok(None)` = 没有该删的（界面只更新状态行，不弹确认框）。
+pub(crate) fn plan_shot_cleanup() -> std::result::Result<Option<ShotCleanupPlan>, String> {
+    let dir = focusflow_core::paths::screenshots_dir();
+    let shots = focusflow_core::screenshots::scan(&dir)?;
+    let (total, total_bytes) = focusflow_core::screenshots::usage(&shots);
+    let expired = focusflow_core::screenshots::select_expired(
+        &shots,
+        focusflow_core::screenshots::CLEANUP_90_DAYS,
+        std::time::SystemTime::now(),
+    );
+    if expired.is_empty() {
+        return Ok(None);
+    }
+    let targets: Vec<PathBuf> = expired.iter().map(|&i| dir.join(&shots[i].name)).collect();
+    let delete_bytes = expired.iter().map(|&i| shots[i].len).sum();
+    Ok(Some(ShotCleanupPlan {
+        total,
+        total_bytes,
+        delete_bytes,
+        targets,
+    }))
+}
+
+/// 一次回收站删除的结果：成功那批（文件名 + 字节）与失败那批（文件名 + 原因）。
+pub(crate) struct RecycleReport {
+    pub(crate) deleted: Vec<(String, u64)>,
+    pub(crate) failed: Vec<(String, String)>,
+}
+
+/// `SHFileOperationW` 一次批量调用。返回 `(系统代码, 是否被中止)`。
+fn shell_recycle(paths: &[PathBuf]) -> (i32, bool) {
+    use std::os::windows::ffi::OsStrExt;
+    let mut from: Vec<u16> = Vec::new();
+    for p in paths {
+        from.extend(p.as_os_str().encode_wide());
+        from.push(0);
+    }
+    // 路径表必须**双 NUL 结尾**（最后一项后面再补一个 0）：少一个就会把后面
+    // 不属于这张表的内存当路径继续读。
+    from.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR::null(),
+        // 只走回收站（FOF_ALLOWUNDO）；系统自己的确认框不弹 —— 确认由我们这一层做。
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
+        fAnyOperationsAborted: BOOL(0),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    (rc, op.fAnyOperationsAborted.as_bool())
+}
+
+/// 系统代码 → 人能读的一句。常见的几种点名，其余保留原码（查起来比"失败"有用）。
+fn shell_reason(rc: i32) -> String {
+    match rc {
+        0 => "系统没有把它移进回收站".to_string(),
+        0x75 => "操作被取消".to_string(),
+        5 | 0x78 => "没有权限，或被别的程序占着".to_string(),
+        0x74 => "不允许删目录".to_string(),
+        0x81 => "路径太长".to_string(),
+        _ => format!("系统返回 0x{rc:X}"),
+    }
+}
+
+/// 走回收站删一批文件。**失败后绝不改用 `remove_file` 永久删除** —— 那与"可撤销"
+/// 这句承诺相反（回收站不可用就如实报告，让用户决定要不要自己动手）。
+///
+/// 批量调用只回一个整体代码、说不清是哪一份失败，所以之后**逐条核对**；还在盘上的
+/// 那几张再单独问一次，把这个文件自己的代码带回来 —— 状态行要能逐条点名。
+pub(crate) fn recycle_files(targets: &[PathBuf]) -> RecycleReport {
+    // 先记大小：删掉之后 metadata 就读不到了。
+    let sizes: Vec<(String, u64)> = targets
+        .iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            (name, len)
+        })
+        .collect();
+    // 后台线程直调 Shell：先按 STA 初始化 COM，调完放掉（失败也不影响删除本身，
+    // 只是系统可能在进程级留一份默认初始化）。
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let com_ok = com.is_ok();
+    let (rc_all, aborted) = shell_recycle(targets);
+    let mut report = RecycleReport {
+        deleted: Vec::new(),
+        failed: Vec::new(),
+    };
+    for (i, path) in targets.iter().enumerate() {
+        let (name, len) = (sizes[i].0.clone(), sizes[i].1);
+        if !path.exists() {
+            report.deleted.push((name, len));
+            continue;
+        }
+        // 批量那一趟没挪走它：单独再问一次，把这一个自己的原因带回来。
+        let (rc_one, aborted_one) = shell_recycle(std::slice::from_ref(path));
+        if !path.exists() {
+            report.deleted.push((name, len));
+        } else {
+            let why = if rc_one != 0 {
+                shell_reason(rc_one)
+            } else if aborted_one || aborted {
+                "操作被系统中止".to_string()
+            } else {
+                shell_reason(rc_all)
+            };
+            report.failed.push((name, why));
+        }
+    }
+    if com_ok {
+        unsafe { CoUninitialize() };
+    }
+    report
+}
+
+/// 状态行结论。失败要**逐条点名**（只列前 5 个，剩下的说总数）：静默少删几张
+/// 与"清理完成"读起来一模一样，而用户正是拿这句话判断能腾出多少空间。
+pub(crate) fn shot_recycle_line(deleted: usize, bytes: u64, failed: &[(String, String)]) -> String {
+    let mut line = if deleted == 0 {
+        "一张截图都没删成".to_string()
+    } else {
+        format!("已把 {deleted} 张截图移进回收站，释放 {}", mb_text(bytes))
+    };
+    if !failed.is_empty() {
+        line.push_str(&format!("；{} 张没删成：", failed.len()));
+        let shown: Vec<String> = failed
+            .iter()
+            .take(5)
+            .map(|(name, why)| format!("{name}（{why}）"))
+            .collect();
+        line.push_str(&shown.join("；"));
+        if failed.len() > shown.len() {
+            line.push_str(&format!("；等共 {} 张", failed.len()));
+        }
+    } else if deleted > 0 {
+        line.push_str("（可撤销）");
+    }
+    line
 }

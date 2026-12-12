@@ -1144,3 +1144,53 @@ pub(crate) fn draw_select_menu(p: &P<'_>, w: f32, h: f32, sel: &PvSelect) {
         );
     }
 }
+/// 「清理 90 天前截图…」确认框：遮罩 + 一张小卡 + 两颗按钮（取消在左，是默认结局）。
+///
+/// 与「清理 30 天前」那张共用几何（`cleanup_prompt_geometry`），差别只在中间那两行是
+/// **这一次预演算出来的读数**：点「确认」之前就能看到将删几张、多大，不会"点了才知道"。
+pub(crate) fn draw_shot_cleanup_prompt(
+    p: &P<'_>,
+    w: f32,
+    h: f32,
+    plan: &crate::app_actions::ShotCleanupPlan,
+) {
+    p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
+    let (dialog, buttons) = cleanup_prompt_geometry(w, h);
+    p.overlay_card(dialog, R_MODAL);
+
+    let x = dialog.left + 20.0;
+    let text_w = dialog.right - x - 20.0;
+    p.text(
+        &p.clip("清理 90 天前的截图？", &p.fmt.body, text_w),
+        rect(x, dialog.top + 16.0, text_w, 22.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    p.text(
+        &p.clip(&plan.readout(), &p.fmt.caption, text_w),
+        rect(x, dialog.top + 46.0, text_w, 18.0),
+        &p.fmt.caption,
+        &p.br.fg,
+    );
+    p.text(
+        &p.clip(
+            "删除走回收站（可撤销）；最近 24 小时与最新 20 张不动。",
+            &p.fmt.caption,
+            text_w,
+        ),
+        rect(x, dialog.top + 68.0, text_w, 18.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+
+    let labels = ["取消", "清理 90 天前"];
+    for (i, label) in labels.iter().enumerate() {
+        let (bg, fg) = if i == 1 {
+            (&p.br.danger, &p.br.white)
+        } else {
+            (&p.br.header, &p.br.fg)
+        };
+        p.round(buttons[i], R_CONTROL, bg, Some(&p.br.border));
+        p.text(label, buttons[i], &p.fmt.center_small, fg);
+    }
+}

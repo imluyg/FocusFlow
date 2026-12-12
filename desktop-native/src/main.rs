@@ -114,6 +114,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 // WM_MOUSELEAVE 在 UI::Controls 下（不在 WindowsAndMessaging）：写成裸名字会被当成
 // 匹配任意值的绑定，把后面的滚轮/右键/Esc/关窗分支全变成不可达。
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
@@ -123,7 +124,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, GetLastInputInfo, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
     LASTINPUTINFO, TME_LEAVE, TRACKMOUSEEVENT,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, SHFileOperationW, SetWindowSubclass, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Vector2;
 
@@ -642,6 +646,12 @@ struct App {
     plugin_uninstall: Option<UninstallPrompt>,
     /// 「清理 30 天前」的二次确认（不可撤销那一档的唯一入口）。
     cleanup_confirm: bool,
+    /// 「清理 90 天前截图…」的预演结果；`Some` = 确认框开着。
+    ///
+    /// 与 `cleanup_confirm` 分开是因为这一问要带读数（当前几张 / 将删几张），而那一问
+    /// 的文案是固定的。存在这里而不是画的时候现扫：确认框每帧都会重画，扫目录不该每帧跑
+    /// 一次；而且「预演说了几张」与「真删几张」必须是同一份清单。
+    shot_cleanup: Option<app_actions::ShotCleanupPlan>,
     /// 上一拍开着的那一页（用来认出"关掉/换页"这一个转变）。
     ///
     /// 为什么不在三处关闭动作里各写一遍卸载：那三处迟早会漂移（本仓为"同一个手势的多个出口
@@ -1136,6 +1146,11 @@ mod snapshot_rate_tests;
 #[cfg(test)]
 #[path = "tests/settings_type_tests.rs"]
 mod settings_type_tests;
+
+/// 「清理 90 天前截图…」的状态行（A2 / F-2）：失败必须逐条点名，成功才许说可撤销。
+#[cfg(test)]
+#[path = "tests/shot_cleanup_tests.rs"]
+mod shot_cleanup_tests;
 
 #[cfg(test)]
 #[path = "tests/hotkey_tests.rs"]
