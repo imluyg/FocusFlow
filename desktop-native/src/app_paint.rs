@@ -339,7 +339,6 @@ impl App {
                 clip_event_last: None,
                 clip_ingest_last: None,
                 mica,
-                first_show_comp: false,
                 glass: false,
                 resizing: false,
                 in_size_move: false,
@@ -431,12 +430,11 @@ impl App {
             return;
         }
 
-        // 首帧预建见 `first_show_comp`：合成目标才是隐藏时真能收回那条路径。
-        let created = if self.mica || self.first_show_comp {
-            Target::new_comp(hwnd, dpi, w, h)
-        } else {
-            None
-        };
+        // 无条件先试合成路径：即便 Mica 不可用（Win10 / 远程桌面 / 关掉透明效果），
+        // 不透明的合成目标也照样画；而只有这条路在隐藏时能把 GPU 分配真还回去 ——
+        // `Hwnd` 目标放掉后驱动不还，面板开一次就多留几十 MB（见 docs/memory-baseline.md
+        // §十一）。合成建不起来（老系统/驱动拒绝）才退 `Hwnd`。
+        let created = Target::new_comp(hwnd, dpi, w, h);
         let (t, comp_ok) = match created {
             Some(t) => (Some(t), true),
             None => (Target::new_hwnd(&self.d2d, hwnd, dpi, w, h), false),
@@ -520,9 +518,6 @@ impl App {
     /// 只有目标真是合成那条路才算数：`Hwnd` 目标没有 alpha 通道，开了玻璃只会画出一块黑。
     /// 返回 true 表示档位变了、需要重画一帧，调用方负责 `InvalidateRect`。
     pub(crate) fn glass_ready_after_first_show(&mut self) -> bool {
-        // 无论成没成，这个一次性标志都只活到目标建完为止：之后重建（隐藏再唤出、
-        // WM_DPICHANGED）一律按已经贴好的 `mica` 选路。
-        self.first_show_comp = false;
         if !self.mica {
             return false;
         }

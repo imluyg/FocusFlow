@@ -551,15 +551,6 @@ struct App {
     clip_watcher: Option<focusflow_core::clipboard::Watcher>,
     /// 系统材质贴上了（Win11 Mica）。
     mica: bool,
-    /// 静默启动（`--hidden` / `[gui] start_to_tray`）第一次唤出时要**预建合成目标**。
-    ///
-    /// 为什么不能只看 `mica`：`bring_to_front` 为了不闪白面板，必须在 `ShowWindow` **之前**
-    /// 画第一帧；而 Mica 只能等窗口真的显示之后才贴（见 `GLASS_ON_FIRST_SHOW`），那一刻
-    /// `mica` 还是 false。照 `mica` 选路就退到 `Hwnd` 渲染目标 —— 那一条一旦画过，隐藏时
-    /// 放掉目标也收不回它的 GPU 分配（2026-12-12 现量：隐藏后私有提交仍留 ~43 MB，见
-    /// docs/memory-baseline.md「静默启动首帧」那一节）。于是"开机进托盘、开过一次面板"的
-    /// 用户会全天多背这一块。**只在这一趟首显里为 true，目标建完立刻放下。**
-    first_show_comp: bool,
     /// 现在真的走合成路径（透明/玻璃）。只有 `mica` 且合成成功才为 true。
     glass: bool,
     /// 正在拖拽缩放：这期间页面底色临时变不透明（DWM 背板不跟尺寸，见 `draw`）。

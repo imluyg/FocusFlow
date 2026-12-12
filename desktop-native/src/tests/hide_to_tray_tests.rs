@@ -37,60 +37,47 @@ fn every_tray_hide_releases_the_render_target() {
     );
 }
 
-/// 静默启动（`--hidden` / `[gui] start_to_tray`）的第一帧必须建**合成**目标。
+/// 每一块主窗口渲染目标都**先试合成** —— 它是唯一在隐藏时真能收回 GPU 分配的那条。
 ///
-/// 现量（2026-12-12，release，`tmp\memprobe`，同一台机器）：静默启动 → 唤出面板 → 收进
-/// 托盘 60 s，私有提交停在 **46 MB**，再唤出一次到 62 MB；而**正常启动**（同一份代码、
-/// 同一条消息）走合成目标时，隐藏 6 s 就回到 **8.6 MB**。差别就在首帧选路：
-/// Mica 要等窗口显示之后才贴，首帧却在显示之前画，照 `mica` 选路就落到 `Hwnd` 目标，
-/// 而那一条隐藏时放掉目标也收不回 GPU 分配（NVIDIA 驱动不还）。
+/// 现量（2026-12-12，release，tmp\memprobe，同一台机器）：
+/// · 静默启动的首帧（Mica 还没贴）以前按 mica 选路落到 Hwnd 目标：面板画过一次再收托盘，
+///   私有提交停在 **46 MB**；改走合成后同一状态 **9 MB**（正常启动对照 8.6 MB）。
+/// · FOCUSFLOW_NO_GLASS=1（模拟 Win10 / 远程桌面 / 关掉透明效果）更直接：旧选路在首显
+///   之后逐次上涨 9.5 → 48.9 → 54.4 MB；改成「先试合成」后每次隐藏都回到约 9.5 MB。
 ///
-/// 判据钉三处接线，缺一处这条收益就没了：
-/// ① `ensure_target` 把 `first_show_comp` 算进选路；
-/// ② `bring_to_front` 在 `app.draw(hwnd)` **之前**置位、**之后**放下；
-/// ③ 贴完 Mica 必须走 `glass_ready_after_first_show`，否则目标建对了、玻璃档却没换，
-///    首帧之后整页还是按不透明档画（这台机器上 Mica 就白贴了）。
+/// 判据钉两处：
+/// ① ensure_target 无条件先调 Target::new_comp（不许再出现 if self.mica 的闸；
+///    Hwnd 只做建不起来时的退路）；
+/// ② 首显贴完 Mica 仍要走 glass_ready_after_first_show：首帧是按不透明档画的，目标
+///    对了档没换的话，这台机器上 Mica 就白贴。
 #[test]
-fn the_first_show_prebuilds_a_composition_target() {
+fn every_target_prefers_composition_and_falls_back_to_hwnd() {
     let src = crate::src_scan_util::prod_src();
 
     let at = src
         .find("pub(crate) fn ensure_target(&mut self, hwnd: HWND)")
-        .expect("ensure_target 不见了：首帧选路没人定");
+        .expect("ensure_target 不见了：渲染目标选路没人定");
     let body = &src[at..at
         + src[at..]
             .find("\n    }")
             .expect("ensure_target 函数体没收尾")];
     assert!(
-        body.contains("if self.mica || self.first_show_comp"),
-        "ensure_target 不再把 first_show_comp 算进选路：静默启动的首帧会退回 Hwnd 目标"
+        body.contains("let created = Target::new_comp(hwnd, dpi, w, h);"),
+        "ensure_target 不再无条件先试合成目标：Win10 / 关透明那条路会退回 Hwnd 并漏内存"
+    );
+    assert!(
+        !body.contains("if self.mica"),
+        "合成路径又被 if self.mica 挡住了：Mica 不可用时单靠 Hwnd 目标，隐藏时收不回内存"
+    );
+    assert!(
+        body.contains("Target::new_hwnd(&self.d2d, hwnd, dpi, w, h)"),
+        "合成建不起来时的 Hwnd 退路不见了：那会让整个窗口画不出来"
     );
 
     let at = src
         .find("pub(crate) unsafe fn bring_to_front(hwnd: HWND)")
         .expect("bring_to_front 不见了：首帧没人画");
     let body = &src[at..at + src[at..].find("\n}").expect("bring_to_front 函数体没收尾")];
-    assert!(
-        body.contains("GLASS_ON_FIRST_SHOW.load"),
-        "bring_to_front 不再区分「这一趟是不是静默启动的首显」：那 first_show_comp 就没有主人"
-    );
-    let set = body
-        .find("app.first_show_comp = true")
-        .expect("bring_to_front 没把首帧标志置起来：合成目标不会预建");
-    let draw = body
-        .find("app.draw(hwnd)")
-        .expect("bring_to_front 不再画首帧：白面板那一条又回来了");
-    let clear = body
-        .find("app.first_show_comp = false")
-        .expect("bring_to_front 没把首帧标志放下：之后每次重建都会试着走合成");
-    assert!(
-        set < draw,
-        "首帧标志必须在画之前置位（现在置位排在 draw 后面，第一帧还是 Hwnd 目标）"
-    );
-    assert!(
-        draw < clear,
-        "首帧标志必须在画完之后放下（现在没放下，之后的重建会一直强走合成）"
-    );
     assert!(
         body.contains("app.glass_ready_after_first_show()"),
         "贴完 Mica 没换玻璃档：目标建对了，首帧之后整页仍按不透明档画"
