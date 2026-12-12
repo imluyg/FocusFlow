@@ -466,6 +466,8 @@ pub(crate) enum Ctl {
     BoardLink(u8),
     BoardRow(u8, u8),
     ATab(u8),
+    /// 分析页日历里的一格（值是该序列里的下标）：手型光标与点击共用同一份几何。
+    ChartCell(u16),
     RankPill(u8),
     SetNav(u8),
     /// 设置页里的一行（分组标题不算控件）。
@@ -1086,6 +1088,11 @@ mod calendar_tests;
 #[cfg(test)]
 #[path = "tests/rhythm_tests.rs"]
 mod rhythm_tests;
+
+/// 单日详情：日历格子点开的那一页（几何、标题/摘要、点击与悬停同一份几何）。
+#[cfg(test)]
+#[path = "tests/day_detail_tests.rs"]
+mod day_detail_tests;
 
 #[cfg(test)]
 #[path = "tests/snapshot_rate_tests.rs"]

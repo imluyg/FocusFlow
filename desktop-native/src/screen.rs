@@ -499,11 +499,12 @@ pub(crate) fn draw_screen(
         draw_cleanup_prompt(p, w, h);
     }
 
-    // 模态最后画：它压在所有东西上面。两页各自一份画法，位移与遮罩共用。
+    // 模态最后画：它压在所有东西上面。三页各自一份画法，位移与遮罩共用。
     if let Some(d) = detail {
         match d {
             DetailView::Device(d) => draw_detail(p, w, h, d),
             DetailView::App(a) => draw_app_detail(p, w, h, a),
+            DetailView::Day(d) => draw_day_detail(p, w, h, d),
         }
     }
     // 键盘焦点框压在最上面：两圈 1px 叠成 2px，比单线在浅色底上更看得见。

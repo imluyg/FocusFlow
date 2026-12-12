@@ -12,6 +12,7 @@ pub(super) fn prod_src() -> String {
     for f in [
         include_str!("../mod.rs"),
         include_str!("../app_detail.rs"),
+        include_str!("../day_detail.rs"),
         include_str!("../device_detail.rs"),
         include_str!("../years.rs"),
         include_str!("../aggregates.rs"),

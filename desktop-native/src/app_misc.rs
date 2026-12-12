@@ -307,6 +307,31 @@ impl App {
         }
     }
 
+    /// 单日详情：点分析页「日历」里的某一格。
+    ///
+    /// 查询在 UI 线程上跑：三个读数都按 date_key 精确匹配，走的是按天主键/索引；
+    /// 与设备/应用详情同一量级（最贵的一档也在毫秒级），点了少一两帧，没有到要挪后台
+    /// 线程的那条线。
+    pub(crate) fn open_day_detail(&mut self, hwnd: HWND, date: &str) {
+        let Ok(day) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
+            return;
+        };
+        let mut detail = queries::get_day_detail(day);
+        // 今天那一格在日历上已经并了未落库增量；弹窗读的是库，这里补上同一笔，
+        // 否则同一屏上两处对今天的口径会差一截（键名/应用/小时分项仍只含库值，
+        // 页面另有一句说明）。
+        if day == chrono::Local::now().date_naive() {
+            let pending = crate::collect::pending_today().max(0);
+            detail.pending = pending;
+            detail.total = detail.total.saturating_add(pending);
+        }
+        self.detail = Some(DetailView::Day(detail));
+        tracing_note(&format!("打开单日详情 date={date}"));
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
     pub(crate) fn close_detail(&mut self, hwnd: HWND) {
         if self.detail.take().is_some() {
             tracing_note("关闭设备详情");

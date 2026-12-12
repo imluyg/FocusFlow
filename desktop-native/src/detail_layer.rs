@@ -2,9 +2,10 @@
 //!
 //! 弹层两个矩形、周期文案、均值的分母说明、目标点状态、空板那句话、键位种数说明、
 //! 缺读年份最多念几个。画法仍在 `ui/views/detail.rs`。
+use crate::ui::widgets::{thousands, WEEKDAY_CN};
 use crate::*;
 
-// ===== 详情弹层：设备 / 应用两页 =====
+// ===== 详情弹层：设备 / 应用 / 单日三页 =====
 
 /// 详情弹窗里装的是哪一页。
 ///
@@ -14,6 +15,8 @@ use crate::*;
 pub(crate) enum DetailView {
     Device(focusflow_core::db::queries::DeviceDetail),
     App(focusflow_core::db::queries::AppDetail),
+    /// 分析页日历里点中的那一天：四个读数各带缺读，页面只说这一天的账。
+    Day(focusflow_core::db::queries::DayDetail),
 }
 
 impl DetailView {
@@ -22,6 +25,7 @@ impl DetailView {
         match self {
             Self::Device(_) => detail_rects(w, h),
             Self::App(_) => app_detail_rects(w, h),
+            Self::Day(_) => day_detail_rects(w, h),
         }
     }
 }
@@ -49,6 +53,41 @@ pub(crate) fn app_detail_sub() -> &'static str {
 /// 全是秒，若这里自己写 `{}h{}m`，同一个 5400 秒在两屏上会是两种写法。
 pub(crate) fn app_duration(sec: i64) -> String {
     focusflow_core::format::fmt_compact_duration(sec.max(0))
+}
+
+/// 单日详情弹窗的矩形：比应用详情宽一档（左右两栏：键名榜 + 应用榜），
+/// 高度与应用详情同一量级（底部那条 24 小时分布要留 64 px）。
+pub(crate) fn day_detail_rects(w: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let dw = 640.0_f32.min(w - 40.0);
+    let dh = 540.0_f32.min(h - 40.0);
+    let dialog = rect((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    let close = rect(dialog.right - 42.0, dialog.top + 12.0, 26.0, 26.0);
+    (dialog, close)
+}
+
+/// 单日详情的标题那一行：2026-10-26 · 周一。
+///
+/// 日期串解析不了时交回原串 + “—”，不拿“周一”顶替 —— 那会把一个坏日期说成星期一。
+pub(crate) fn day_title(d: &focusflow_core::db::queries::DayDetail) -> String {
+    let wd = chrono::NaiveDate::parse_from_str(&d.date, "%Y-%m-%d")
+        .ok()
+        .map(|date| WEEKDAY_CN[chrono::Datelike::weekday(&date).num_days_from_monday() as usize])
+        .unwrap_or("—");
+    format!("{} · {}", d.date, wd)
+}
+
+/// 单日详情标题下面那句：次数、活跃时长与键鼠两侧。
+///
+/// 键鼠两侧的分母是**键名榜自己的合计**（key_total），不是 total：榜只汇总已落库的
+/// 键名行，两者本来就会差一截。这里用“其中”两个字，免得读者以为它们加起来等于总数。
+pub(crate) fn day_metric_line(d: &focusflow_core::db::queries::DayDetail) -> String {
+    format!(
+        "共 {} 次 · 活跃 {} · 其中 鼠标 {} / 键盘 {}",
+        thousands(d.total.max(0) as u64),
+        focusflow_core::format::fmt_compact_duration(d.seconds.max(0)),
+        thousands(d.mouse_total.max(0) as u64),
+        thousands(d.keyboard_total.max(0) as u64)
+    )
 }
 
 // ===== 设备详情弹层 =====

@@ -40,8 +40,8 @@ impl App {
                 return;
             }
             TopOwner::DetailModal => {
-                // 弹窗有两个入口（设备 / 应用），矩形跟着里面那一页走；关按钮与"点框外"
-                // 两页共用一条判定，位置来自同一个 `DetailView::rects`。
+                // 弹窗有三个入口（设备 / 应用 / 日历单日），矩形跟着里面那一页走；
+                // 关按钮与"点框外"三页共用一条判定，位置来自同一个 `DetailView::rects`。
                 let Some(d) = self.detail.as_ref() else {
                     return;
                 };
@@ -120,6 +120,26 @@ impl App {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     return;
+                }
+            }
+            // 日历那一屏：点中哪一格就开那一天的详情（下标 = snap.calendar 里的第几天）。
+            // 画、悬停、点击三处读同一个 calendar_geom。
+            if self.atab == 4 {
+                let card = chart_card(analytics_content(w, h));
+                let n = self.snap.lock().map(|s| s.calendar.len()).unwrap_or(0);
+                if n > 0 {
+                    let g = calendar_geom(card, n, calendar_first_offset(n, local_weekday()));
+                    if let Some(i) = calendar_cell_at(&g, n, x, y) {
+                        let date = self
+                            .snap
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.calendar.get(i).map(|(d, _)| d.clone()));
+                        if let Some(date) = date {
+                            self.open_day_detail(hwnd, &date);
+                            return;
+                        }
+                    }
                 }
             }
             return;

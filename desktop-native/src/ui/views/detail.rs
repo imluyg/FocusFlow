@@ -1,10 +1,11 @@
 //! 设备详情弹窗视图（O1.1 从 main.rs 拆出）。
-use crate::ui::widgets::{plot_height, plot_width, rect, share_text, thousands};
+use crate::ui::widgets::{bar_slot, plot_height, plot_width, rect, share_text, thousands};
 use crate::{
-    app_detail_rects, app_detail_sub, app_duration, detail_rects, key_band, key_rows_that_fit,
-    key_table_plan, period_text, P, R_CONTROL, R_MICRO, R_MODAL,
+    app_detail_rects, app_detail_sub, app_duration, day_detail_rects, day_metric_line, day_title,
+    detail_rects, key_band, key_rows_that_fit, key_table_plan, period_text, P, R_CONTROL, R_MICRO,
+    R_MODAL,
 };
-use focusflow_core::db::queries::{AppDetail, DeviceDetail};
+use focusflow_core::db::queries::{AppDetail, DayDetail, DeviceDetail};
 
 pub(crate) fn draw_detail(p: &P<'_>, w: f32, h: f32, d: &DeviceDetail) {
     // 遮罩：整屏压暗，点击它等于关闭。
@@ -378,6 +379,225 @@ pub(crate) fn draw_app_detail(p: &P<'_>, w: f32, h: f32, d: &AppDetail) {
                 16.0,
             ),
             &p.fmt.caption_right,
+            &p.br.muted,
+        );
+    }
+}
+
+/// 单日详情弹窗：点日历里某一天，看这一天的键鼠/应用/小时读数。
+///
+/// 与其他两页共用同一份遮罩、同一套“弹窗开着只认弹窗”的判断；这一页只是把
+/// core 的四个读数摆成左右两栏 + 底部一条 24 小时分布。
+pub(crate) fn draw_day_detail(p: &P<'_>, w: f32, h: f32, d: &DayDetail) {
+    p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
+    let (dialog, close) = day_detail_rects(w, h);
+    p.overlay_card(dialog, R_MODAL);
+
+    let x = dialog.left + 20.0;
+    let right = dialog.right - 20.0;
+    p.text(
+        "某天详情",
+        rect(x, dialog.top + 14.0, 160.0, 22.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    p.round(close, R_CONTROL, &p.br.header, None);
+    p.text("✕", close, &p.fmt.center_small, &p.br.muted);
+
+    let detail_w = right - x;
+    p.text(
+        &p.clip(&day_title(d), &p.fmt.body, detail_w),
+        rect(x, dialog.top + 40.0, detail_w, 20.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    p.text(
+        &p.clip(&day_metric_line(d), &p.fmt.caption, detail_w),
+        rect(x, dialog.top + 62.0, detail_w, 18.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    if !d.unreadable.is_empty() {
+        p.text(
+            &format!("有 {} 项没读上来（数字是下界）", d.unreadable.len()),
+            rect(
+                dialog.left + 120.0,
+                dialog.top + 14.0,
+                detail_w - 120.0,
+                16.0,
+            ),
+            &p.fmt.caption_right,
+            &p.br.muted,
+        );
+    }
+
+    // 今天这一页：日历格子并进了未落库增量，分项（键名/应用/小时）只能读库值，
+    // 所以这半句必须说出来，不能让读者拿总数去对下面的分项。
+    if d.pending > 0 {
+        p.text(
+            &format!(
+                "今日另有 {} 次未落库（只并进上面的总数，不在下面分项里）",
+                thousands(d.pending.max(0) as u64)
+            ),
+            rect(x, dialog.top + 80.0, detail_w, 16.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    // 左右两栏：左键名榜、右应用榜。栏宽按弹窗宽度分，招牌那一行与表头同一行高。
+    let mid = x + detail_w * 0.52;
+    let left_w = mid - x - 14.0;
+    let rx = mid + 14.0;
+    let right_w = right - rx;
+    let list_top = dialog.top + 100.0;
+    let row_h = 18.0;
+
+    // 底部那条 24 小时分布固定占 88 px（标题 + 图 + 刻度）；表能占多少行由它反推。
+    let chart_top = dialog.bottom - 88.0;
+    let fit = (((chart_top - 8.0) - (list_top + 20.0)) / row_h)
+        .floor()
+        .clamp(0.0, 16.0) as usize;
+
+    p.text(
+        &format!(
+            "按键 Top（{} 类 / {} 次）",
+            d.keys.len(),
+            thousands(d.key_total.max(0) as u64)
+        ),
+        rect(x, list_top, left_w, 16.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    if d.keys.is_empty() {
+        p.text(
+            "这一天没有键名记录",
+            rect(x, list_top + 20.0, left_w, row_h),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    } else if fit > 0 {
+        let truncated = d.keys.len() > fit;
+        let shown = if truncated { fit - 1 } else { fit };
+        for (i, (name, count)) in d.keys.iter().take(shown).enumerate() {
+            let yy = list_top + 20.0 + i as f32 * row_h;
+            p.text(
+                &p.clip(name, &p.fmt.caption, left_w - 86.0),
+                rect(x, yy, left_w - 86.0, row_h),
+                &p.fmt.caption,
+                &p.br.fg,
+            );
+            p.text(
+                &thousands((*count).max(0) as u64),
+                rect(x, yy, left_w, row_h),
+                &p.fmt.caption_right,
+                &p.br.muted,
+            );
+        }
+        if truncated {
+            let rest: i64 = d.keys.iter().skip(shown).map(|(_, c)| c).sum();
+            p.text(
+                &format!(
+                    "其余 {} 类 / {} 次",
+                    d.keys.len() - shown,
+                    thousands(rest.max(0) as u64)
+                ),
+                rect(x, list_top + 20.0 + shown as f32 * row_h, left_w, row_h),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+    }
+
+    p.text(
+        &format!(
+            "应用 Top（{} 个 / {}）",
+            d.apps.len(),
+            app_duration(d.app_total)
+        ),
+        rect(rx, list_top, right_w, 16.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    if d.apps.is_empty() {
+        p.text(
+            "这一天没有应用时长记录",
+            rect(rx, list_top + 20.0, right_w, row_h),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    } else if fit > 0 {
+        let truncated = d.apps.len() > fit;
+        let shown = if truncated { fit - 1 } else { fit };
+        for (i, (name, sec)) in d.apps.iter().take(shown).enumerate() {
+            let yy = list_top + 20.0 + i as f32 * row_h;
+            p.text(
+                &p.clip(name, &p.fmt.caption, right_w - 74.0),
+                rect(rx, yy, right_w - 74.0, row_h),
+                &p.fmt.caption,
+                &p.br.fg,
+            );
+            p.text(
+                &app_duration(*sec),
+                rect(rx, yy, right_w, row_h),
+                &p.fmt.caption_right,
+                &p.br.muted,
+            );
+        }
+        if truncated {
+            let rest: i64 = d.apps.iter().skip(shown).map(|(_, s)| s).sum();
+            p.text(
+                &format!(
+                    "其余 {} 个 / {}",
+                    d.apps.len() - shown,
+                    app_duration(rest.max(0))
+                ),
+                rect(rx, list_top + 20.0 + shown as f32 * row_h, right_w, row_h),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+    }
+
+    // 24 小时分布：24 根柱，刻度只标 0/6/12/18（24 个刻度在 640 宽的弹窗里挤不下）。
+    p.text(
+        "24 小时分布",
+        rect(x, chart_top, 120.0, 16.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    if let Some((hour, count)) = d
+        .hourly
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, count)| **count)
+        .filter(|(_, count)| **count > 0)
+    {
+        p.text(
+            &format!("最忙 {hour} 点 · {} 次", thousands((*count).max(0) as u64)),
+            rect(right - 180.0, chart_top, 180.0, 16.0),
+            &p.fmt.caption_right,
+            &p.br.muted,
+        );
+    }
+    let plot = rect(x, chart_top + 18.0, detail_w, 40.0);
+    let max = d.hourly.iter().copied().max().unwrap_or(0).max(1) as f32;
+    for (i, count) in d.hourly.iter().take(24).enumerate() {
+        if *count <= 0 {
+            continue;
+        }
+        let (bx, bw) = bar_slot(plot, 24, i, 2.0);
+        let hh = (*count as f32 / max) * plot_height(plot);
+        if let Some(b) = p.brush(p.pal.accent) {
+            p.round(rect(bx, plot.bottom - hh, bw, hh), R_MICRO, &b, None);
+        }
+    }
+    for hour in [0usize, 6, 12, 18] {
+        let (bx, bw) = bar_slot(plot, 24, hour, 2.0);
+        p.text(
+            &format!("{hour}"),
+            rect(bx - 8.0, plot.bottom + 2.0, bw + 16.0, 14.0),
+            &p.fmt.caption,
             &p.br.muted,
         );
     }

@@ -81,6 +81,17 @@ impl App {
                         return Some(Ctl::ATab(i as u8));
                     }
                 }
+                // 日历那一屏的格子可点（点开单日详情）：手型光标与点击读同一份几何。
+                if self.atab == 4 {
+                    let card = chart_card(analytics_content(w, h));
+                    let n = self.snap.lock().map(|s| s.calendar.len()).unwrap_or(0);
+                    if n > 0 {
+                        let g = calendar_geom(card, n, calendar_first_offset(n, local_weekday()));
+                        if let Some(i) = calendar_cell_at(&g, n, x, y) {
+                            return Some(Ctl::ChartCell(i as u16));
+                        }
+                    }
+                }
             }
             V_PLUGINS => {
                 let card = content_card(w, h, content_top(V_PLUGINS));
