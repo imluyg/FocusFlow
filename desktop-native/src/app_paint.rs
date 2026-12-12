@@ -542,6 +542,12 @@ impl App {
         if unsafe { IsIconic(hwnd) }.as_bool() {
             return;
         }
+        // 剪贴板页被 unload 过（收托盘/最小化）：先重查再画，否则会画出一张"还没有记录"
+        // 的假空列表。放在这里而不是某一条消息里 —— 收托盘唤回、最小化还原、DPI 重建
+        // 最后都会走到 draw，一处兜住三条路。
+        if self.view == V_CLIPBOARD && self.clip_page.needs_reload() {
+            self.reload_clip_page(hwnd, crate::clip_list::ReloadIntent::ResetTop);
+        }
         self.ensure_target(hwnd);
         // 配置每帧问一次：设置页里改主题必须**当下**生效，不能靠"下次重建时才发现"。
         // 贵的那一半（`tokens_for` 现算两套 `Theme`）已经跟着画刷缓存起来了。

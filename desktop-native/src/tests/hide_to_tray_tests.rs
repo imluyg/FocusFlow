@@ -165,17 +165,18 @@ fn hiding_to_tray_unloads_the_clipboard_page_and_showing_reloads_it() {
         "没清附属库连接池：SQLite 页缓存里那约 4 MB 正文还挂着"
     );
 
+    // 重查放在 `draw`：收托盘唤回、最小化还原、DPI 重建最后都走它，一处兜住三条路。
     let at = src
-        .find("pub(crate) unsafe fn bring_to_front(hwnd: HWND)")
-        .expect("bring_to_front 不见了");
-    let body = &src[at..at + src[at..].find("\n}").expect("函数体没收尾")];
+        .find("pub(crate) fn draw(&mut self, hwnd: HWND)")
+        .expect("draw 不见了");
+    let body = &src[at..at + src[at..].find("\n    }").expect("draw 函数体没收尾")];
     assert!(
-        body.contains("app.clip_page.needs_reload()"),
-        "唤回不再检查剪贴板页是不是被放下了"
+        body.contains("self.clip_page.needs_reload()"),
+        "画之前不再检查剪贴板页是不是被放下了"
     );
     assert!(
-        body.contains("app.reload_clip_page(hwnd,"),
-        "唤回时没先重查剪贴板页：首帧会是一张假的空列表"
+        body.contains("self.reload_clip_page(hwnd,"),
+        "画之前没先重查剪贴板页：会画出一张假的空列表"
     );
 
     // `clipboard_page.rs` 不在 `src_scan_util::prod_src()` 的清单里（那份清单是
@@ -218,6 +219,19 @@ fn minimizing_drops_the_render_target_and_restoring_draws() {
     assert!(
         body.contains("app.draw(hwnd)"),
         "还原那一拍没先把目标建好：用户会看到一闪的空面板"
+    );
+    assert!(
+        body.contains("app.clip_page.unload()"),
+        "最小化没放下剪贴板页：从那一页最小化会多背最多 10 MB"
+    );
+    let draw_at = src
+        .find("pub(crate) fn draw(&mut self, hwnd: HWND)")
+        .expect("draw 不见了");
+    let draw_body =
+        &src[draw_at..draw_at + src[draw_at..].find("\n    }").expect("draw 函数体没收尾")];
+    assert!(
+        draw_body.contains("needs_reload()"),
+        "还原时没有地方检查剪贴板页是不是被放下了：会画出一张假空列表"
     );
 
     // 最小化的窗口仍会收到 WM_PAINT；draw 里不早退的话，刚放下的目标会立刻被重建。

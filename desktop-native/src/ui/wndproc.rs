@@ -400,7 +400,13 @@ pub(crate) unsafe extern "system" fn wndproc(
                         app.drop_target();
                         tracing_note("最小化：放下渲染目标");
                     }
+                    // 剪贴板管理页那 500 条正文/缩略图也放下（与收托盘同一条账，见
+                    // `ClipPage::unload`）。还原那一拍会先重查再画。
+                    if app.clip_page.unload() {
+                        focusflow_core::db::connection::clear_aux_cache();
+                    }
                 } else if app.target.is_none() {
+                    // `draw` 会先重查被放下的剪贴板页，再把首帧画好。
                     app.draw(hwnd);
                 }
                 // 拖拽循环里先不动：那会把用户正在进行的拖拽打断，等 `WM_EXITSIZEMOVE`。
