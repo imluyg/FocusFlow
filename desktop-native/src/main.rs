@@ -753,6 +753,15 @@ fn hide_to_tray(app: &mut App, hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     app.drop_target();
+    // 剪贴板管理页那 500 条正文与缩略图跟着收起（现量见 `ClipPage::unload`：开过一次
+    // 这一页再收起，隐藏态私有提交多 8.8 MB）。下次真的要看这一页会先重查。
+    let had_clip_page = app.clip_page.unload();
+    if had_clip_page {
+        // 光清 Vec 收不回全部：那一页是走附属库复用连接查的，500 条正文还在 SQLite 的页缓存里
+        // （本机约 4 MB）。清一次附属库连接池，下次进页重开 —— 2.4 ms 量级，换回这几 MB。
+        // 没开过这一页的人不走这一步：别因为收托盘把插件连接也断一遍。
+        focusflow_core::db::connection::clear_aux_cache();
+    }
 }
 
 /// 开机之后「全局热键」那一格显示开还是关：跟着**真正注册上的组合**走，不跟着配置键走。

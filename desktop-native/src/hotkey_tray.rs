@@ -1028,6 +1028,11 @@ pub(crate) unsafe fn bring_to_front(hwnd: HWND) {
     // 走的是合成目标，见那一节）；贴完由 `glass_ready_after_first_show` 换档并重画。
     if let Some(app) = app_ptr(hwnd) {
         if let Some(app) = (app as *const App as *mut App).as_mut() {
+            // 收进托盘时剪贴板页的数据被放下了（`ClipPage::unload`）：唤回时若还停在
+            // 这一页，先把列表重查回来 —— 否则首帧是一张"还没有记录"的空列表。
+            if app.view == V_CLIPBOARD && app.clip_page.needs_reload() {
+                app.reload_clip_page(hwnd, crate::clip_list::ReloadIntent::ResetTop);
+            }
             app.draw(hwnd);
         }
     }

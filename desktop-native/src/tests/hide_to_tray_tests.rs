@@ -144,3 +144,53 @@ fn the_timer_asks_for_the_idle_working_set_trim() {
         "判据没走纯函数：边界就没法单测，只能靠真等五分钟"
     );
 }
+
+/// 收进托盘必须把剪贴板管理页的数据一起放下，唤回时若还停在那页要先重查。
+///
+/// 现量（2026-12-12，release，500 条 × 8 KB 历史）：开过这一页再收起，隐藏态私有提交
+/// **17.1 MB**，没开过那一页是 **8.3 MB** —— 差 8.8 MB 全是那 500 条正文与缩略图缓存。
+#[test]
+fn hiding_to_tray_unloads_the_clipboard_page_and_showing_reloads_it() {
+    let src = crate::src_scan_util::prod_src();
+    let at = src
+        .find("fn hide_to_tray(app: &mut App, hwnd: HWND)")
+        .expect("hide_to_tray 不见了");
+    let body = &src[at..at + src[at..].find("\n}").expect("函数体没收尾")];
+    assert!(
+        body.contains("app.clip_page.unload()"),
+        "收进托盘不再放下剪贴板页的数据：开过一次这一页就多背最多 8.8 MB"
+    );
+    assert!(
+        body.contains("clear_aux_cache()"),
+        "没清附属库连接池：SQLite 页缓存里那约 4 MB 正文还挂着"
+    );
+
+    let at = src
+        .find("pub(crate) unsafe fn bring_to_front(hwnd: HWND)")
+        .expect("bring_to_front 不见了");
+    let body = &src[at..at + src[at..].find("\n}").expect("函数体没收尾")];
+    assert!(
+        body.contains("app.clip_page.needs_reload()"),
+        "唤回不再检查剪贴板页是不是被放下了"
+    );
+    assert!(
+        body.contains("app.reload_clip_page(hwnd,"),
+        "唤回时没先重查剪贴板页：首帧会是一张假的空列表"
+    );
+
+    // `clipboard_page.rs` 不在 `src_scan_util::prod_src()` 的清单里（那份清单是
+    // 源码扫描守卫的公共口径，往里面加文件会动到别处的计数）—— 这一条单独读它。
+    let clip_src = include_str!("../clipboard_page.rs").replace("\r\n", "\n");
+    let at = clip_src
+        .find("pub fn unload(&mut self)")
+        .expect("ClipPage::unload 不见了");
+    let body = &clip_src[at..at + clip_src[at..].find("\n    }").expect("unload 函数体没收尾")];
+    assert!(
+        body.contains("self.thumbs.borrow_mut().clear()"),
+        "unload 没清缩略图缓存：图片那一路最多 6 MB 还在"
+    );
+    assert!(
+        body.contains("self.items = Vec::new()"),
+        "unload 没放下历史正文"
+    );
+}

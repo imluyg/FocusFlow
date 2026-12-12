@@ -242,6 +242,9 @@ pub struct ClipPage {
     /// 就对最多 500 条文件记录逐条 stat，会让实时筛选的每一键都卡一下 —— 只问**要画出来的**
     /// 那几行（与弹窗同一条口径）。
     missing: std::cell::RefCell<std::collections::HashMap<i64, usize>>,
+    /// 收进托盘时把上面这些正文/缩略图放掉了，下一次真的要看这一页得先重查。
+    /// `unload` 置位、`reload` 清位；`bring_to_front` 据它决定要不要先查再画。
+    unloaded: bool,
 }
 
 impl Default for ClipPage {
@@ -269,7 +272,46 @@ impl ClipPage {
             thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
             thumb_order: std::cell::RefCell::new(std::collections::VecDeque::new()),
             missing: std::cell::RefCell::new(std::collections::HashMap::new()),
+            unloaded: false,
         }
+    }
+
+    /// 收进托盘：把这一页的正文、收藏、统计、缩略图与失效缓存全放下。
+    ///
+    /// 为什么值得（2026-12-12 现量）：500 条 × 8 KB 的剪贴板历史，打开这一页再收起，
+    /// 隐藏态私有提交比"没开过这一页"多 **8.8 MB**（17.1 对 8.3）。那 500 条 `Row` 里的
+    /// `content` 会跟 App 一起全天挂着；图片那一路还有最多 64 份缩略图（约 6 MB）。
+    /// 下次进页/唤回都走 `reload`，等于白白养着一份没人看的清单。
+    ///
+    /// 保留 `mode` 与 `filter`：那是用户的选择，不是数据。
+    ///
+    /// 返回"放下之前真的有没有数据"：调用方据此决定要不要连附属库连接池一起清
+    /// （没开过这一页的人不该因为收托盘把插件连接也断一遍）。
+    pub fn unload(&mut self) -> bool {
+        let had_data = !self.items.is_empty()
+            || !self.snippets.is_empty()
+            || !self.thumb_order.borrow().is_empty();
+        self.items = Vec::new();
+        self.snippets = Vec::new();
+        self.stats = None;
+        self.checked.clear();
+        self.sel = 0;
+        self.scroll = 0;
+        self.multi = false;
+        self.anchor = None;
+        self.status = None;
+        self.history_load_failed = false;
+        self.snippets_load_failed = false;
+        self.thumbs.borrow_mut().clear();
+        self.thumb_order.borrow_mut().clear();
+        self.missing.borrow_mut().clear();
+        self.unloaded = true;
+        had_data
+    }
+
+    /// 这一页的数据被 `unload` 放掉了吗？调用方据此决定"先重查再画"。
+    pub fn needs_reload(&self) -> bool {
+        self.unloaded
     }
 
     /// 取一份已解码的缩略图。读不出来就记一个 `None`，同一张坏图不会每帧都去读盘。
@@ -350,6 +392,7 @@ impl ClipPage {
     /// 重查整页。`intent` 决定选中/视口怎么落（见 `clip_list::settle`）：
     /// 新复制、固定、删除用 `Keep`，进页/换模式/换筛选用 `ResetTop`。
     pub fn reload(&mut self, intent: ReloadIntent, visible: usize) {
+        self.unloaded = false;
         let prev_id = self.selected().map(|r| r.id);
         let prev = Viewport {
             sel: self.sel,
@@ -707,6 +750,50 @@ mod tests {
             thumb_path: None,
             file_paths: Vec::new(),
         }
+    }
+
+    /// 收进托盘时这一页要真的把"数据"放下（正文、收藏、缩略图、失效缓存、选择状态），
+    /// 只留 mode/filter 这种用户选择；并留下"下次要看先重查"的记号。
+    #[test]
+    fn unload_drops_rows_thumbs_and_selection() {
+        let mut p = ClipPage::new();
+        p.items.push(test_row(1, &"x".repeat(8192)));
+        p.snippets.push(test_row(2, "snippet"));
+        p.checked.insert(7);
+        p.multi = true;
+        p.sel = 3;
+        p.scroll = 5;
+        p.status = Some("刚才删了 3 条".to_string());
+        p.thumbs.borrow_mut().insert("k".to_string(), None);
+        p.thumb_order.borrow_mut().push_back("k".to_string());
+        p.missing.borrow_mut().insert(1, 2);
+
+        assert!(
+            p.unload(),
+            "有数据时 unload 要报告真放了东西（调用方据此清连接池）"
+        );
+
+        assert!(
+            p.items.is_empty(),
+            "历史正文没放下：500 条 × 8 KB 会跟 App 全天挂着"
+        );
+        assert!(p.snippets.is_empty(), "收藏没放下");
+        assert!(!p.multi && p.checked.is_empty(), "多选状态没放下");
+        assert_eq!((p.sel, p.scroll), (0, 0), "选中/视口没回到起点");
+        assert!(p.status.is_none(), "上一次操作的提示不该跨隐藏留到下一次");
+        assert!(
+            p.thumbs.borrow().is_empty() && p.thumb_order.borrow().is_empty(),
+            "缩略图缓存没放下：最多 64 份 × 160×160×4 约 6 MB"
+        );
+        assert!(p.missing.borrow().is_empty(), "文件失效缓存没放下");
+        assert!(
+            p.needs_reload(),
+            "放下了却没留记号：唤回时会画出一张假空列表"
+        );
+        assert!(
+            !p.unload(),
+            "已经空了的页不该再报告有数据：那会把连接池白清一遍"
+        );
     }
 
     #[test]
