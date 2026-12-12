@@ -2,7 +2,7 @@
 //!
 //! `ViewState` 与 `V_*` 是页签口径，`content_card`/`left_card`/`win_buttons`/`period_pills` 是版面，
 //! `draw_screen`/`draw_dashboard` 是「一屏」的绘制入口 —— 四个视图的具体画法在 `ui/views/`。
-use crate::app_actions::ShotCleanupPlan;
+use crate::app_actions::{RestorePlan, ShotCleanupPlan};
 use crate::*;
 
 // ===== 一屏内容 =====
@@ -287,6 +287,8 @@ pub(crate) fn draw_screen(
     cleanup_confirm: bool,
     // 「清理 90 天前截图…」的预演结果（`Some` = 确认框开着，里面带着将删张数与字节）。
     shot_cleanup: Option<&ShotCleanupPlan>,
+    // 「从备份恢复…」的预演结果（Some = 确认框开着）。
+    restore_confirm: Option<&RestorePlan>,
     plugin_view: Option<(&str, &focusflow_core::plugins::PluginView)>,
     pv_scroll: i32,
     pv_select: Option<&PvSelect>,
@@ -503,6 +505,9 @@ pub(crate) fn draw_screen(
     }
     if let Some(plan) = shot_cleanup {
         draw_shot_cleanup_prompt(p, w, h, plan);
+    }
+    if let Some(plan) = restore_confirm {
+        draw_restore_prompt(p, w, h, plan);
     }
 
     // 模态最后画：它压在所有东西上面。三页各自一份画法，位移与遮罩共用。

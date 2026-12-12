@@ -110,7 +110,7 @@ fn the_cleanup_line_on_screen_carries_the_missing_safety_net() {
     );
 }
 
-/// 九颗「执行」每颗要有自己那句"正在…"，不许借「正在清理」那句话。
+/// 十颗「执行」每颗要有自己那句"正在…"，不许借「正在清理」那句话。
 ///
 /// 病状在屏上：从前 `run_action` 自己 match `which`，只写了 `0`/`1` 两支，其余六支
 /// （清理、三种导出、导入、换数据文件夹）全落进 `_ => "正在清理 30 天前的数据…"`。
@@ -124,7 +124,7 @@ fn the_cleanup_line_on_screen_carries_the_missing_safety_net() {
 #[test]
 fn each_action_button_names_its_own_busy_line() {
     use super::{action_busy_line, ACTIONS};
-    assert_eq!(ACTIONS.len(), 9, "动作表的本场现量是九颗");
+    assert_eq!(ACTIONS.len(), 10, "动作表的本场现量是十颗");
     for (i, (title, _, busy)) in ACTIONS.iter().enumerate() {
         let line = action_busy_line(i);
         assert_eq!(
@@ -152,6 +152,10 @@ fn each_action_button_names_its_own_busy_line() {
     assert_eq!(
         ACTIONS[8].0, "清理 90 天前截图…",
         "第 9 颗必须还是那颗截图清理钮（追加在末尾）"
+    );
+    assert_eq!(
+        ACTIONS[9].0, "从备份恢复…",
+        "第 10 颗必须还是那颗恢复钮（追加在末尾）"
     );
     assert_eq!(
         action_busy_line(ACTIONS.len()),

@@ -20,6 +20,7 @@ pub(super) fn prod_src() -> String {
         include_str!("../backup_verify.rs"),
         include_str!("../cleanup.rs"),
         include_str!("../reset.rs"),
+        include_str!("../restore.rs"),
     ] {
         let s = f.replace("\r\n", "\n");
         let cut = s.find("#[cfg(test)]").unwrap_or(s.len());

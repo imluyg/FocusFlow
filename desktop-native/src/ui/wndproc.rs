@@ -1256,6 +1256,12 @@ pub(crate) unsafe extern "system" fn wndproc(
                 if let Some(app) = unsafe { app_ptr(hwnd) } {
                     if app.detail.is_some() {
                         app.close_detail(hwnd);
+                    } else if app.restore_confirm.take().is_some() {
+                        // 恢复确认框开着时 Esc = 取消（不写标记、不重启）。
+                        tracing_note("restore-cancel=1");
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
                     } else if app.cleanup_confirm {
                         // 确认框开着时 Esc = 取消（那一颗是默认结局）。
                         app.cleanup_confirm = false;

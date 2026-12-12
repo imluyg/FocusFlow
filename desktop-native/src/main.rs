@@ -652,6 +652,9 @@ struct App {
     /// 的文案是固定的。存在这里而不是画的时候现扫：确认框每帧都会重画，扫目录不该每帧跑
     /// 一次；而且「预演说了几张」与「真删几张」必须是同一份清单。
     shot_cleanup: Option<app_actions::ShotCleanupPlan>,
+    /// 「从备份恢复…」的预演结果；`Some` = 确认框开着。确认之后只写 `restore.pending`
+    /// 标记（真正的替换在下次启动早期做 —— 那时写线程还没起来，库没人开）。
+    restore_confirm: Option<app_actions::RestorePlan>,
     /// 上一拍开着的那一页（用来认出"关掉/换页"这一个转变）。
     ///
     /// 为什么不在三处关闭动作里各写一遍卸载：那三处迟早会漂移（本仓为"同一个手势的多个出口
@@ -723,7 +726,9 @@ struct App {
 /// 连热键都是关的）> 数据目录回落（真历史在原地没人用，界面看着就是"数字全没了"）>
 /// 双计提醒 > 刚搬完告知搬到哪 > 某条热键没注册上。
 /// 后两条原先就在，前三条里新增的那两句此前**只有日志一行**，屏上零信号。
+#[allow(clippy::too_many_arguments)] // 六句候选就是六路信号，打包成结构体只会让调用点多抄一遍
 fn boot_notice(
+    restore_note: Option<String>,
     move_failure: Option<String>,
     config_corrupt: Option<String>,
     data_home_fallback: Option<String>,
@@ -736,7 +741,9 @@ fn boot_notice(
     // **文件日志层没建成放最后** —— 它不改变程序行为（照常记录、照常退出），改变的是
     // "去哪里查原因"：`logs/` 是本仓每个故障的默认下一步，空目录会让人以为什么都没发生。
     // 所以它该说，但不该挤掉更要紧的那句。
-    move_failure
+    // 恢复备份排第一：它是唯一一个**已经改动了用户数据**的启动动作，成败都得先说。
+    restore_note
+        .or(move_failure)
         .or(config_corrupt)
         .or(data_home_fallback)
         .or(legacy_double_count)

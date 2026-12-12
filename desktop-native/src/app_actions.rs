@@ -1,11 +1,11 @@
 //! 设置页与托盘里的动作/开关（从 `main.rs` 抽出，逻辑未改）。
 //!
-//! 设置页底部九颗「执行」的分发（备份/压缩/清理/三份导出/导入/换数据文件夹/清理截图）、自启、
+//! 设置页底部十颗「执行」的分发（备份/压缩/清理/三份导出/导入/换数据文件夹/清理截图/恢复备份）、自启、
 //! 全局热键的开关与重新注册、录入态、看板页开关、采集与暂停、剪贴板开关及其托盘勾。
 use crate::*;
 
 impl App {
-    /// 设置页底部那九颗「执行」：备份 / 压缩 / 清理 / 三种导出 / 导入 / 换数据文件夹 / 清理截图，
+    /// 设置页底部那十颗「执行」：备份 / 压缩 / 清理 / 三种导出 / 导入 / 换数据文件夹 / 清理截图 / 恢复备份，
     /// 都在后台线程跑。点下去那句"正在…"取自 `ACTIONS` 的第三栏（一颗钮一句，
     /// 借不得别人的话 —— 「正在清理」那句在屏上等同于"我正在删不可撤销的明细"）。
     pub(crate) fn run_action(&mut self, hwnd: HWND, which: usize) {
@@ -20,6 +20,16 @@ impl App {
         };
         if which == SHOT_CLEANUP_ACTION && shot_plan.is_none() {
             self.status = Some("截图清理没有预演数据，未执行".to_string());
+            return;
+        }
+        // 恢复的预演结果同一条路子：取走那一刻确认框关闭，清单不再变。
+        let restore_plan = if which == RESTORE_ACTION {
+            self.restore_confirm.take()
+        } else {
+            None
+        };
+        if which == RESTORE_ACTION && restore_plan.is_none() {
+            self.status = Some("恢复没有预演数据，未执行".to_string());
             return;
         }
         self.busy = true;
@@ -248,6 +258,18 @@ impl App {
                             Err(e) => format!("没能安排搬迁：{e}"),
                         }
                     }
+                    9 => match restore_plan {
+                        Some(plan) => match focusflow_core::db::maintenance::write_pending_restore(
+                            &plan.stamp,
+                        ) {
+                            Ok(()) => format!(
+                                "已记录：退出并重新打开 FocusFlow 后执行恢复（{} 份库；恢复前会先留快照）",
+                                plan.units.len()
+                            ),
+                            Err(e) => format!("没能安排恢复：{e}"),
+                        },
+                        None => "恢复没有预演数据，未执行".to_string(),
+                    },
                     8 => match shot_plan {
                         Some(plan) => {
                             let report = recycle_files(&plan.targets);
@@ -775,4 +797,112 @@ pub(crate) fn shot_recycle_line(deleted: usize, bytes: u64, failed: &[(String, S
         line.push_str("（可撤销）");
     }
     line
+}
+// ===== 从备份恢复（A3 / F-1）=====
+
+/// 设置页「从备份恢复…」预演出来的一份计划（确认框上念的就是它）。
+pub(crate) struct RestorePlan {
+    pub(crate) stamp: String,
+    pub(crate) units: Vec<String>,
+    pub(crate) skipped: usize,
+}
+
+impl RestorePlan {
+    /// 同组里不恢复的那几份（别名/插件状态）怎么说；没有就空串。
+    pub(crate) fn side_note(&self) -> String {
+        if self.skipped == 0 {
+            String::new()
+        } else {
+            format!("；另有 {} 份状态文件（别名/插件状态）不恢复", self.skipped)
+        }
+    }
+
+    /// 确认框里那句「将恢复什么」：2026 / clipboard / accounting。
+    pub(crate) fn units_line(&self) -> String {
+        format!(
+            "将恢复 {} 这组：{}",
+            stamp_display(&self.stamp),
+            self.units.join(" / ")
+        )
+    }
+}
+
+/// 20261212_121655 → 2026-12-12 12:16:55（认不出就原样交回，不猜）。
+pub(crate) fn stamp_display(stamp: &str) -> String {
+    let Some((date, time)) = stamp.split_once('_') else {
+        return stamp.to_string();
+    };
+    let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if date.len() != 8 || time.len() < 6 || !is_num(date) || !is_num(time) {
+        return stamp.to_string();
+    }
+    format!(
+        "{}-{}-{} {}:{}:{}",
+        &date[0..4],
+        &date[4..6],
+        &date[6..8],
+        &time[0..2],
+        &time[2..4],
+        &time[4..6]
+    )
+}
+
+/// 有待恢复标记时那句话（设置页与首屏共用同一句）。
+pub(crate) fn pending_restore_note() -> Option<String> {
+    focusflow_core::db::maintenance::pending_restore_stamp().map(|stamp| {
+        format!(
+            "待恢复：{}（退出并重新打开 FocusFlow 后执行）",
+            stamp_display(&stamp)
+        )
+    })
+}
+
+/// 选一份备份 → 按它的时间戳找出整组 → 交回确认框要显示的那份计划。
+///
+/// 返回 Ok(None) = 用户取消了文件对话框（不写状态行，什么都不做）。
+/// 与 CLI 同一条口径：**只认 backup/ 里自己的备份**，从别处拷来的同名文件不许盖库。
+pub(crate) fn plan_restore() -> std::result::Result<Option<RestorePlan>, String> {
+    let backup = focusflow_core::paths::backup_dir();
+    let picked = match std::env::var("FOCUSFLOW_RESTORE_PICK") {
+        // 测试钩子：给了路径就不弹框，验收才能重复跑。
+        Ok(p) => PathBuf::from(p),
+        Err(_) => {
+            let file = rfd::FileDialog::new()
+                .set_title("选择一份备份（按它的时间戳整组恢复）")
+                .set_directory(&backup)
+                .add_filter("备份数据库", &["db"])
+                .pick_file();
+            match file {
+                Some(p) => p,
+                None => return Ok(None),
+            }
+        }
+    };
+    let parent = picked
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("认不出这个路径：{}", picked.display()))?;
+    let backup_c = backup.canonicalize().unwrap_or_else(|_| backup.clone());
+    let parent_c = parent
+        .canonicalize()
+        .map_err(|e| format!("读不回来路径 {}（{e}）", parent.display()))?;
+    if parent_c != backup_c {
+        return Err(format!(
+            "{} 不在备份目录 {} 里；只认 backup/ 下自己的备份",
+            picked.display(),
+            backup.display()
+        ));
+    }
+    let stamp = focusflow_core::db::maintenance::stamp_of_backup_file(&picked)
+        .ok_or_else(|| format!("认不出这个备份文件名的时间戳：{}", picked.display()))?;
+    let sets = focusflow_core::db::maintenance::list_backup_sets()?;
+    let set = sets
+        .iter()
+        .find(|s| s.stamp == stamp)
+        .ok_or_else(|| format!("备份目录里没有时间戳为 {stamp} 的备份组"))?;
+    Ok(Some(RestorePlan {
+        stamp: set.stamp.clone(),
+        units: set.dbs.iter().map(|d| d.unit.clone()).collect(),
+        skipped: set.skipped,
+    }))
 }

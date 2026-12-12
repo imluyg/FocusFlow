@@ -43,6 +43,9 @@ const USAGE: &str = "\
   --apps <天数|today|all>   前台应用使用时长排行（与界面「应用排行」同一口径）
   --hours <天数|today|all>  每小时活跃分布（24 行；「总计」按近 30 天计，与界面同尺）
   --backup                   立即备份全部数据库到 backup/（含轮转与残留清理）
+  --list-backups             列出 backup/ 里可整组恢复的备份（时间戳 / 库 / 大小）
+  --restore <时间戳|文件>    用那一组备份覆盖当前库（需输入 yes；恢复前自动快照）
+                             只恢复数据库：别名与插件状态（.json）不恢复
   --device-keys [周期]       列出设备标识（device_key）与当前展示名，便于手改别名
                              周期同 --devices（天数 | today | all，省略 = 全量）
   --rename-device <匹配> <别名>
@@ -76,7 +79,8 @@ fn max_args(cmd: &str) -> Option<usize> {
         // `--uninstall-plugin <stem> [--purge-state]`
         "--uninstall-plugin" => Some(2),
         "--install-plugin" => Some(1),
-        "--list-years" | "--reset" | "--vacuum" | "--backup" => Some(0),
+        "--list-years" | "--list-backups" | "--reset" | "--vacuum" | "--backup" => Some(0),
+        "--restore" => Some(1),
         _ => None,
     }
 }
@@ -397,6 +401,15 @@ fn run(args: &[String]) -> i32 {
             }
             let db = db::Database::init_readonly();
             print_hours(&db, &args[1])
+        }
+        "--list-backups" => list_backups(),
+        "--restore" => {
+            let Some(arg) = args.get(1) else {
+                eprintln!("用法: --restore <时间戳|备份文件>");
+                eprintln!("  时间戳见 --list-backups（形如 20261212_121655）");
+                return 1;
+            };
+            restore(arg)
         }
         other => {
             eprintln!("未知参数: {other}");
@@ -1223,6 +1236,12 @@ impl Drop for ResetMutexGuard {
 
 #[cfg(windows)]
 fn lock_native_instance(name: &[u16]) -> Result<ResetMutexGuard, String> {
+    lock_native_instance_for(name, "清空统计")
+}
+
+/// 同一把互斥锁，message 按调用方要做的破坏性动作说（恢复要替换年度库，不是清空）。
+#[cfg(windows)]
+fn lock_native_instance_for(name: &[u16], purpose: &str) -> Result<ResetMutexGuard, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -1231,7 +1250,7 @@ fn lock_native_instance(name: &[u16]) -> Result<ResetMutexGuard, String> {
         .map_err(|e| format!("原生端单实例互斥锁创建失败：{e}"))?;
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         let _ = unsafe { CloseHandle(handle) };
-        return Err("FocusFlow 仍在运行，请先从托盘退出后再清空统计".to_string());
+        return Err(format!("FocusFlow 仍在运行，请先从托盘退出后再{purpose}"));
     }
     Ok(ResetMutexGuard(handle))
 }
@@ -1247,6 +1266,22 @@ fn lock_native_for_reset() -> Result<ResetMutexGuard, String> {
 
 #[cfg(not(windows))]
 fn lock_native_for_reset() -> Result<(), String> {
+    Ok(())
+}
+
+/// 恢复走与 `--reset` 同一把单实例锁：正在跑的实例握着写线程与连接，
+/// 这时候替换年度库就是「半份库」。
+#[cfg(windows)]
+fn lock_native_for_restore() -> Result<ResetMutexGuard, String> {
+    let name: Vec<u16> = "Global\\FocusFlow.Native.P0"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    lock_native_instance_for(&name, "恢复备份")
+}
+
+#[cfg(not(windows))]
+fn lock_native_for_restore() -> Result<(), String> {
     Ok(())
 }
 
@@ -1323,6 +1358,167 @@ fn reset(_db: &db::Database) -> i32 {
     }
     println!("所有统计记录已清空 ({} 行)", fmt_thousands(report.deleted));
     0
+}
+
+/// 一份备份文件/时间戳 → 要恢复的那一组的时间戳。
+///
+/// 只认两种输入：`--list-backups` 印出来的时间戳，或 **`backup/` 目录里**的一份备份文件。
+/// 后者必须做目录校验：从别处拷来的同名文件不能拿来盖掉当前库（那也是"顺手做了个
+/// 不在卡片上的功能"）。
+fn restore_stamp_from_arg(arg: &str) -> Result<String, String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Err("恢复的时间戳不能是空的".to_string());
+    }
+    let looks_like_path =
+        trimmed.contains('\\') || trimmed.contains('/') || trimmed.ends_with(".db");
+    if !looks_like_path {
+        return Ok(trimmed.to_string());
+    }
+    let backup = focusflow_core::paths::backup_dir();
+    let raw = std::path::Path::new(trimmed);
+    let path = match raw.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => raw.to_path_buf(),
+        // 只给了一个文件名：按 `backup/` 里的那份算。
+        _ => backup.join(trimmed),
+    };
+    let parent = path.parent().unwrap_or(&backup);
+    let backup_c = backup.canonicalize().unwrap_or_else(|_| backup.clone());
+    let parent_c = parent
+        .canonicalize()
+        .map_err(|e| format!("读不回来路径 {}（{e}）", parent.display()))?;
+    if parent_c != backup_c {
+        return Err(format!(
+            "{} 不在备份目录 {} 里；只认 backup/ 下自己的备份",
+            path.display(),
+            backup.display()
+        ));
+    }
+    focusflow_core::db::maintenance::stamp_of_backup_file(&path)
+        .ok_or_else(|| format!("认不出这个备份文件名的时间戳：{}", path.display()))
+}
+
+/// `--list-backups`：把可整组恢复的备份列出来（时间戳 / 组 / 大小）。
+fn list_backups() -> i32 {
+    let sets = match db::maintenance::list_backup_sets() {
+        Ok(sets) => sets,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    if sets.is_empty() {
+        println!(
+            "备份目录里还没有可恢复的备份组（{}）",
+            focusflow_core::paths::backup_dir().display()
+        );
+        return 0;
+    }
+    println!(
+        "备份目录：{}",
+        focusflow_core::paths::backup_dir().display()
+    );
+    for set in sets {
+        let side = if set.skipped > 0 {
+            format!("（另有 {} 份状态文件，恢复时不包含）", set.skipped)
+        } else {
+            String::new()
+        };
+        println!("  {}  {} 份库{side}", set.stamp, set.dbs.len());
+        for db_file in set.dbs {
+            println!(
+                "      {:<14} {:>9} 字节  {}",
+                db_file.unit, db_file.len, db_file.name
+            );
+        }
+    }
+    0
+}
+
+/// `--restore`：确认后按时间点整组恢复（恢复前自动快照）。
+///
+/// 与 `--reset` 同一套口径：先占一次单实例锁（正在跑的实例还在写库时不许动）、
+/// 把要覆盖的库逐一点名、要一个 yes；没问到（stdin 关了）不算同意。
+fn restore(arg: &str) -> i32 {
+    let stamp = match restore_stamp_from_arg(arg) {
+        Ok(stamp) => stamp,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    // 先做一次快速占锁：原生端可能只有未落库增量，等问完 yes 再发现就太晚了。
+    if let Err(e) = lock_native_for_restore() {
+        eprintln!("{e}；本次没有改动任何数据");
+        return 1;
+    }
+    let sets = match db::maintenance::list_backup_sets() {
+        Ok(sets) => sets,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let Some(set) = sets.iter().find(|s| s.stamp == stamp) else {
+        eprintln!("备份目录里没有时间戳为 {stamp} 的备份组；先 --list-backups 看一眼");
+        return 1;
+    };
+    let units: Vec<&str> = set.dbs.iter().map(|d| d.unit.as_str()).collect();
+    println!(
+        "警告：将用备份 {} 覆盖当前库：{units:?}\n输入 yes 确认: ",
+        set.stamp
+    );
+    if set.skipped > 0 {
+        println!(
+            "      另有 {} 份状态文件（别名/插件状态）不恢复",
+            set.skipped
+        );
+    }
+    println!("      恢复前会先做一次快照；剪贴板原图与截图不在备份里。");
+    use std::io::BufRead;
+    let mut line = String::new();
+    let stdin = std::io::stdin();
+    match classify_confirmation(stdin.lock().read_line(&mut line), &line) {
+        ConfirmRead::Unreadable(why) => {
+            eprintln!("读不到确认输入，已取消（没有改动任何数据）: {why}");
+            return 1;
+        }
+        ConfirmRead::Declined => {
+            println!("已取消");
+            return 0;
+        }
+        ConfirmRead::Approved => {}
+    }
+    let _native_guard = match lock_native_for_restore() {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("{e}；本次没有改动任何数据");
+            return 1;
+        }
+    };
+    match db::maintenance::restore_set(&stamp) {
+        Err(e) => {
+            eprintln!("恢复失败：{e}");
+            1
+        }
+        Ok(report) => {
+            // 快照没兜住 ⇒ 先说那句话（退出码不变：恢复本身做完了）。
+            if let Some(w) = report.snapshot.as_deref() {
+                eprintln!("{w}");
+            }
+            println!(
+                "已从备份 {} 恢复 {} 份库：{:?}",
+                stamp,
+                report.restored.len(),
+                report.restored
+            );
+            if !report.skipped.is_empty() {
+                println!("这些没有恢复（V1 只恢复数据库）：{:?}", report.skipped);
+            }
+            println!("剪贴板原图与截图不在备份里，恢复后保持现状。");
+            0
+        }
+    }
 }
 
 /// `--stats-year <年份>` 的取值口径：1000..=9999（四位数）。
@@ -2722,5 +2918,46 @@ mod tests {
                 "{arm} 要说两句（目标目录 + 结论），两句都得走那个按退出码分流的出口"
             );
         }
+    }
+
+    /// `--restore` 的参数只认 `backup/` 里的备份：从别处拷来的同名文件不许盖当前库。
+    #[test]
+    fn restore_refuses_a_path_outside_the_backup_directory() {
+        use crate::restore_stamp_from_arg;
+        let err = restore_stamp_from_arg(
+            "/definitely-not-a-backup-dir/focusflow_2026_20260101_120000.db",
+        )
+        .expect_err("备份目录外的路径要拒绝");
+        assert!(
+            err.contains("不在备份目录") || err.contains("读不回来"),
+            "拒绝时要说清是目录不对: {err}"
+        );
+        assert_eq!(
+            restore_stamp_from_arg("20260101_120000").expect("时间戳原样通过"),
+            "20260101_120000"
+        );
+        assert!(restore_stamp_from_arg("   ").is_err(), "空时间戳要拒绝");
+    }
+
+    /// 两条新命令的记账：参数上限登记了、分派臂接了，而 `--restore` 必须先占锁、
+    /// 先讨确认，再动库 —— 顺序反了就是「点了 yes 才发现程序还在写」。
+    #[test]
+    fn the_backup_restore_commands_are_wired_end_to_end() {
+        assert_eq!(max_args("--list-backups"), Some(0));
+        assert_eq!(max_args("--restore"), Some(1));
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find("mod tests").expect("测试模块的起点")];
+        assert!(prod.contains("\"--list-backups\" => list_backups()"));
+        assert!(prod.contains("\"--restore\" =>"));
+        let at = prod.find("fn restore(").expect("restore 函数不见了");
+        let rest = &prod[at..];
+        let body = &rest[..rest.find("\nfn ").unwrap_or(rest.len())];
+        let lock = body
+            .find("lock_native_for_restore()")
+            .expect("恢复没抢单实例锁");
+        let confirm = body.find("classify_confirmation(").expect("恢复没讨确认");
+        let run = body.find("restore_set(").expect("恢复没执行 restore_set");
+        assert!(lock < run, "必须先确认原生端没在跑，再替换数据库");
+        assert!(confirm < run, "必须先问 yes，再动库");
     }
 }

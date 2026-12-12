@@ -4,6 +4,7 @@ mod archive;
 mod backup;
 mod cleanup;
 mod reset;
+mod restore;
 mod support;
 
 use super::reset::*;

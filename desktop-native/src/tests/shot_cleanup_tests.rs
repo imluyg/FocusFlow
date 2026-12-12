@@ -57,3 +57,42 @@ fn success_says_the_recycle_bin_is_undoable() {
     let line = shot_recycle_line(4, 1024 * 1024, &[]);
     assert_eq!(line, "已把 4 张截图移进回收站，释放 1.0 MB（可撤销）");
 }
+/// 备份时间戳 → 给人看的时刻；认不出的原样交回（不猜，也不拼出半截）。
+#[test]
+fn backup_stamps_are_shown_as_local_time() {
+    use crate::app_actions::stamp_display;
+    assert_eq!(stamp_display("20261212_121655"), "2026-12-12 12:16:55");
+    assert_eq!(
+        stamp_display("20261212_121655123"),
+        "2026-12-12 12:16:55",
+        "毫秒后缀不影响读数"
+    );
+    for raw in ["", "20261212", "2026-12-12", "abcdefgh_121655"] {
+        assert_eq!(stamp_display(raw), raw, "认不出的原样交回");
+    }
+}
+
+/// 确认框里「另有 N 份状态文件不恢复」这句只在真有那几份时才说。
+#[test]
+fn the_restore_dialog_names_the_sidecars_only_when_there_are_some() {
+    use crate::app_actions::RestorePlan;
+    let none = RestorePlan {
+        stamp: "20261212_121655".to_string(),
+        units: vec!["2026".to_string(), "clipboard".to_string()],
+        skipped: 0,
+    };
+    assert_eq!(none.side_note(), "");
+    assert!(none.units_line().contains("2026 / clipboard"));
+    assert!(none.units_line().contains("2026-12-12 12:16:55"));
+
+    let some = RestorePlan {
+        stamp: "20261212_121655".to_string(),
+        units: vec!["2026".to_string()],
+        skipped: 3,
+    };
+    assert!(
+        some.side_note().contains("3 份状态文件"),
+        "要说清有几份不恢复: {}",
+        some.side_note()
+    );
+}

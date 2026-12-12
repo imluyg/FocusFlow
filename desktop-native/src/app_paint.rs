@@ -25,6 +25,25 @@ impl App {
         focusflow_core::logger::init_logging();
         focusflow_core::logger::install_panic_hook();
         focusflow_core::logger::set_panic_notifier(Some(show_panic_notice));
+        // 上一回在设置页点过「从备份恢复…」：标记在这里兑现。位置刻意放在 collect::start
+        // 之前 —— 那时写线程还没起来、库还没人开，整组替换是安全的；失败也要落日志并上首屏
+        // （恢复是破坏性操作，不能只在 logs/ 里说一句话）。
+        let restore_report = focusflow_core::db::maintenance::run_pending_restore();
+        let restore_note = restore_report.as_ref().map(|r| match &r.error {
+            Some(why) => format!("备份恢复失败：{why}"),
+            None => format!(
+                "已从备份恢复 {} 份库（跳过 {} 份状态文件）；恢复前快照：{}；剪贴板原图与截图不在备份里",
+                r.restored.len(),
+                r.skipped.len(),
+                match &r.snapshot {
+                    Some(warning) => format!("有洞（{warning}）"),
+                    None => "已完成".to_string(),
+                }
+            ),
+        });
+        if let Some(note) = &restore_note {
+            tracing_note(note);
+        }
         // 采集按 `[collector] enabled`（默认开）：它一起来就是全局键鼠钩子。
         // 打开时这里先起采集，再读第一份快照 —— 这样「今日」从第一帧
         // 就带着未落库增量（否则首帧会少一截）。
@@ -97,6 +116,7 @@ impl App {
                 )
             });
             let boot_status = boot_notice(
+                restore_note,
                 move_notice
                     .as_ref()
                     .map(|n| format!("注意：{}（{}）", n.detail, n.step)),
@@ -382,6 +402,7 @@ impl App {
                 plugin_uninstall: None,
                 cleanup_confirm: false,
                 shot_cleanup: None,
+                restore_confirm: None,
                 plugin_panel_was: None,
                 pv_scroll: 0,
                 pv_select: None,
@@ -613,6 +634,7 @@ impl App {
                 && self.detail.is_none()
                 && !self.cleanup_confirm
                 && self.shot_cleanup.is_none()
+                && self.restore_confirm.is_none()
                 && self.plugin_uninstall.is_none()
                 && self.pv_modal.is_none()
                 && self.pv_select.is_none();
@@ -698,6 +720,7 @@ impl App {
                 self.plugin_uninstall.as_ref(),
                 self.cleanup_confirm,
                 self.shot_cleanup.as_ref(),
+                self.restore_confirm.as_ref(),
                 pv,
                 pv_scroll,
                 self.pv_select.as_ref(),

@@ -26,6 +26,7 @@ mod backup_retention;
 mod backup_verify;
 mod cleanup;
 mod reset;
+mod restore;
 
 // 对外仍是 `db::maintenance::*` 这一层路径（其它 crate 在用），公开项在这里转出去；
 // 私有助手用 glob 引进来，供本文件余下的代码与 `tests.rs` 的 `use super::*` 使用。
@@ -41,6 +42,11 @@ pub use cleanup::{
     vacuum_all, vacuum_line, vacuum_path, CleanupReport, MaintenanceReport,
 };
 pub use reset::{delete_key_today, heal_daily_consistency, reset_all_data};
+pub use restore::{
+    list_backup_sets, parse_backup_db_name, pending_restore_path, pending_restore_stamp,
+    restore_set, run_pending_restore, stamp_of_backup_file, write_pending_restore, BackupFile,
+    BackupSet, RestoreReport, PENDING_RESTORE_FILE,
+};
 // 这两项本来就是 `pub(crate)`，`queries/migration/manager/edge_history` 按全路径在用。
 use archive::*;
 use backup::*;

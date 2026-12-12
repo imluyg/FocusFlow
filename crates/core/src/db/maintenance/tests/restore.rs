@@ -1,0 +1,243 @@
+#![allow(unused_imports)]
+
+use super::super::restore::*;
+use super::super::*;
+use super::support::*;
+
+/// 一套只有年度库的现场：写入一条 `daily_counts`，返回这一年的路径。
+fn seed_year(year: i32, date_key: i64, count: i64) -> std::path::PathBuf {
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).expect("开年度库");
+        connection::ensure_schema(&conn, year).expect("建表");
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (?1, ?2)",
+            rusqlite::params![date_key, count],
+        )
+        .expect("种一行");
+    }
+    queries::invalidate_years_cache();
+    path
+}
+
+/// 不走连接池的读：恢复之后池里那份句柄还指着旧文件，读了会给出旧值。
+fn read_count(path: &std::path::Path, date_key: i64) -> i64 {
+    let conn = rusqlite::Connection::open(path).expect("直接开库");
+    conn.query_row(
+        "SELECT COALESCE(SUM(count), 0) FROM daily_counts WHERE date_key = ?1",
+        [date_key],
+        |r| r.get(0),
+    )
+    .expect("读那一行")
+}
+
+/// 同一组的 stamp（刚备份完那一组就是最新的一组）。
+fn newest_stamp() -> String {
+    list_backup_sets().expect("列备份组").remove(0).stamp
+}
+
+#[test]
+fn restoring_a_set_brings_the_year_database_back() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_roundtrip");
+    let year = 2026;
+    let path = seed_year(year, 1, 111);
+    let outcome = backup_database(5);
+    assert!(outcome.is_complete(), "夹具前提：这一轮备份要成功");
+    let stamp = newest_stamp();
+    assert!(
+        list_backup_sets()
+            .unwrap()
+            .iter()
+            .find(|s| s.stamp == stamp)
+            .unwrap()
+            .dbs
+            .iter()
+            .any(|d| d.unit == year.to_string()),
+        "夹具前提：这一组里要有 {year} 年度库"
+    );
+
+    // 备份之后再改库：恢复要把它改回 111。
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 999 WHERE date_key = 1", [])
+            .unwrap();
+    }
+    assert_eq!(read_count(&path, 1), 999, "夹具前提：库已经被改过");
+
+    let sets_before = list_backup_sets().expect("列备份组").len();
+    let report = restore_set(&stamp).expect("整组恢复应当成功");
+    assert!(report.error.is_none());
+    // 恢复前必须留一份快照："整组恢复"最怕的就是没有退路。
+    let sets_after = list_backup_sets().expect("列备份组");
+    assert!(
+        sets_after.len() > sets_before,
+        "恢复前没有留快照：{} → {}",
+        sets_before,
+        sets_after.len()
+    );
+    assert!(
+        sets_after
+            .iter()
+            .any(|s| s.stamp != stamp && s.dbs.iter().any(|d| d.unit == year.to_string())),
+        "快照里要有这一年的库"
+    );
+    assert!(
+        report
+            .restored
+            .iter()
+            .any(|n| n.contains(&format!("_{year}_"))),
+        "报告里要说出恢复了哪一份: {:?}",
+        report.restored
+    );
+    assert_eq!(read_count(&path, 1), 111, "恢复后要回到备份时点");
+    for suffix in ["-wal", "-shm"] {
+        assert!(
+            !crate::data_location::with_suffix(&path, suffix).exists(),
+            "恢复后不该留下 {suffix} 残留"
+        );
+    }
+}
+
+#[test]
+fn a_corrupt_backup_rejects_the_whole_group_and_touches_nothing() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_corrupt");
+    let year = 2026;
+    let path = seed_year(year, 2, 5);
+    backup_database(5);
+    let stamp = newest_stamp();
+
+    // 同一组里塞一份打不开的"附属库备份"：整组必须拒绝。
+    let junk = paths::backup_dir().join(format!("focusflow_clipboard_{stamp}.db"));
+    std::fs::write(&junk, b"this is not a sqlite database").unwrap();
+
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 777 WHERE date_key = 2", [])
+            .unwrap();
+    }
+    let err = restore_set(&stamp).expect_err("坏备份必须整组拒绝");
+    assert!(
+        err.contains("整组拒绝恢复") && err.contains("当前库一份未动"),
+        "拒绝时要说明当前库没动: {err}"
+    );
+    assert_eq!(read_count(&path, 2), 777, "被拒的那一轮不许改动任何库");
+}
+
+#[test]
+fn an_unrecognised_group_name_is_refused_before_anything_is_replaced() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_bad_unit");
+    let year = 2026;
+    let path = seed_year(year, 3, 21);
+    backup_database(5);
+    let stamp = newest_stamp();
+    // 组名带 '-' 拼不出目标库：与 aux_db_name 同一把尺子，整组拒绝。
+    let valid = paths::backup_dir().join(format!("focusflow_2026_{stamp}.db"));
+    let weird = paths::backup_dir().join(format!("focusflow_weird-name_{stamp}.db"));
+    std::fs::copy(&valid, &weird).unwrap();
+
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 888 WHERE date_key = 3", [])
+            .unwrap();
+    }
+    let err = restore_set(&stamp).expect_err("组名认不出来要拒绝");
+    assert!(
+        err.contains("对不上任何目标库"),
+        "要说清是组名的问题: {err}"
+    );
+    assert_eq!(read_count(&path, 3), 888, "整组拒绝时当前库一份不动");
+}
+
+#[test]
+fn listing_groups_by_stamp_and_counts_the_json_side_cars() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_listing");
+    let dir = paths::backup_dir();
+    // 手工摆两组：一组 2026 + clipboard，附一份同 stamp 的 json；另一组只一个年份。
+    for name in [
+        "focusflow_2026_20260101_120000.db",
+        "focusflow_clipboard_20260101_120000.db",
+        "focusflow_state_x_field_20260101_120000.json",
+        "focusflow_2025_20251231_235959.db",
+        "focusflow_2026_20260102_000000.db-wal",
+    ] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let sets = list_backup_sets().expect("列备份组");
+    assert_eq!(sets.len(), 2, "两个时间戳 = 两组: {sets:?}");
+    assert_eq!(sets[0].stamp, "20260101_120000", "按时间倒序");
+    assert_eq!(sets[0].dbs.len(), 2);
+    assert_eq!(sets[0].skipped, 1, "同组的 json 要点名, wal 不算");
+    assert_eq!(sets[1].stamp, "20251231_235959");
+}
+
+#[test]
+fn pending_restore_runs_once_and_clears_the_marker() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_pending");
+    let year = 2026;
+    let path = seed_year(year, 4, 42);
+    backup_database(5);
+    let stamp = newest_stamp();
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 7 WHERE date_key = 4", [])
+            .unwrap();
+    }
+    write_pending_restore(&stamp).expect("写标记");
+    assert_eq!(pending_restore_stamp().as_deref(), Some(stamp.as_str()));
+
+    let report = run_pending_restore().expect("标记存在就该跑一次");
+    assert!(report.error.is_none(), "这一轮应当成功: {report:?}");
+    assert!(!pending_restore_path().exists(), "成功后标记要删掉");
+    assert_eq!(read_count(&path, 4), 42, "启动时执行的那一次要真的恢复");
+    assert!(run_pending_restore().is_none(), "标记没了就不该再跑");
+}
+
+#[test]
+fn a_failed_pending_restore_renames_the_marker_instead_of_retrying_forever() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_pending_fail");
+    std::fs::write(
+        pending_restore_path(),
+        "stamp=19990101_000000
+",
+    )
+    .unwrap();
+    let report = run_pending_restore().expect("有标记就要交回一份报告");
+    let why = report.error.as_deref().expect("失败必须把原因带回来");
+    assert!(why.contains("没有时间戳"), "要说清是哪一步失败: {why}");
+    assert!(!pending_restore_path().exists(), "失败后原标记要改名");
+    let leftover: Vec<String> = std::fs::read_dir(paths::data_dir())
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| n.starts_with("restore.pending.failed-"))
+        .collect();
+    assert_eq!(leftover.len(), 1, "失败的那一份要留档: {leftover:?}");
+}
+
+#[test]
+fn backup_names_parse_from_the_tail_so_underscored_units_survive() {
+    assert_eq!(
+        parse_backup_db_name("focusflow_2026_20260101_120000.db"),
+        Some(("20260101_120000".to_string(), "2026".to_string()))
+    );
+    assert_eq!(
+        parse_backup_db_name("focusflow_edge_history_20260101_120000123.db"),
+        Some(("20260101_120000123".to_string(), "edge_history".to_string()))
+    );
+    for bad in [
+        "focusflow_2026.db",
+        "focusflow_2026_20260101.db",
+        "focusflow_2026_20260101_120000.db-wal",
+        "backup.txt",
+    ] {
+        assert_eq!(parse_backup_db_name(bad), None, "{bad} 不该认成备份库");
+    }
+    let p = std::path::Path::new("E:\\x\\focusflow_clipboard_20260101_120000.db");
+    assert_eq!(stamp_of_backup_file(p).as_deref(), Some("20260101_120000"));
+}

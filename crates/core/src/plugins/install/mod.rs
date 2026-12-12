@@ -46,7 +46,11 @@ fn meta_path(stem: &str) -> PathBuf {
     paths::plugin_state_path(stem).join(META_FILE)
 }
 
-fn replace_file(tmp: &Path, target: &Path) -> Result<(), String> {
+/// 同目录临时文件 → 目标的原子替换（恢复备份与插件安装共用这一份）。
+///
+/// 目标在 ⇒ `ReplaceFileW`（目标那一份要么原样、要么整个换成新的，没有中间态）；
+/// 目标不在 ⇒ `rename`。Windows 上 rename 到已存在的文件会失败，所以两条都要。
+pub(crate) fn replace_file(tmp: &Path, target: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

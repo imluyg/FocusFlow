@@ -470,6 +470,26 @@ impl App {
             // 点空白都算走了。值框那一支随后会重新置位；不清的话，提示画在原分类里
             // 已经看不见，下一下按键却仍被静默写进旧行。
             self.capturing = None;
+            // 从备份恢复确认开着：只认那两颗按钮；点框外/取消都算取消。
+            if self.restore_confirm.is_some() {
+                let (dialog, buttons) = cleanup_prompt_geometry(w, h);
+                let run = cleanup_choice_at(dialog, buttons, x, y);
+                let inside = hit(dialog, x, y);
+                let cancel_btn = hit(buttons[0], x, y);
+                if run {
+                    tracing_note("restore-run=1");
+                    self.run_action(hwnd, RESTORE_ACTION);
+                } else {
+                    self.restore_confirm = None;
+                    if !inside || cancel_btn {
+                        tracing_note("restore-cancel=1");
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                return;
+            }
             // 截图清理确认开着：只认那两颗按钮；点框外/取消都算取消。
             if self.shot_cleanup.is_some() {
                 let (dialog, buttons) = cleanup_prompt_geometry(w, h);
@@ -574,6 +594,22 @@ impl App {
                             }
                             Err(e) => {
                                 self.status = Some(format!("算不了截图占用：{e}"));
+                            }
+                        }
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    SItem::Action(a) if a == RESTORE_ACTION => {
+                        match app_actions::plan_restore() {
+                            Ok(Some(plan)) => {
+                                self.restore_confirm = Some(plan);
+                                tracing_note("restore-confirm=1");
+                            }
+                            // 用户在文件对话框里按了取消：什么都不做，也不改状态行。
+                            Ok(None) => {}
+                            Err(e) => {
+                                self.status = Some(format!("没有安排恢复：{e}"));
                             }
                         }
                         unsafe {

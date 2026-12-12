@@ -1194,3 +1194,56 @@ pub(crate) fn draw_shot_cleanup_prompt(
         p.text(label, buttons[i], &p.fmt.center_small, fg);
     }
 }
+/// 「从备份恢复…」确认框：遮罩 + 一张小卡 + 两颗按钮（取消在左，是默认结局）。
+///
+/// 与「清理 30 天前」「清理 90 天前截图」两张共用几何，中间两行是这一次选中的那一组：
+/// 哪一刻、哪几个库、要不要重启才执行。恢复是破坏性操作，先留快照那一句必须写在框里。
+pub(crate) fn draw_restore_prompt(
+    p: &P<'_>,
+    w: f32,
+    h: f32,
+    plan: &crate::app_actions::RestorePlan,
+) {
+    p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
+    let (dialog, buttons) = cleanup_prompt_geometry(w, h);
+    p.overlay_card(dialog, R_MODAL);
+
+    let x = dialog.left + 20.0;
+    let text_w = dialog.right - x - 20.0;
+    p.text(
+        &p.clip("从备份恢复当前库？", &p.fmt.body, text_w),
+        rect(x, dialog.top + 16.0, text_w, 22.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    p.text(
+        &p.clip(&plan.units_line(), &p.fmt.caption, text_w),
+        rect(x, dialog.top + 46.0, text_w, 18.0),
+        &p.fmt.caption,
+        &p.br.fg,
+    );
+    p.text(
+        &p.clip(
+            &format!(
+                "当前库会先留一份快照；恢复在下次启动时执行{}。剪贴板原图与截图不在备份里。",
+                plan.side_note()
+            ),
+            &p.fmt.caption,
+            text_w,
+        ),
+        rect(x, dialog.top + 68.0, text_w, 18.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+
+    let labels = ["取消", "记录恢复"];
+    for (i, label) in labels.iter().enumerate() {
+        let (bg, fg) = if i == 1 {
+            (&p.br.danger, &p.br.white)
+        } else {
+            (&p.br.header, &p.br.fg)
+        };
+        p.round(buttons[i], R_CONTROL, bg, Some(&p.br.border));
+        p.text(label, buttons[i], &p.fmt.center_small, fg);
+    }
+}

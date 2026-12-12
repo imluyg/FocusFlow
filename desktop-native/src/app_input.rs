@@ -2,6 +2,7 @@
 //!
 //! `control_at` 是命中测试的单一入口（顺序与 `on_click` 一致）；另有滚动条拖拽三件、
 //! 键盘停格/移动/激活、设置搜索聚焦与左右页签切换。鼠标移动/点击本身仍在 `main.rs`。
+use crate::app_actions::pending_restore_note;
 use crate::*;
 
 impl App {
@@ -566,6 +567,7 @@ impl App {
         if self.detail.is_some()
             || self.cleanup_confirm
             || self.shot_cleanup.is_some()
+            || self.restore_confirm.is_some()
             || self.plugin_uninstall.is_some()
             || self.pv_modal.is_some()
             || self.pv_select.is_some()
@@ -620,6 +622,7 @@ impl App {
         self.pv_hover = None;
         self.cleanup_confirm = false;
         self.shot_cleanup = None;
+        self.restore_confirm = None;
         self.kbd_focus = None;
         self.tooltip_ready = false;
         self.tooltip_text = None;
@@ -629,6 +632,11 @@ impl App {
         self.capturing = None;
         if i == V_SETTINGS {
             self.place_search_edit(hwnd);
+            // 有待恢复标记时进设置页就把那句话放回状态行：这条标记只在下次启动才兑现，
+            // 用户回头想知道「我刚才安排的那件事还在不在」只能看这里。
+            if self.status.is_none() {
+                self.status = pending_restore_note();
+            }
         } else {
             self.hide_search_edit();
         }

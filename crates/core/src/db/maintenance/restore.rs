@@ -1,0 +1,408 @@
+//! 从 `backup/` 的一组备份恢复数据库（F-1 core 那一半）。
+//!
+//! **V1 口径：按时间点整组恢复。** 备份文件名里的时间戳把同一轮写出的库串成一组
+//! （年度库 + clipboard/accounting 等附属库）；`state/*.json`（别名、插件状态）与
+//! 截图、剪贴板原图**不在备份范围内**（见 `backup.rs` 的备份范围注释），恢复报告里点名。
+//!
+//! 三条纪律：
+//! 1. **先验后动**：整组每一份都先 `verify_backup`（只读三态判定），任何一份不过 ⇒
+//!    整组拒绝、当前库一份不动。这里刻意不用会删坏文件的 `verify_backup_file` ——
+//!    恢复场景里"用户点开的那份备份"不能因为一次校验失败就被自己删掉。
+//! 2. **先留退路**：替换前 `snapshot_before_destructive("restore")`。
+//! 3. **失败说清楚**：换到一半失败就停下，报告里带着"已换了哪几份、哪一份没换、
+//!    恢复前快照在哪"，不许只回一句"失败"。
+
+use super::*;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// 待恢复标记的文件名（落在 `data/` 下）：`stamp=...` 加每份库一行。
+///
+/// 与「更改数据文件夹」的 `[paths] data_migrate_from` 同一套口径 —— 破坏性操作不热切
+/// 正在被写线程打开的库，只留标记，下次启动早期执行。
+pub const PENDING_RESTORE_FILE: &str = "restore.pending";
+
+/// 备份目录里的一份库。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFile {
+    /// 文件名（`focusflow_<组>_<日期>_<时刻>.db`），报告与点名都用它。
+    pub name: String,
+    /// 组名：四位年份（年度库）或附属库名字（`clipboard` / `accounting` / …）。
+    pub unit: String,
+    pub path: PathBuf,
+    pub len: u64,
+}
+
+/// 同一个时间戳的一整组备份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupSet {
+    /// `YYYYMMDD_HHMMSS[mmm]`，字典序即时间序。
+    pub stamp: String,
+    pub dbs: Vec<BackupFile>,
+    /// 同一轮写出的 `.json`（别名 / 插件状态）有几份 —— V1 不恢复，报告里点名。
+    pub skipped: usize,
+}
+
+/// 一次恢复的结局。失败时 `error` 有值、`restored` 里是**已经换掉**的那几份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub restored: Vec<String>,
+    pub skipped: Vec<String>,
+    /// `Some(...)` = 恢复前的兜底快照没兜全（那句话必须递给用户），`None` = 快照成功。
+    pub snapshot: Option<String>,
+    /// 失败原因。启动时执行待恢复标记失败也靠它把话带回首屏。
+    pub error: Option<String>,
+}
+
+/// 从备份文件名拆出 `(时间戳, 组名)`；不是备份库的形状交 `None`。
+///
+/// 与 `backup.rs::backup_stamp` 同一把尺子：**从尾部**取两段（组名自带下划线，
+/// `focusflow_edge_history_20260101_000000.db` 从头部数会拿到 `history`）。
+pub fn parse_backup_db_name(file_name: &str) -> Option<(String, String)> {
+    let stem = file_name.strip_prefix("focusflow_")?.strip_suffix(".db")?;
+    let mut parts = stem.rsplitn(3, '_');
+    let time = parts.next()?;
+    let date = parts.next()?;
+    let unit = parts.next()?;
+    let is_num = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    if unit.is_empty()
+        || !is_num(date, 8)
+        || time.len() < 6
+        || !time.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((format!("{date}_{time}"), unit.to_string()))
+}
+
+/// 任意一份备份旁证文件（`.json` 状态、`SUSPECT` 说明…）的时间戳。
+///
+/// 只用来数"这一组里还有几份没恢复的东西"，认不出就 `None`（不猜）。
+fn stamp_of_any_backup_file(file_name: &str) -> Option<String> {
+    let stem = file_name.rsplit_once('.')?.0;
+    let mut parts = stem.rsplitn(3, '_');
+    let time = parts.next()?;
+    let date = parts.next()?;
+    let unit = parts.next()?;
+    let is_num = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    if unit.is_empty()
+        || !is_num(date, 8)
+        || time.len() < 6
+        || !time.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{date}_{time}"))
+}
+
+/// 一份备份文件的路径 → 时间戳（CLI 的 `--restore <文件>` 用它）。
+pub fn stamp_of_backup_file(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_backup_db_name)
+        .map(|(stamp, _)| stamp)
+}
+
+/// 列 `backup/` 里所有能整组恢复的备份，按时间倒序。
+///
+/// 目录不存在 ⇒ 空清单（新装没有备份不是错误）；目录读不出来 ⇒ `Err`。
+pub fn list_backup_sets() -> std::result::Result<Vec<BackupSet>, String> {
+    let dir = paths::backup_dir();
+    let rd =
+        std::fs::read_dir(&dir).map_err(|e| format!("读不了备份目录 {}: {e}", dir.display()))?;
+    let mut db_by_stamp: BTreeMap<String, Vec<BackupFile>> = BTreeMap::new();
+    let mut skipped_by_stamp: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in rd {
+        let Ok(entry) = entry else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.ends_with(".db") {
+            let Some((stamp, unit)) = parse_backup_db_name(&name) else {
+                continue;
+            };
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            db_by_stamp.entry(stamp).or_default().push(BackupFile {
+                name,
+                unit,
+                path: entry.path(),
+                len,
+            });
+        } else if let Some(stamp) = stamp_of_any_backup_file(&name) {
+            // WAL/SHM 是残留不是"没恢复的一项"。
+            if !name.ends_with("-wal") && !name.ends_with("-shm") {
+                *skipped_by_stamp.entry(stamp).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut sets: Vec<BackupSet> = db_by_stamp
+        .into_iter()
+        .map(|(stamp, mut dbs)| {
+            dbs.sort_by(|a, b| a.unit.cmp(&b.unit));
+            let skipped = skipped_by_stamp.get(&stamp).copied().unwrap_or(0);
+            BackupSet {
+                stamp,
+                dbs,
+                skipped,
+            }
+        })
+        .collect();
+    sets.sort_by(|a, b| b.stamp.cmp(&a.stamp));
+    Ok(sets)
+}
+
+/// 组名 → 恢复目标路径。认不出就 `None`（整组拒绝，不许恢复一半）。
+fn target_for_unit(unit: &str) -> Option<PathBuf> {
+    if unit.len() == 4 && unit.bytes().all(|b| b.is_ascii_digit()) {
+        return unit
+            .parse::<i32>()
+            .ok()
+            .filter(|y| (1000..=9999).contains(y))
+            .map(paths::year_db_path);
+    }
+    let target = paths::data_dir().join(format!("focusflow_{unit}.db"));
+    // 与备份/导入同一把尺子复核：认不出的组名不许拼成一个没人认的库。
+    if aux_db_name(&target).as_deref() == Some(unit) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn remove_suffix(target: &Path, suffix: &str) {
+    let path = crate::data_location::with_suffix(target, suffix);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("{} 清不掉（{e}）", path.display()),
+    }
+}
+
+/// 同一时间戳里没被恢复的那几份（`.json` 状态等），按文件名排出。
+fn skipped_names_for(stamp: &str) -> Vec<String> {
+    let dir = paths::backup_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|name| !name.ends_with(".db"))
+        .filter(|name| stamp_of_any_backup_file(name).as_deref() == Some(stamp))
+        .filter(|name| !name.ends_with("-wal") && !name.ends_with("-shm"))
+        .collect();
+    out.sort();
+    out
+}
+
+fn snapshot_state(snapshot: &Option<String>) -> String {
+    match snapshot {
+        Some(w) => format!("恢复前快照有洞：{w}"),
+        None => "恢复前快照已完成".to_string(),
+    }
+}
+
+/// 按时间点整组恢复。
+///
+/// 顺序：列组 → 整组校验（只读）→ 算目标 → 快照 → 逐份临时文件 + 原子替换 → 清
+/// `-wal/-shm`。任何一步失败都停在那里，错误信息里带"已换了哪几份、快照在哪"。
+pub fn restore_set(stamp: &str) -> std::result::Result<RestoreReport, String> {
+    let sets = list_backup_sets()?;
+    let set = sets
+        .into_iter()
+        .find(|s| s.stamp == stamp)
+        .ok_or_else(|| format!("备份目录里没有时间戳为 {stamp} 的备份组"))?;
+
+    // 1) 整组先全部验一遍：任何一份不过 ⇒ 一份都不动。
+    for db in &set.dbs {
+        match verify_backup(&db.path) {
+            BackupVerify::Healthy => {}
+            BackupVerify::Corrupt(why) => {
+                return Err(format!(
+                    "备份 {} 已损坏（{why}）；整组拒绝恢复，当前库一份未动",
+                    db.name
+                ))
+            }
+            BackupVerify::Unreadable(why) => {
+                return Err(format!(
+                    "备份 {} 这次验不了（{why}）；整组拒绝恢复，当前库一份未动",
+                    db.name
+                ))
+            }
+        }
+    }
+
+    // 2) 目标路径先全算出来、全查一遍：认不出目标也是整组拒绝。
+    let mut planned: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    for db in &set.dbs {
+        let target = target_for_unit(&db.unit).ok_or_else(|| {
+            format!(
+                "备份 {} 的组名 {} 对不上任何目标库；整组拒绝恢复，当前库一份未动",
+                db.name, db.unit
+            )
+        })?;
+        planned.push((db.name.clone(), db.path.clone(), target));
+    }
+
+    // 3) 恢复前快照。破坏性操作没有退路不可接受；兜不住时把话说回来。
+    let snapshot = snapshot_before_destructive("restore");
+    tracing::info!(
+        "从备份 {stamp} 恢复：{} 份库；{}",
+        planned.len(),
+        snapshot_state(&snapshot)
+    );
+
+    let mut restored: Vec<String> = Vec::new();
+    for (name, src, target) in planned {
+        // 旧库的 -wal/-shm 必须先清：留着的话新库一打开会把旧 WAL 套上去。
+        remove_suffix(&target, "-wal");
+        remove_suffix(&target, "-shm");
+        let dir = target
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(paths::data_dir);
+        let tmp = dir.join(format!(".{name}.restoring-{}", std::process::id()));
+        if let Err(e) = std::fs::copy(&src, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "{name} 拷到临时文件失败（{e}）；已换了 {restored:?}；{}",
+                snapshot_state(&snapshot)
+            ));
+        }
+        if let Err(e) = crate::plugins::install::replace_file(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "{name} 没换成（{e}）；已换了 {restored:?}；{}",
+                snapshot_state(&snapshot)
+            ));
+        }
+        // 替换之后再把这两个后缀清一遍（临时文件不会产出它们，但别留旧残留）。
+        remove_suffix(&target, "-wal");
+        remove_suffix(&target, "-shm");
+        restored.push(name);
+    }
+
+    Ok(RestoreReport {
+        restored,
+        skipped: skipped_names_for(&set.stamp),
+        snapshot,
+        error: None,
+    })
+}
+
+/// 待恢复标记的路径。
+pub fn pending_restore_path() -> PathBuf {
+    paths::data_dir().join(PENDING_RESTORE_FILE)
+}
+
+/// 写待恢复标记：**不热切**正在被写线程打开的库，只记下"下次启动执行"。
+///
+/// 写之前先确认这个时间戳真的有可恢复的组 —— 标记写下去之后用户会去关程序，
+/// 到那时才发现时间戳是手打错的就已经太晚了。
+pub fn write_pending_restore(stamp: &str) -> std::result::Result<(), String> {
+    let sets = list_backup_sets()?;
+    let set = sets
+        .iter()
+        .find(|s| s.stamp == stamp)
+        .ok_or_else(|| format!("备份目录里没有时间戳为 {stamp} 的备份组"))?;
+    let mut body = format!(
+        "stamp={}
+",
+        set.stamp
+    );
+    for db in &set.dbs {
+        body.push_str(&format!(
+            "file={}
+",
+            db.name
+        ));
+    }
+    let path = pending_restore_path();
+    std::fs::write(&path, body).map_err(|e| format!("{} 写不进去：{e}", path.display()))
+}
+
+/// 标记里记的那个时间戳（设置页/首屏显示"待恢复：…，重启后执行"）。
+pub fn pending_restore_stamp() -> Option<String> {
+    let text = std::fs::read_to_string(pending_restore_path()).ok()?;
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("stamp="))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 启动早期执行待恢复标记。`None` = 没有标记。
+///
+/// 成功 ⇒ 删标记并交回报告；失败 ⇒ 标记改名 `restore.pending.failed-<时刻>`
+/// （**不无限重试**：同一份坏备份每次开机都试一遍，只会把启动日志刷满），
+/// 报告里 `error` 带着原因。
+pub fn run_pending_restore() -> Option<RestoreReport> {
+    let path = pending_restore_path();
+    if !path.exists() {
+        return None;
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            return Some(fail_pending(
+                &path,
+                format!("{} 读不出来：{e}", path.display()),
+            ))
+        }
+    };
+    let stamp = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("stamp="))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if stamp.is_empty() {
+        return Some(fail_pending(
+            &path,
+            format!("{} 里没有 stamp 行，认不出要恢复哪一组", path.display()),
+        ));
+    }
+    match restore_set(&stamp) {
+        Ok(report) => {
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!(
+                    "恢复成功但标记没删掉（{}）: {e} —— 下次启动会再恢复一遍",
+                    path.display()
+                );
+            }
+            tracing::info!(
+                "启动时已从备份 {stamp} 恢复 {} 份库；跳过 {} 份",
+                report.restored.len(),
+                report.skipped.len()
+            );
+            Some(report)
+        }
+        Err(e) => {
+            tracing::error!("启动时执行待恢复标记失败（{stamp}）：{e}");
+            Some(fail_pending(&path, e))
+        }
+    }
+}
+
+/// 失败时把标记改名留档（不删：下次要查"当时想恢复哪一组"就靠它）。
+fn fail_pending(path: &Path, why: String) -> RestoreReport {
+    let stamp = format!("{}", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+    let target = path.with_file_name(format!("{PENDING_RESTORE_FILE}.failed-{stamp}"));
+    if let Err(e) = std::fs::rename(path, &target) {
+        tracing::error!(
+            "待恢复标记改名失败（{e}）：它还在 {}，下次启动还会再试一次",
+            path.display()
+        );
+    }
+    RestoreReport {
+        restored: Vec::new(),
+        skipped: Vec::new(),
+        snapshot: None,
+        error: Some(why),
+    }
+}
