@@ -39,6 +39,9 @@ struct Comp {
     _dcomp: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _visual: IDCompositionVisual,
+    /// 驱动在设备上的分配（每次建目标涨约 0.3 MB，放掉目标也不还）。`drop_target` 在
+    /// 目标真的拆掉之后调 `Trim` 让驱动把没用的还回来 —— 现量与判据见 §十七。
+    dxgi: Option<IDXGIDevice3>,
     size: (u32, u32),
 }
 
@@ -58,6 +61,14 @@ impl Target {
     /// 这一份走的是合成（D3D11 + DComp）那条路吗？首帧预建要不要把玻璃档打开靠它判。
     pub(crate) fn is_comp(&self) -> bool {
         matches!(self.kind, Kind::Comp(_))
+    }
+
+    /// 合成目标的 DXGI 设备（只用来在目标拆掉之后 `Trim` 一次）。
+    pub(crate) fn dxgi_device(&self) -> Option<IDXGIDevice3> {
+        match &self.kind {
+            Kind::Comp(c) => c.dxgi.clone(),
+            Kind::Hwnd(_) => None,
+        }
     }
 
     /// 合成路径用哪块 D3D 设备：`[gui] render_device = warp` 走 WARP（软件光栅化）。
@@ -170,6 +181,7 @@ impl Target {
                     _dcomp: dcomp,
                     _dcomp_target: dcomp_target,
                     _visual: visual,
+                    dxgi: dxgi_device.cast().ok(),
                     size: (w, h),
                 }),
             })

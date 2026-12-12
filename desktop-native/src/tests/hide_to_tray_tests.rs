@@ -276,3 +276,22 @@ fn a_failed_warp_target_falls_back_to_hardware_before_hwnd() {
         "warp 建不起来没有退回硬件设备：失败路径会落到会漏内存的 Hwnd 目标"
     );
 }
+
+/// 拆掉合成目标之后要顺手让驱动 Trim：硬件档反复开关每次会留下约 0.2 MB 的
+/// 驱动分配（WARP 档不涨），Trim 能把平台压低约 1 MB —— 现量见 §十七。
+#[test]
+fn dropping_a_target_trims_the_hardware_device() {
+    let src = crate::src_scan_util::prod_src();
+    let at = src
+        .find("pub(crate) fn drop_target(&mut self)")
+        .expect("drop_target 不见了");
+    let body = &src[at..at + src[at..].find("\n    }").expect("函数体没收尾")];
+    assert!(
+        body.contains("dxgi_device()"),
+        "drop_target 不再取驱动设备：Trim 没地方可调"
+    );
+    assert!(
+        body.contains(".Trim()"),
+        "drop_target 没让驱动 Trim：反复开关会一层层留下设备分配"
+    );
+}

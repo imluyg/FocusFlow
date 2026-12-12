@@ -513,11 +513,19 @@ impl App {
     }
 
     pub(crate) fn drop_target(&mut self) {
+        // 先把设备的引用留一份：目标拆掉之后让驱动 `Trim` 一次，把这次设备没还干净的
+        // 分配交回（现量：硬件档每次收/开面板涨约 0.3 MB，WARP 档不涨，见 §十七）。
+        let dxgi = self.target.as_ref().and_then(|t| t.dxgi_device());
         self.target = None;
         self.br = None;
         self.br_pick = None;
         self.tokens = None;
         self.glass = false;
+        // 目标已经拆掉，再让驱动把这一刻"没人用"的分配交回来。延迟 1 秒再 Trim 实测
+        // 与立刻 Trim 同级（§十七：10 轮 14.8 对 14.2），不值得为它多挂一个定时器。
+        if let Some(dxgi) = dxgi {
+            unsafe { dxgi.Trim() };
+        }
     }
 
     /// 首帧预建的合成目标这会儿才等到 Mica：把玻璃档打开，让下一帧按玻璃重画。
