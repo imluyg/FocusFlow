@@ -1079,6 +1079,14 @@ mod chart_hover_tests;
 #[path = "tests/calendar_tests.rs"]
 mod calendar_tests;
 
+/// 活跃节奏那张图：7×24 网格的几何、命中、峰值/占比读数与接线。
+///
+/// 与 calendar_tests 同一个理由：画与命中必须共用一份几何，所以反向腿（格缝、
+/// 网格外）也在；摘要那几句钉住「并列取先出现的那一格」这种必须确定的选择。
+#[cfg(test)]
+#[path = "tests/rhythm_tests.rs"]
+mod rhythm_tests;
+
 #[cfg(test)]
 #[path = "tests/snapshot_rate_tests.rs"]
 mod snapshot_rate_tests;

@@ -3,6 +3,7 @@
 mod app_detail;
 mod device_detail;
 mod device_stats;
+mod rhythm;
 mod support;
 mod time_key;
 mod trends;

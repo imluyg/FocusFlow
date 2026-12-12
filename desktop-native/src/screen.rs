@@ -575,14 +575,15 @@ pub(crate) fn nav_step(view: usize, dir: isize, show_board: bool) -> usize {
     views[(at + dir).rem_euclid(views.len() as isize) as usize]
 }
 
-/// 活跃分析页的子页签（趋势 / 小时 / 星期 / 热力 / 日历）。
+/// 活跃分析页的子页签（趋势 / 小时 / 星期 / 热力 / 日历 / 节奏）。
 ///
-/// 「日历」数的是**近一年**、不跟随顶部周期（其余四张图都跟）：这一条由它自己标题
-/// 右边那半句说清，不靠用户猜。
-pub(crate) const ATABS: [&str; 5] = ["趋势", "小时", "星期", "热力", "日历"];
+/// 「日历」数的是**近一年**、不跟随顶部周期（其余五张图都跟）：这一条由它自己标题
+/// 右边那半句说清，不靠用户猜。「节奏」是 7×24 的星期×小时网格：小时/星期两张图
+/// 各自把另一维加总掉了，只有这一张看得出「周三 10 点」这种具体时段。
+pub(crate) const ATABS: [&str; 6] = ["趋势", "小时", "星期", "热力", "日历", "节奏"];
 
-pub(crate) fn atab_tabs() -> [D2D_RECT_F; 5] {
-    let mut out = [rect(0.0, 0.0, 0.0, 0.0); 5];
+pub(crate) fn atab_tabs() -> [D2D_RECT_F; 6] {
+    let mut out = [rect(0.0, 0.0, 0.0, 0.0); 6];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = rect(16.0 + i as f32 * 68.0, 258.0, 64.0, 24.0);
     }

@@ -1,12 +1,13 @@
-//! 分析页视图：周期药丸下的四档（趋势 / 小时 / 星期 / 热力）分发与四张图的绘制
-//! （O1.1 从 main.rs 拆出，纯搬家不改逻辑）。
+//! 分析页视图：周期药丸下的六档（趋势 / 小时 / 星期 / 热力 / 日历 / 节奏）分发
+//! 与各张图的绘制（O1.1 从 main.rs 拆出，纯搬家不改逻辑）。
 use crate::data::{self, Snapshot};
 use crate::ui::theme::with_alpha;
 use crate::ui::widgets::{
     axis_top, bar_slot, calendar_cell, calendar_first_offset, calendar_geom, calendar_level,
     calendar_weekday, gap_note, heat_geom, hourly_bar_slot, hourly_plot, line_grid_y, line_point_x,
-    line_point_y, line_tick_value, local_weekday, plot_height, plot_width, rect, share_text,
-    thousands, weekday_bar_height, CALENDAR_MONTH_MIN_H, WEEKDAY_CN,
+    line_point_y, line_tick_value, local_weekday, plot_height, plot_width, rect, rhythm_cell,
+    rhythm_geom, rhythm_peak, rhythm_tip_text, rhythm_top, rhythm_total, rhythm_weekend,
+    rhythm_work_hours, share_text, thousands, weekday_bar_height, CALENDAR_MONTH_MIN_H, WEEKDAY_CN,
 };
 use crate::{
     analytics_content, atab_tabs, chart_card, chart_tip, chart_tip_w, goal_dot_states,
@@ -57,13 +58,16 @@ pub(crate) fn draw_analytics(p: &P<'_>, w: f32, h: f32, snap: &Snapshot, vs: Vie
             // 是装饰，不是读数。
             draw_weekday(p, card, snap);
         }
-        // 热力板读的是「键位」，日历读的是「日期」：两张图的悬停下标各走各的字段，
-        // 所以这里按子页签分开派发，别合并成一个兜底分支。
+        // 热力板读的是「键位」，日历读的是「日期」，节奏读的是「星期×小时」：三张图的
+        // 悬停下标各走各的字段，所以这里按子页签分开派发，别合并成一个兜底分支。
         3 => {
             draw_heat(p, card, snap, vs.heat_hover);
         }
-        _ => {
+        4 => {
             draw_calendar(p, card, snap, vs.chart_hover);
+        }
+        _ => {
+            draw_rhythm(p, card, snap, vs.chart_hover);
         }
     }
     let _ = m;
@@ -271,6 +275,224 @@ pub(crate) fn draw_heat(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option
         &p.fmt.small,
         &p.br.muted,
     );
+}
+
+/// 活跃节奏：7 行（周一..周日）× 24 列（0..23 点）的网格，深浅按「占最忙那一格
+/// 多少」分四档（与日历同一把 `calendar_level` 尺子）。
+///
+/// 与「小时」「星期」两张图的分工：那两张各自把另一维加总掉了 —— 小时那一屏说
+/// 「10 点总共多忙」，星期那一屏说「周三总共多忙」；只有两维同时留着，才看得出
+/// 「周三 10 点」这种真正可以安排的位置。它跟随顶部周期，与小时图同一个窗口。
+pub(crate) fn draw_rhythm(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
+    p.card(r, R_CARD);
+    p.text(
+        "活跃节奏",
+        rect(r.left + 16.0, r.top + 14.0, 160.0, 20.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    let note = format!("{} · 周一至周日 × 小时", data::window_text(snap.period));
+    let note_w = 240.0;
+    p.text(
+        &p.clip(&note, &p.fmt.caption_right, note_w),
+        rect(r.right - 16.0 - note_w, r.top + 16.0, note_w, 18.0),
+        &p.fmt.caption_right,
+        &p.br.muted,
+    );
+
+    // 与小时图同一道缺口：网格与「小时」是同一趟读，有年份没读上来时两边一起是下界。
+    let gap = gap_note(&snap.gaps, queries::DOMAIN_HOURLY);
+    if !gap.is_empty() {
+        p.text(
+            &p.clip(
+                &format!("这一轮的每小时序列没读全 —— 浅色格子只是没读到：{gap}"),
+                &p.fmt.caption,
+                (r.right - r.left) - 32.0,
+            ),
+            rect(r.left + 16.0, r.top + 34.0, (r.right - r.left) - 32.0, 14.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    let g = rhythm_geom(r);
+    let total = rhythm_total(&snap.rhythm);
+    let max = snap
+        .rhythm
+        .iter()
+        .flatten()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(1);
+
+    // 与日历共用同一张四档 alpha 表：同一份「深一格代表什么」不许在两张图上说两遍。
+    const LEVEL_ALPHA: [f32; 5] = [0.0, 0.28, 0.50, 0.72, 1.0];
+    for idx in 0..168usize {
+        let cell = rhythm_cell(&g, idx);
+        let count = snap.rhythm[idx / 24][idx % 24];
+        let lvl = calendar_level(count, max) as usize;
+        if lvl == 0 {
+            p.round(cell, R_MICRO, &p.br.grid, None);
+        } else if let Some(b) = p.brush(with_alpha(p.pal.accent, LEVEL_ALPHA[lvl])) {
+            p.round(cell, R_MICRO, &b, None);
+        }
+    }
+    // 「我现在在哪」：今天这一行 + 当前这一小时描一圈，与日历那圈同一个理由 ——
+    // 168 个格子长得都一样，不标一下很难一眼找到自己。悬停那一圈另用主色，
+    // 两者可能落在同一格上。
+    let now_wd = local_weekday();
+    let now_hour = chrono::Timelike::hour(&chrono::Local::now()) as usize;
+    if now_hour < 24 {
+        p.outline(
+            rhythm_cell(&g, now_wd * 24 + now_hour),
+            R_MICRO,
+            &p.br.fg,
+            1.0,
+        );
+    }
+    if let Some(i) = hover {
+        if i < 168 {
+            p.outline(rhythm_cell(&g, i), R_MICRO, &p.br.accent, 1.5);
+        }
+    }
+
+    // 小时刻度画在网格**上方**：底部那两行留给峰值与占比，挤在一起会读成一句话。
+    // 24 个刻度在 960 宽下还有 36 px 一格，每 3 小时标一个；再窄就每 6 小时。
+    if g.step_x >= 16.0 {
+        let every = if g.step_x >= 26.0 { 3 } else { 6 };
+        for hour in (0..24).step_by(every) {
+            let x = g.plot.left + hour as f32 * g.step_x;
+            p.text(
+                &format!("{hour}"),
+                rect(x - 8.0, g.plot.top - 16.0, 16.0, 14.0),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+    }
+
+    // 星期标签：行高够就七行全标，不够只标一/三/五/日（与日历那条同一个做法）。
+    if g.step_y >= 11.0 {
+        for (row, label) in WEEKDAY_CN.iter().enumerate() {
+            let y = g.plot.top + row as f32 * g.step_y + (g.cell_h - 14.0) / 2.0;
+            p.text(
+                label,
+                rect(g.plot.left - 36.0, y, 32.0, 14.0),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+    } else {
+        for (row, label) in [(0usize, "一"), (2, "三"), (4, "五"), (6, "日")] {
+            let y = g.plot.top + row as f32 * g.step_y + (g.cell_h - 14.0).max(0.0) / 2.0;
+            p.text(
+                label,
+                rect(g.plot.left - 20.0, y, 16.0, 14.0),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+    }
+
+    let fy = g.plot.bottom + 8.0;
+    // 图例（少 → 多）放右边，峰值那句放左边：两段都定宽，不做「谁先占满」的竞争。
+    let legend_w = 92.0;
+    let lx = r.right - 16.0 - legend_w;
+    if fy + 14.0 <= r.bottom - 4.0 {
+        p.text("少", rect(lx, fy, 14.0, 14.0), &p.fmt.caption, &p.br.muted);
+        for (lvl, alpha) in LEVEL_ALPHA.iter().enumerate().skip(1) {
+            let sw = rect(lx + 16.0 + (lvl - 1) as f32 * 14.0, fy + 2.0, 10.0, 10.0);
+            if let Some(b) = p.brush(with_alpha(p.pal.accent, *alpha)) {
+                p.round(sw, R_MICRO, &b, None);
+            }
+        }
+        p.text(
+            "多",
+            rect(lx + 16.0 + 4.0 * 14.0 + 2.0, fy, 14.0, 14.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+
+        let peak_text = match rhythm_peak(&snap.rhythm) {
+            Some((wd, hour, count)) => format!(
+                "峰值：{} {} 点 · {} 次 · {}（占本窗口）",
+                WEEKDAY_CN[wd],
+                hour,
+                thousands(count.max(0) as u64),
+                share_text(count, total)
+            ),
+            None => "暂无数据（这一周期还没有已落库的键鼠记录）".to_string(),
+        };
+        let peak_w = (lx - 12.0 - g.plot.left).max(80.0);
+        p.text(
+            &p.clip(&peak_text, &p.fmt.caption, peak_w),
+            rect(g.plot.left, fy, peak_w, 16.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    // 第二行：工作日 9–18 点与周末各占多少。它回答的是「我的活跃是不是都挤在工作时间」
+    // —— 峰值只说明最忙的一格，这一句说明整张图的形状。矮窗口里放不下就整行撤掉。
+    let wy = fy + 18.0;
+    if wy + 16.0 <= r.bottom - 4.0 {
+        let (work, all) = rhythm_work_hours(&snap.rhythm);
+        let weekend = rhythm_weekend(&snap.rhythm);
+        let line = format!(
+            "工作日 9–18 点占 {} · 周末占 {} · 合计 {} 次",
+            share_text(work, all),
+            share_text(weekend, all),
+            thousands(total.max(0) as u64)
+        );
+        p.text(
+            &p.clip(&line, &p.fmt.caption, (r.right - r.left) - 32.0),
+            rect(r.left + 16.0, wy, (r.right - r.left) - 32.0, 16.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    // 再往下：最活跃的三个时段。峰值只给第一名，这一小段把「另外两个值得安排的位置」
+    // 也说出来；矮窗口里 4 行放不下就整段撤掉（不画半截）。
+    let ty = wy + 20.0;
+    if ty + 4.0 * 17.0 <= r.bottom - 8.0 {
+        let top = rhythm_top(&snap.rhythm, 3);
+        if !top.is_empty() {
+            p.text(
+                "最活跃的三个时段",
+                rect(r.left + 16.0, ty, (r.right - r.left) - 32.0, 16.0),
+                &p.fmt.caption,
+                &p.br.fg,
+            );
+            for (i, &(wd, hour, count)) in top.iter().enumerate() {
+                let row_y = ty + 17.0 + i as f32 * 17.0;
+                let line = format!("{}. {}", i + 1, rhythm_tip_text(wd, hour, count, total));
+                p.text(
+                    &p.clip(&line, &p.fmt.caption, (r.right - r.left) - 32.0),
+                    rect(r.left + 16.0, row_y, (r.right - r.left) - 32.0, 16.0),
+                    &p.fmt.caption,
+                    &p.br.muted,
+                );
+            }
+        }
+    }
+
+    if let Some(i) = hover {
+        if let Some(&count) = snap.rhythm.get(i / 24).and_then(|row| row.get(i % 24)) {
+            let cell = rhythm_cell(&g, i);
+            chart_tip_w(
+                p,
+                r,
+                Vector2 {
+                    X: cell.right,
+                    Y: cell.top,
+                },
+                &rhythm_tip_text(i / 24, i % 24, count, total),
+                210.0,
+            );
+        }
+    }
 }
 
 pub(crate) fn draw_line_chart(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {

@@ -158,8 +158,8 @@ fn the_panel_claims_only_registered_domains() {
         ),
         (
             ["gap_note(&snap.gaps, queries::DOMAIN_HOURLY"].concat(),
-            1,
-            "小时图那一栏",
+            2,
+            "小时图 + 节奏网格（两者是同一趟窗口读）",
         ),
     ] {
         assert_eq!(

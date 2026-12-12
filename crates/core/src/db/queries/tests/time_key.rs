@@ -279,7 +279,7 @@ fn the_year_db_presence_question_can_also_say_it_cannot_tell() {
     for head in [
         "fn gather_rank_totals(",
         "fn gather_device_totals(",
-        "fn read_window_years(",
+        "fn read_window_years<T>(",
         "pub fn hourly_stats_totals(",
     ] {
         let w_at = prod.find(head).unwrap_or_else(|| panic!("{head} 找不到了"));

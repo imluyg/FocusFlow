@@ -579,3 +579,161 @@ pub(crate) fn calendar_level(count: i64, max: i64) -> u8 {
         4
     }
 }
+
+// ===== 活跃节奏（分析页第六个子页签）=====
+//
+// 7 行（周一..周日）× 24 列（0..23 点）。与「小时」「星期」两张图的关系是：
+// 那两张各自把另一维加总掉了 —— 一小时那一屏说「10 点总共多忙」，星期那一屏说
+// 「周三总共多忙」；只有两维同时留着，才看得出「周三 10 点」这种真正可安排的位置。
+// 数据来自 core 的 `hourly_window_totals` 同一个结构体（`rhythm` 字段），
+// 与小时那一屏是同一趟窗口读，不是第二次查库。
+
+/// 节奏网格的几何。**画与命中共用这一份**（与 `calendar_geom` / `heat_geom` 同一个做法）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RhythmGeom {
+    /// 第一格左上角 → 最后一格右下角。悬停只认这一块。
+    pub(crate) plot: D2D_RECT_F,
+    pub(crate) cell_w: f32,
+    pub(crate) cell_h: f32,
+    pub(crate) step_x: f32,
+    pub(crate) step_y: f32,
+}
+
+/// 节奏网格的格子大小：宽度由 24 列均分，高度由 7 行均分；两者都设下限与上限。
+///
+/// 下限 4/6 px 是「还看得出一格」的底线；上限让格子接近方形 —— 大步距纵向拉满
+/// 会变成一面色墙，读不出「哪一行是哪一天」。行高不高于列宽：宽窗口里格子是方的，
+/// 窄窗口里宁可扁一点，也不让 7 行撑出卡片。
+pub(crate) fn rhythm_geom(card: D2D_RECT_F) -> RhythmGeom {
+    // 左边留给「周一..周日」；上边留给标题 + 小时刻度（刻度画在网格上方，
+    // 否则会和下面的峰值/占比那两行抢位置）；下边留给图例与读数。
+    const LABEL_W: f32 = 36.0;
+    const TOP_H: f32 = 58.0;
+    const FOOT_H: f32 = 30.0;
+    let pad = 16.0;
+    let avail_w = ((card.right - card.left) - pad * 2.0 - LABEL_W).max(24.0);
+    let region_top = card.top + pad + TOP_H;
+    let avail_h = ((card.bottom - pad - FOOT_H) - region_top).max(0.0);
+    let step_x = (avail_w / 24.0).max(4.0);
+    let step_y = (avail_h / 7.0).clamp(4.0, 48.0).min(step_x.max(6.0));
+    let cell_w = (step_x - 2.0).max(2.0);
+    let cell_h = (step_y - 2.0).max(2.0);
+    let x0 = card.left + pad + LABEL_W;
+    RhythmGeom {
+        plot: rect(x0, region_top, 24.0 * step_x - 2.0, 7.0 * step_y - 2.0),
+        cell_w,
+        cell_h,
+        step_x,
+        step_y,
+    }
+}
+
+/// 第 `idx` 格（`row * 24 + col`，row = 周一..周日，col = 0..23 点）的矩形。
+pub(crate) fn rhythm_cell(g: &RhythmGeom, idx: usize) -> D2D_RECT_F {
+    let (row, col) = (idx / 24, idx % 24);
+    rect(
+        g.plot.left + col as f32 * g.step_x,
+        g.plot.top + row as f32 * g.step_y,
+        g.cell_w,
+        g.cell_h,
+    )
+}
+
+/// 光标压着的是哪一格：`None` = 没命中（网格外、落在格缝里）。
+///
+/// 与 `slot_nearest` / `calendar_cell_at` 同一条口径：**格里**才算命中，缝里不算。
+pub(crate) fn rhythm_cell_at(g: &RhythmGeom, x: f32, y: f32) -> Option<usize> {
+    if !hit(g.plot, x, y) {
+        return None;
+    }
+    let col = ((x - g.plot.left) / g.step_x).floor() as i64;
+    let row = ((y - g.plot.top) / g.step_y).floor() as i64;
+    if !(0..24).contains(&col) || !(0..7).contains(&row) {
+        return None;
+    }
+    let cx = g.plot.left + col as f32 * g.step_x;
+    let cy = g.plot.top + row as f32 * g.step_y;
+    if x > cx + g.cell_w || y > cy + g.cell_h {
+        return None;
+    }
+    Some(row as usize * 24 + col as usize)
+}
+
+/// 网格里所有格子的合计（窗口内键鼠次数）。也是占比那一栏的分母。
+pub(crate) fn rhythm_total(grid: &[[i64; 24]; 7]) -> i64 {
+    grid.iter().flatten().filter(|v| **v > 0).sum()
+}
+
+/// 最忙的一格：`(星期几 0..7, 几点 0..24, 次数)`。全零时交 `None`，
+/// 不拿「周一 0 点 0 次」冒充一个峰值。
+///
+/// 并列时取**先出现**的那一格（周一 → 周日、0 点 → 23 点）：同一份数据每次刷新
+/// 得交出同一个答案，否则悬停与摘要会在两格之间跳。
+pub(crate) fn rhythm_peak(grid: &[[i64; 24]; 7]) -> Option<(usize, usize, i64)> {
+    let mut best: Option<(usize, usize, i64)> = None;
+    for (row, hours) in grid.iter().enumerate() {
+        for (col, count) in hours.iter().enumerate() {
+            if *count <= 0 {
+                continue;
+            }
+            if best.is_none_or(|(_, _, c)| *count > c) {
+                best = Some((row, col, *count));
+            }
+        }
+    }
+    best
+}
+
+/// 工作日 9–18 点（9:00–17:59）那一块占多少：`(那一块, 全网格)`。
+///
+/// 分母用网格自己的合计（与「峰值」同一批格子），不用卡片那个含未落库增量的总数：
+/// 两个分母混用，占比会随一次还没 flush 的增量整体偏小，而屏上不会说为什么。
+pub(crate) fn rhythm_work_hours(grid: &[[i64; 24]; 7]) -> (i64, i64) {
+    let mut work = 0i64;
+    for hours in grid.iter().take(5) {
+        for count in &hours[9..18] {
+            work += count.max(&0);
+        }
+    }
+    (work, rhythm_total(grid))
+}
+
+/// 最活跃的 `n` 个时段（次数降序；同分按星期、再按小时升序），`n = 0` 交回空表。
+///
+/// 与 `rhythm_peak` 同一条并列规则：先出现的那一格在前。卡片下半截空着时用它把
+/// 「除了峰值还有哪两个时段值得安排」说全；矮窗口里调用方按剩余高度整段撤掉。
+pub(crate) fn rhythm_top(grid: &[[i64; 24]; 7], n: usize) -> Vec<(usize, usize, i64)> {
+    let mut all: Vec<(usize, usize, i64)> = grid
+        .iter()
+        .enumerate()
+        .flat_map(|(row, hours)| {
+            hours
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c > 0)
+                .map(move |(col, c)| (row, col, *c))
+        })
+        .collect();
+    all.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+    all.truncate(n);
+    all
+}
+
+/// 周末（周六、周日）的合计。
+pub(crate) fn rhythm_weekend(grid: &[[i64; 24]; 7]) -> i64 {
+    grid[5]
+        .iter()
+        .chain(grid[6].iter())
+        .map(|v| v.max(&0))
+        .sum()
+}
+
+/// 悬停那一格的读数：「周三 10 点 · 1,234 次 · 12.3%」。
+pub(crate) fn rhythm_tip_text(wd: usize, hour: usize, count: i64, total: i64) -> String {
+    let wd = WEEKDAY_CN.get(wd).copied().unwrap_or("—");
+    format!(
+        "{wd} {hour} 点 · {} 次 · {}",
+        thousands(count.max(0) as u64),
+        share_text(count, total)
+    )
+}

@@ -73,6 +73,9 @@ impl App {
                         let g = calendar_geom(card, n, calendar_first_offset(n, local_weekday()));
                         calendar_cell_at(&g, n, x, y)
                     }
+                    // 节奏那一屏：下标是 `row * 24 + col`（周一..周日 × 0..23 点），
+                    // 画与命中走同一个 `rhythm_geom`。
+                    5 => rhythm_cell_at(&rhythm_geom(card), x, y),
                     // 星期那一屏不接悬停：那七根的数本来就在柱顶上。
                     _ => None,
                 };

@@ -423,6 +423,12 @@ pub struct Snapshot {
     pub calendar: Vec<(String, i64)>,
     /// 星期分布（0=周一 … 6=周日），跟随周期窗口。
     pub weekday: [i64; 7],
+    /// 7×24 活跃节奏网格：行 = 周一..周日，列 = 0..23 点，跟随周期窗口。
+    ///
+    /// 与 `hourly` 出自**同一趟** `hourly_window_totals`（core 在那个结构体上一起交回）：
+    /// 两维都留着的意义是「周三 10 点」这种可安排的组合，而小时/星期两张图各自把
+    /// 另一维加总掉了。读不全时它只是下界，与 `hourly` 共用同一条 gap。
+    pub rhythm: [[i64; 24]; 7],
     /// 每日目标与连续打卡。`None` = 这一轮没算出来（页面上要说明）。
     pub goal: Option<GoalStatus>,
     /// 高级设置的行（值 + 类型 + 生效时机）。
@@ -835,6 +841,7 @@ pub fn load(period: i64) -> Snapshot {
         device_total: device_read.total,
         daily,
         hourly: hours,
+        rhythm: hourly_read.rhythm,
         calendar,
         weekday,
         goal,

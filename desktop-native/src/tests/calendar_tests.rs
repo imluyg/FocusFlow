@@ -170,12 +170,17 @@ fn today_pending_lands_on_today_and_nowhere_else() {
 /// 一天一格 —— 屏上看着只是"几乎全空"，没有一处会报错。
 #[test]
 fn the_calendar_is_wired_to_the_fifth_tab_and_reads_the_year_series() {
-    assert_eq!(ATABS.len(), 5);
+    assert_eq!(ATABS.len(), 6);
     assert_eq!(ATABS[4], "日历");
-    assert_eq!(atab_tabs().len(), 5);
+    assert_eq!(atab_tabs().len(), 6);
     assert!(
         atab_tabs()[4].left > atab_tabs()[3].right,
         "第五个子页签不许压着第四个"
+    );
+    assert_eq!(ATABS[5], "节奏");
+    assert!(
+        atab_tabs()[5].left > atab_tabs()[4].right,
+        "第六个子页签不许压着第五个"
     );
 
     let prod = crate::src_scan_util::prod_src();

@@ -31,6 +31,12 @@ enum DailyField {
 pub struct HourlyTotals {
     pub hours: Vec<i64>,
     pub unreadable: Vec<String>,
+    /// 7×24 活跃节奏网格：行 = 周一..周日，列 = 0..23 点，值是窗口内的次数合计。
+    ///
+    /// 与 `hours` 出自**同一趟**窗口读（[`hourly_window_totals`]），不是另开一条查询：
+    /// 同一份 `hourly_counts` 扫两遍只会让「小时合计」与「节奏网格」有机会对不上。
+    /// 窗口外的日子、越界的小时值（历史上真存过）都不进格。
+    pub rhythm: [[i64; 24]; 7],
 }
 
 /// 窗口内 `(第一列, 第二列)` 两段查询只差 SQL 一句，取行的错误处理完全一样：
@@ -101,6 +107,45 @@ pub(super) fn query_hourly_window_in_conn(
     )
 }
 
+/// 单库读窗口内的 `(date_key, hour, SUM(count))`：节奏网格要**按天**保留小时，
+/// 才能在面板上把「周一 10 点」与「周三 10 点」分开。
+///
+/// 与 [`query_hourly_window_in_conn`] 是同一张表、同一个窗口、同一套三态，只是
+/// `GROUP BY` 多了 `date_key` 一维；那一问仍留给区间查询（它只要一圈 24 格）。
+pub(super) fn query_hourly_grid_in_conn(
+    conn: &Connection,
+    start_dk: i64,
+    end_dk: i64,
+) -> YearRead<Vec<(i64, i64, i64)>> {
+    match connection::table_presence_cached(conn, "hourly_counts") {
+        connection::Presence::No => return YearRead::NoTable,
+        connection::Presence::Unreadable(why) => return YearRead::Unreadable(why),
+        connection::Presence::Yes => {}
+    }
+    let sql = "SELECT date_key, hour, SUM(count) FROM hourly_counts \
+               WHERE date_key >= ?1 AND date_key <= ?2 GROUP BY date_key, hour";
+    let mapper = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    };
+    let rows = match conn.prepare(sql) {
+        Ok(mut stmt) => stmt
+            .query_map(rusqlite::params![start_dk, end_dk], mapper)
+            .and_then(|rows| rows.collect::<Result<Vec<_>, rusqlite::Error>>()),
+        Err(e) => Err(e),
+    };
+    match rows {
+        Ok(list) => YearRead::Read(list),
+        Err(e) => {
+            tracing::error!("活跃节奏读不出来（{sql}）: {e}");
+            YearRead::Unreadable(format!("活跃节奏读不出来: {e}"))
+        }
+    }
+}
+
 /// 单库读窗口内的每日活跃秒数 `(date_key, seconds)`。
 ///
 /// 与 [`query_daily_window_in_conn`] 同一张表、同一个窗口、同一套三态，只是取另一列。
@@ -126,8 +171,6 @@ pub(super) fn query_daily_seconds_window_in_conn(
     )
 }
 
-/// 一趟窗口读回来的行：`(date_key, 次数)` 序列。
-pub(super) type WindowRows = Vec<(i64, i64)>;
 /// 一趟窗口读回来的缺读：`(哪一年, 那句点名的话)`。
 ///
 /// 年份这一格不是装饰：[`read_daily_pair`] 要把一趟宽窗口的读数分给两段窗口，
@@ -145,14 +188,18 @@ pub(super) type WindowGaps = Vec<(i32, String)>;
 /// ⚠ 交回的缺读带**年份整数**，不只带那句拼好的话：调用方里有一位要把一段宽窗口的
 /// 缺读分给两个窄窗口（[`read_daily_pair`]），那必须按"哪一年"筛。若让它回头去切
 /// `{年} 年库…` 那句字符串，同一件事就又有第二把尺子（面板那边已经切过一次了）。
-pub(super) fn read_window_years(
+///
+/// 行类型是泛型的：每日／每小时的窗口行是二元组，节奏网格那一问是
+/// `(date_key, hour, count)` 三元组。三种结局、年份分账、缺读点名只写这一遍 ——
+/// 让第二问自己再抄一段 gate 循环，就是下次改口径时漏掉一处。
+pub(super) fn read_window_years<T>(
     label: &str,
     years: &[i32],
     start_dk: i64,
     end_dk: i64,
-    query: impl Fn(&Connection, i64, i64) -> YearRead<Vec<(i64, i64)>>,
-) -> (WindowRows, WindowGaps) {
-    let mut pairs: WindowRows = Vec::new();
+    query: impl Fn(&Connection, i64, i64) -> YearRead<Vec<T>>,
+) -> (Vec<T>, WindowGaps) {
+    let mut pairs: Vec<T> = Vec::new();
     let mut gaps: WindowGaps = Vec::new();
     for y in years.iter().copied() {
         let path = paths::year_db_path(y);
@@ -413,6 +460,7 @@ pub fn hourly_stats_totals(target_date: Option<chrono::NaiveDate>) -> HourlyTota
             return HourlyTotals {
                 hours: vec![0i64; 24],
                 unreadable,
+                rhythm: [[0i64; 24]; 7],
             }
         }
         YearGate::CannotTell(why) => {
@@ -420,6 +468,7 @@ pub fn hourly_stats_totals(target_date: Option<chrono::NaiveDate>) -> HourlyTota
             return HourlyTotals {
                 hours: vec![0i64; 24],
                 unreadable,
+                rhythm: [[0i64; 24]; 7],
             };
         }
         YearGate::Read => {}
@@ -445,21 +494,31 @@ pub fn hourly_stats_totals(target_date: Option<chrono::NaiveDate>) -> HourlyTota
         }
     });
     let mut hours = vec![0i64; 24];
+    let mut rhythm = [[0i64; 24]; 7];
     match got {
         Err(why) => unreadable.push(gap_of(why)),
         Ok(YearRead::Unreadable(why)) => unreadable.push(gap_of(why)),
         // 没有这张表 = 那一天确实没有按小时的记录；安静交回 24 个 0
         Ok(YearRead::NoTable) => {}
         Ok(YearRead::Read(list)) => {
+            // 单日那一问也把节奏那一格填上：`HourlyTotals` 上这个字段的语义是
+            // 「这一趟读回来的 7×24 网格」，不是「只有窗口那一问才填」。只填 `hours`
+            // 而把网格留成全零，读的人会以为「这一天所有时段都没记录」。
+            let wd = d.weekday().num_days_from_monday() as usize;
             for (h, c) in list {
                 // 越界的小时值历史上真存过，这一问是承重的（与窗口那一问同一道闸）
                 if (0..24).contains(&h) {
                     hours[h as usize] += c;
+                    rhythm[wd][h as usize] += c;
                 }
             }
         }
     }
-    HourlyTotals { hours, unreadable }
+    HourlyTotals {
+        hours,
+        unreadable,
+        rhythm,
+    }
 }
 
 /// 查询指定日期每小时按键数（返回长度 24 的列表）。
@@ -493,23 +552,32 @@ pub fn hourly_window_totals(days: i64, year: Option<i32>) -> HourlyTotals {
     let start_dk = day_key_of_date(start);
     let end_dk = day_key_of_date(end);
     let mut hours = vec![0i64; 24];
-    let (pairs, gaps) = read_window_years(
+    let mut rhythm = [[0i64; 24]; 7];
+    // 一次读回 `(date_key, hour, count)`：`hours` 由这些行加总，`rhythm` 按**本地日历**
+    // 的星期几落格。两列出自同一批行，屏上「小时分布」与「节奏」不会一拍对不上。
+    let (rows, gaps) = read_window_years(
         DOMAIN_HOURLY,
         &years_to_query,
         start_dk,
         end_dk,
-        query_hourly_window_in_conn,
+        query_hourly_grid_in_conn,
     );
-    for (h, c) in pairs {
+    for (dk, h, c) in rows {
         // 越界的小时值历史上真存过，这一问是承重的（与 `get_hourly_stats` 同一道闸）
-        if (0..24).contains(&h) {
-            hours[h as usize] += c;
+        if !(0..24).contains(&h) {
+            continue;
+        }
+        hours[h as usize] += c;
+        if let Some(d) = day_key_to_date(dk) {
+            let wd = d.weekday().num_days_from_monday() as usize;
+            rhythm[wd][h as usize] += c;
         }
     }
     // 每小时图只有一段窗口，用不着按年份分头交回 ⇒ 把年份这一格就地抹掉
     HourlyTotals {
         hours,
         unreadable: gaps.into_iter().map(|(_, s)| s).collect(),
+        rhythm,
     }
 }
 
