@@ -234,6 +234,24 @@ impl Drop for State {
 }
 
 impl State {
+    /// 收起时把这一份列表放下（正文最多 500 条 × 16 KB，还有收藏与统计）。
+    ///
+    /// 弹窗窗口是复用的，hide() 只 ShowWindow(SW_HIDE)；不放下的话，用户按一次
+    /// 剪贴板热键，这 500 条正文就跟着进程到退出（打开时 reveal() 反正会重查）。
+    /// 返回"放之前真的有没有数据"：调用方据此决定要不要连附属库连接池一起清。
+    fn release_data(&mut self) -> bool {
+        let had = !self.history.is_empty() || !self.snippets.is_empty() || self.stats.is_some();
+        self.history = Vec::new();
+        self.snippets = Vec::new();
+        self.stats = None;
+        self.sel = 0;
+        self.scroll = 0;
+        self.status = None;
+        self.history_load_failed = false;
+        self.snippets_load_failed = false;
+        had
+    }
+
     fn rows(&self) -> &[Row] {
         match self.mode {
             Mode::History => &self.history,
@@ -909,6 +927,11 @@ fn hide_palette(hwnd: HWND) {
 fn hide_inner(hwnd: HWND, restore_focus: bool) {
     let prev = with_state(hwnd, |st| st.prev_fg).unwrap_or_default();
     hide_palette(hwnd);
+    // 收起就把列表放下（见 State::release_data）：窗口是复用的，下一次 reveal()
+    // 本来就会重查一遍。附带把附属库连接池清掉 —— 那 500 条正文还在 SQLite 页缓存里。
+    if with_state(hwnd, |st| st.release_data()).unwrap_or(false) {
+        focusflow_core::db::connection::clear_aux_cache();
+    }
     if restore_focus
         && !prev.0.is_null()
         && prev != hwnd
@@ -1388,5 +1411,46 @@ mod tests {
             "关掉自动粘贴后底栏还说粘贴：用户会以为复制失败: {off}"
         );
         assert!(!off.contains("双击/Enter 粘贴"));
+    }
+
+    /// 收起弹窗必须把 500 条历史放下，且下一次打开本来就会重查。
+    ///
+    /// 现量（2026-12-12，500 条 × 8.1 KB）：弹窗开着时私有提交比托盘多约 8 MB
+    /// （列表正文 + SQLite 页缓存）；窗口是复用的，收起若不放下，这份数据就跟着进程到退出。
+    #[test]
+    fn hiding_the_popup_releases_its_history() {
+        let src = prod_src();
+        let at = src
+            .find("fn hide_inner(hwnd: HWND, restore_focus: bool)")
+            .expect("hide_inner 不见了");
+        let body = &src[at..at + src[at..].find("\n}").expect("hide_inner 函数体没收尾")];
+        assert!(
+            body.contains("release_data()"),
+            "收起弹窗不再放下历史：按一次热键就多背最多 8 MB"
+        );
+        assert!(
+            body.contains("clear_aux_cache()"),
+            "没清附属库连接池：SQLite 页缓存里那几 MB 正文还挂着"
+        );
+
+        let at = src
+            .find("fn release_data(&mut self) -> bool")
+            .expect("State::release_data 不见了");
+        let body = &src[at..at
+            + src[at..]
+                .find("\n    }")
+                .expect("release_data 函数体没收尾")];
+        assert!(
+            body.contains("self.history = Vec::new()")
+                && body.contains("self.snippets = Vec::new()"),
+            "release_data 没放下历史/收藏正文"
+        );
+
+        let at = src.find("fn reveal(hwnd: HWND)").expect("reveal 不见了");
+        let body = &src[at..at + src[at..].find("\n}").expect("reveal 函数体没收尾")];
+        assert!(
+            body.contains("reload_all(hwnd, ReloadIntent::ResetTop)"),
+            "打开时不再重查：收起放下数据会让下次打开是一片空列表"
+        );
     }
 }
