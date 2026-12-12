@@ -339,6 +339,7 @@ impl App {
                 clip_event_last: None,
                 clip_ingest_last: None,
                 mica,
+                first_show_comp: false,
                 glass: false,
                 resizing: false,
                 in_size_move: false,
@@ -430,7 +431,8 @@ impl App {
             return;
         }
 
-        let created = if self.mica {
+        // 首帧预建见 `first_show_comp`：合成目标才是隐藏时真能收回那条路径。
+        let created = if self.mica || self.first_show_comp {
             Target::new_comp(hwnd, dpi, w, h)
         } else {
             None
@@ -511,6 +513,29 @@ impl App {
         self.br_pick = None;
         self.tokens = None;
         self.glass = false;
+    }
+
+    /// 首帧预建的合成目标这会儿才等到 Mica：把玻璃档打开，让下一帧按玻璃重画。
+    ///
+    /// 只有目标真是合成那条路才算数：`Hwnd` 目标没有 alpha 通道，开了玻璃只会画出一块黑。
+    /// 返回 true 表示档位变了、需要重画一帧，调用方负责 `InvalidateRect`。
+    pub(crate) fn glass_ready_after_first_show(&mut self) -> bool {
+        // 无论成没成，这个一次性标志都只活到目标建完为止：之后重建（隐藏再唤出、
+        // WM_DPICHANGED）一律按已经贴好的 `mica` 选路。
+        self.first_show_comp = false;
+        if !self.mica {
+            return false;
+        }
+        let comp = self.target.as_ref().is_some_and(|t| t.is_comp());
+        if !comp {
+            return false;
+        }
+        self.glass = true;
+        // 画刷与令牌是按不透明档建的：换档必须重建，否则下一帧还拿旧色。
+        self.br = None;
+        self.br_pick = None;
+        self.tokens = None;
+        true
     }
 
     pub(crate) fn draw(&mut self, hwnd: HWND) {

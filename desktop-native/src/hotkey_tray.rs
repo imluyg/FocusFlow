@@ -1023,9 +1023,21 @@ pub(crate) unsafe fn bring_to_front(hwnd: HWND) {
     //
     // `app_ptr` 交回的是共享引用，换写法与下面 `apply_glass` 那一处一致（同一时刻只有这条
     // 路径在改 App，且消息循环单线程）。
+    //
+    // 静默启动这一趟还有个额外的坑（2026-12-12 现量）：Mica 要等显示之后才贴，可第一帧
+    // 必须在这之前画，照 `mica` 选路就落到 `Hwnd` 目标；那一条隐藏时收不回 GPU 分配
+    // （见 `App::first_show_comp`）。所以首显这一趟先按合成建目标，贴完 Mica 再换玻璃档。
+    let first_show = GLASS_ON_FIRST_SHOW.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(app) = app_ptr(hwnd) {
         if let Some(app) = (app as *const App as *mut App).as_mut() {
+            if first_show {
+                app.first_show_comp = true;
+            }
             app.draw(hwnd);
+            if first_show {
+                // 目标已经建好，这个一次性开关就此放下（没建成也放：下一帧重新按 mica 选）。
+                app.first_show_comp = false;
+            }
         }
     }
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1048,6 +1060,10 @@ pub(crate) unsafe fn bring_to_front(hwnd: HWND) {
         if let Some(app) = app_ptr(hwnd) {
             if let Some(app) = (app as *const App as *mut App).as_mut() {
                 app.mica = apply_glass(hwnd);
+                // 首帧那一下是按不透明档画的；玻璃贴上了就把档位换过来，并重画一帧。
+                if app.glass_ready_after_first_show() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
         }
         fix_backdrop(hwnd);

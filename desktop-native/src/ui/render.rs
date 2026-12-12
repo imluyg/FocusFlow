@@ -55,6 +55,11 @@ impl Drop for Comp {
 }
 
 impl Target {
+    /// 这一份走的是合成（D3D11 + DComp）那条路吗？首帧预建要不要把玻璃档打开靠它判。
+    pub(crate) fn is_comp(&self) -> bool {
+        matches!(self.kind, Kind::Comp(_))
+    }
+
     pub(crate) fn new_comp(hwnd: HWND, dpi: f32, w: u32, h: u32) -> Option<Self> {
         unsafe {
             let levels = [
