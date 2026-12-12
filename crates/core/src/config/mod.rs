@@ -122,6 +122,11 @@ pub fn default_config() -> HashMap<String, HashMap<String, String>> {
             // 注意口径：交回的只是**物理页**，私有提交不变；下次唤出按需重页入。现量与
             // 代价见 docs/memory-baseline.md §十二。默认 300 秒：够久，开关窗口的人碰不到。
             ("idle_trim_after_secs", "300"),
+            // 主窗口合成路径用哪块 D3D 设备：hardware（默认）/ warp（软件光栅化）。
+            // warp 走同一套 D2D/DComp 管线、像素结果相同，省下硬件驱动的几十 MB 私有提交，
+            // 付 CPU；给"宁可用 CPU 换内存"的机器留的。读点见
+            // `desktop-native/src/ui/render.rs` 的 `Target::comp_driver_type`。
+            ("render_device", "hardware"),
             ("theme", "light"),
             // 启动即进托盘：原生端有读点（`desktop-native/src/main.rs` 的 `start_to_tray_cfg`）。
             // 它和开机自启那条快捷方式带的 `--hidden` 是同一个意图的两条入口 —— 改之前两条

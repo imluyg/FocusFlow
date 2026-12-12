@@ -60,7 +60,44 @@ impl Target {
         matches!(self.kind, Kind::Comp(_))
     }
 
-    pub(crate) fn new_comp(hwnd: HWND, dpi: f32, w: u32, h: u32) -> Option<Self> {
+    /// 合成路径用哪块 D3D 设备：`[gui] render_device = warp` 走 WARP（软件光栅化）。
+    ///
+    /// 为什么留这个口子：主窗口可见时的 ~45 MB 私有提交几乎全是**硬件设备**的驱动分配
+    /// （见 docs/memory-baseline.md §十六）。WARP 走同一套 D2D/DComp 管线、像素结果相同，
+    /// 省的是驱动堆，付的是 CPU。默认 `hardware`，行为一个字节都不变。
+    pub(crate) fn comp_driver_type(name: &str) -> D3D_DRIVER_TYPE {
+        if name.trim().eq_ignore_ascii_case("warp") {
+            D3D_DRIVER_TYPE_WARP
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        }
+    }
+
+    /// 按 `[gui] render_device` 建合成目标：warp 建不起来就退回 hardware，
+    /// 再建不起来才由调用方退 `Hwnd`（失败路径不许把窗口留在"什么都没有"上）。
+    pub(crate) fn new_comp_for_device(
+        hwnd: HWND,
+        dpi: f32,
+        w: u32,
+        h: u32,
+        name: &str,
+    ) -> Option<Self> {
+        let driver = Self::comp_driver_type(name);
+        let made = Self::new_comp(hwnd, dpi, w, h, driver);
+        if made.is_none() && driver.0 == D3D_DRIVER_TYPE_WARP.0 {
+            crate::tracing_note("WARP 合成目标建不起来，退回硬件设备");
+            return Self::new_comp(hwnd, dpi, w, h, D3D_DRIVER_TYPE_HARDWARE);
+        }
+        made
+    }
+
+    pub(crate) fn new_comp(
+        hwnd: HWND,
+        dpi: f32,
+        w: u32,
+        h: u32,
+        driver: D3D_DRIVER_TYPE,
+    ) -> Option<Self> {
         unsafe {
             let levels = [
                 D3D_FEATURE_LEVEL_11_0,
@@ -70,7 +107,7 @@ impl Target {
             let mut device: Option<ID3D11Device> = None;
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&levels),

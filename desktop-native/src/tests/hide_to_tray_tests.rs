@@ -62,8 +62,12 @@ fn every_target_prefers_composition_and_falls_back_to_hwnd() {
             .find("\n    }")
             .expect("ensure_target 函数体没收尾")];
     assert!(
-        body.contains("let created = Target::new_comp(hwnd, dpi, w, h);"),
+        body.contains("Target::new_comp_for_device("),
         "ensure_target 不再无条件先试合成目标：Win10 / 关透明那条路会退回 Hwnd 并漏内存"
+    );
+    assert!(
+        body.contains("render_device") && body.contains("new_comp_for_device("),
+        "设备档位没接线：[gui] render_device 成了没人读的死值"
     );
     assert!(
         !body.contains("if self.mica"),
@@ -242,5 +246,33 @@ fn minimizing_drops_the_render_target_and_restoring_draws() {
     assert!(
         body.contains("IsIconic(hwnd)"),
         "draw 没在最小化时早退：WM_SIZE 放掉的目标会立刻被 WM_PAINT 重建"
+    );
+}
+
+/// `[gui] render_device` 只有写成 warp 才换软件设备；其它任何值都退回 hardware。
+///
+/// 这是给"宁可用 CPU 换内存"的机器留的口子（§十六 现量），默认路径必须一个字节不变。
+#[test]
+fn only_the_word_warp_selects_the_software_render_device() {
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+    let kind = crate::ui::render::Target::comp_driver_type;
+    assert_eq!(kind("warp").0, D3D_DRIVER_TYPE_WARP.0);
+    assert_eq!(kind(" WARP ").0, D3D_DRIVER_TYPE_WARP.0);
+    assert_eq!(kind("hardware").0, D3D_DRIVER_TYPE_HARDWARE.0);
+    assert_eq!(kind("").0, D3D_DRIVER_TYPE_HARDWARE.0);
+    assert_eq!(kind("warpy").0, D3D_DRIVER_TYPE_HARDWARE.0);
+}
+
+/// WARP 建不起来时必须退回硬件合成，而不是一路掉到 Hwnd（那条会漏）。
+#[test]
+fn a_failed_warp_target_falls_back_to_hardware_before_hwnd() {
+    let src = crate::src_scan_util::prod_src();
+    let at = src
+        .find("pub(crate) fn new_comp_for_device(")
+        .expect("new_comp_for_device 不见了");
+    let body = &src[at..at + src[at..].find("\n    }").expect("函数体没收尾")];
+    assert!(
+        body.contains("D3D_DRIVER_TYPE_WARP") && body.contains("D3D_DRIVER_TYPE_HARDWARE"),
+        "warp 建不起来没有退回硬件设备：失败路径会落到会漏内存的 Hwnd 目标"
     );
 }

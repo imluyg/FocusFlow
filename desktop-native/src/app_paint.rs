@@ -436,7 +436,12 @@ impl App {
         // 不透明的合成目标也照样画；而只有这条路在隐藏时能把 GPU 分配真还回去 ——
         // `Hwnd` 目标放掉后驱动不还，面板开一次就多留几十 MB（见 docs/memory-baseline.md
         // §十一）。合成建不起来（老系统/驱动拒绝）才退 `Hwnd`。
-        let created = Target::new_comp(hwnd, dpi, w, h);
+        //
+        // 设备档位：`[gui] render_device`，默认 hardware；warp 是给"宁可用 CPU 换内存"的
+        // 机器留的（见 `Target::comp_driver_type` 与 §十六 的现量）。
+        let render_device =
+            focusflow_core::config::instance().get_or("gui", "render_device", "hardware");
+        let created = Target::new_comp_for_device(hwnd, dpi, w, h, &render_device);
         let (t, comp_ok) = match created {
             Some(t) => (Some(t), true),
             None => (Target::new_hwnd(&self.d2d, hwnd, dpi, w, h), false),
