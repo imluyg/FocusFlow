@@ -536,6 +536,12 @@ impl App {
     }
 
     pub(crate) fn draw(&mut self, hwnd: HWND) {
+        // 最小化期间不建目标：`WM_SIZE` 刚把它放下，这里再建就等于白放 —— 而 Windows
+        // 仍会把 `WM_PAINT` 送到最小化的窗口（2026-12-12 现量：放掉后立刻又见一行
+        // "渲染目标就绪"）。还原那一拍由 `WM_SIZE` 先建好再交表面。
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            return;
+        }
         self.ensure_target(hwnd);
         // 配置每帧问一次：设置页里改主题必须**当下**生效，不能靠"下次重建时才发现"。
         // 贵的那一半（`tokens_for` 现算两套 `Theme`）已经跟着画刷缓存起来了。

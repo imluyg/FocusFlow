@@ -392,6 +392,17 @@ pub(crate) unsafe extern "system" fn wndproc(
         }
         WM_SIZE => {
             if let Some(app) = unsafe { app_ptr(hwnd) } {
+                // 最小化：窗口长期不可见，把渲染目标放下（与收进托盘同一笔账 —— 目标
+                // 活着就是 40 MB 级别的私有提交）。还原这一拍先把目标建好、画一帧，
+                // 再让后面的 WM_PAINT 交表面，否则用户会看到一闪的空面板。
+                if unsafe { IsIconic(hwnd) }.as_bool() {
+                    if app.target.is_some() {
+                        app.drop_target();
+                        tracing_note("最小化：放下渲染目标");
+                    }
+                } else if app.target.is_none() {
+                    app.draw(hwnd);
+                }
                 // 拖拽循环里先不动：那会把用户正在进行的拖拽打断，等 `WM_EXITSIZEMOVE`。
                 if !app.in_size_move {
                     let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();

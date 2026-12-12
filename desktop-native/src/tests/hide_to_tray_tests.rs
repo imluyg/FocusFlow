@@ -194,3 +194,39 @@ fn hiding_to_tray_unloads_the_clipboard_page_and_showing_reloads_it() {
         "unload 没放下历史正文"
     );
 }
+
+/// 最小化也要放下渲染目标，还原那一拍要先把目标建好再交表面。
+///
+/// 现量（2026-12-12，release，48.9 MB 可见 → 最小化 8 s）：改前最小化仍占 48.9 MB，
+/// 因为只有"收进托盘"才放目标；用户点最小化把那扇窗留在任务栏一下午，就一下午背着它。
+#[test]
+fn minimizing_drops_the_render_target_and_restoring_draws() {
+    let src = crate::src_scan_util::prod_src();
+    let at = src.find("WM_SIZE =>").expect("WM_SIZE 不见了");
+    let end = src[at..]
+        .find("WM_ENTERSIZEMOVE")
+        .expect("WM_SIZE 的下一支不见了");
+    let body = &src[at..at + end];
+    assert!(
+        body.contains("app.drop_target()"),
+        "最小化不再放下渲染目标：点一下最小化就把 40 MB 级别的私有提交留在后台"
+    );
+    assert!(
+        body.contains("IsIconic(hwnd)"),
+        "放目标的那个分支不再判最小化：窗口一旦不可见就把目标拆了"
+    );
+    assert!(
+        body.contains("app.draw(hwnd)"),
+        "还原那一拍没先把目标建好：用户会看到一闪的空面板"
+    );
+
+    // 最小化的窗口仍会收到 WM_PAINT；draw 里不早退的话，刚放下的目标会立刻被重建。
+    let at = src
+        .find("pub(crate) fn draw(&mut self, hwnd: HWND)")
+        .expect("draw 不见了");
+    let body = &src[at..at + src[at..].find("\n    }").expect("draw 函数体没收尾")];
+    assert!(
+        body.contains("IsIconic(hwnd)"),
+        "draw 没在最小化时早退：WM_SIZE 放掉的目标会立刻被 WM_PAINT 重建"
+    );
+}
