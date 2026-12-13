@@ -70,6 +70,14 @@ impl Registry {
         self.panels.iter().map(|p| p.id()).collect()
     }
 
+    /// 这个页面画在标题条上的名字；没注册过返回 None。
+    ///
+    /// 与 id 分开：id 是给动作分发与状态用的稳定键（pomodoro），标题是给人看的
+    /// （番茄工作法）。把 id 漏到屏上就是「番茄钟页顶着一行 pomodoro」。
+    pub fn title_of(&self, id: &str) -> Option<&'static str> {
+        self.panels.iter().find(|p| p.id() == id).map(|p| p.title())
+    }
+
     /// 这个页面的自刷间隔（毫秒）；没注册过返回 None。
     pub fn refresh_ms(&self, id: &str) -> Option<u32> {
         self.panels

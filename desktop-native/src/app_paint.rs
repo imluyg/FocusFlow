@@ -714,7 +714,12 @@ impl App {
             // 内置页面在这一头出图（`panel_view` 只在打开的是内置页面时才有值）；
             // 其余页面仍旧从 Lua 管理器取那一帧。
             let pv = match self.panel_view.as_ref() {
-                Some((name, view)) => Some((name.as_str(), view)),
+                // 标题条上用的是页面的**标题**，不是注册表里的 id（pomodoro 那种内部键）；
+                // 交 id 进去会画成「pomodoro · 番茄工作法」。
+                Some((id, view)) => {
+                    let name = self.panels.title_of(id).unwrap_or(id.as_str());
+                    Some((name, view))
+                }
                 None => self.plugin_open.as_ref().and_then(|name| {
                     self.pm
                         .as_ref()
