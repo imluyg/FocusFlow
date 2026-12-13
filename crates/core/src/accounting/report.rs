@@ -30,28 +30,12 @@ impl ReadGaps {
     }
 }
 
-/// 月度汇总明细：`(总支出, 总收入, 条数, [(分类, 净收入)], 没读全的原因)`。
+/// 某个月的 支出 / 收入 / 条数；读不出来的那几格把原因收进 `gaps`。
 ///
-/// 最后一个值是空串才许面板说「这个月就这样」。原先 `open()` 失败折成
-/// `(0.0, 0.0, 0, [])`、三个合计各写一处 `unwrap_or`、分类明细那一圈
-/// `if let Ok(..)` 没有 else 且行级失败整行丢掉 ⇒ 一次瞬时读不动就印出
-/// 「总支出 0.00 / 记录数 0 / （本月暂无分类明细）」，而隔壁列表同一帧正写着「共 37 条」。
-pub fn monthly_summary_detail(year_month: &str) -> (f64, f64, i64, Vec<(String, f64)>, String) {
-    let mut gaps = ReadGaps::default();
-    let conn = match open() {
-        Ok(c) => c,
-        Err(e) => {
-            gaps.push(format!("记账库打不开: {e}"));
-            return (0.0, 0.0, 0, Vec::new(), gaps.finish("月度汇总"));
-        }
-    };
-    let ym = match normalize_month(year_month) {
-        Some(v) => v,
-        None => {
-            gaps.push(format!("月份写法「{year_month}」认不出来（需要 YYYY-MM）"));
-            return (0.0, 0.0, 0, Vec::new(), gaps.finish("月度汇总"));
-        }
-    };
+/// 月度汇总与统计概览共用这一条：两处各写一遍同义 SQL，就是"同一个数两本账"的入口。
+/// 字段名（「支出合计」「收入合计」「条数」）是界面那句话的锚点 —— 面板按名字判断哪一格
+/// 要写"读不出来"（`summary_field_failed`），改文案等于改界面。
+fn month_totals(conn: &rusqlite::Connection, ym: &str, gaps: &mut ReadGaps) -> (f64, f64, i64) {
     let prefix = format!("{ym}%");
     let expense: f64 = match conn.query_row(
         &format!(
@@ -92,6 +76,35 @@ pub fn monthly_summary_detail(year_month: &str) -> (f64, f64, i64, Vec<(String, 
             0
         }
     };
+    (expense, income, count)
+}
+
+/// 月度汇总明细：`(总支出, 总收入, 条数, [(分类, 净收入)], 没读全的原因)`。
+///
+/// 最后一个值是空串才许面板说「这个月就这样」。原先 `open()` 失败折成
+/// `(0.0, 0.0, 0, [])`、三个合计各写一处 `unwrap_or`、分类明细那一圈
+/// `if let Ok(..)` 没有 else 且行级失败整行丢掉 ⇒ 一次瞬时读不动就印出
+/// 「总支出 0.00 / 记录数 0 / （本月暂无分类明细）」，而隔壁列表同一帧正写着「共 37 条」。
+pub fn monthly_summary_detail(year_month: &str) -> (f64, f64, i64, Vec<(String, f64)>, String) {
+    let mut gaps = ReadGaps::default();
+    let conn = match open() {
+        Ok(c) => c,
+        Err(e) => {
+            gaps.push(format!("记账库打不开: {e}"));
+            return (0.0, 0.0, 0, Vec::new(), gaps.finish("月度汇总"));
+        }
+    };
+    let ym = match normalize_month(year_month) {
+        Some(v) => v,
+        None => {
+            gaps.push(format!("月份写法「{year_month}」认不出来（需要 YYYY-MM）"));
+            return (0.0, 0.0, 0, Vec::new(), gaps.finish("月度汇总"));
+        }
+    };
+    let (expense, income, count) = month_totals(&conn, &ym, &mut gaps);
+    // 分类明细那一条仍要 LIKE 前缀（它按展示表达式分组，不走 month_totals）。
+    let prefix = format!("{ym}%");
+
     let mut cat_stats: Vec<(String, f64)> = Vec::new();
     // 净额在 SQL 里按分相减、只在最后除一次：分两次查出 inc/exp 再在 Rust 里
     // 相减，等于把浮点漂移又请回来一次
@@ -127,12 +140,65 @@ pub fn monthly_summary_detail(year_month: &str) -> (f64, f64, i64, Vec<(String, 
     (expense, income, count, cat_stats, gaps.finish("月度汇总"))
 }
 
-/// 分类盈亏统计：`([(分类, 投入=支出合计, 赚取=收入合计, 条数)], 没读全的原因)`。
+/// 两张盈亏表共用的 WHERE：日期两端都含，分类按**展示表达式**匹配
+/// （与 GROUP BY 同一表达式 ⇒「(未分类)」这一行既能分组，也能点进去看它的细分）。
+/// 位置参数按出现顺序编号，调用方按同一顺序交 `params`。
+fn profit_filter(
+    lo: &Option<String>,
+    hi: &Option<String>,
+    category: Option<&str>,
+) -> (String, Vec<String>) {
+    let mut conds: Vec<String> = Vec::new();
+    let mut params: Vec<String> = Vec::new();
+    if let Some(v) = lo {
+        params.push(v.clone());
+        conds.push(format!("purchase_date >= ?{}", params.len()));
+    }
+    if let Some(v) = hi {
+        params.push(v.clone());
+        conds.push(format!("purchase_date <= ?{}", params.len()));
+    }
+    if let Some(cat) = category {
+        params.push(cat.to_string());
+        conds.push(format!(
+            "COALESCE(NULLIF(category, ''), '(未分类)') = ?{}",
+            params.len()
+        ));
+    }
+    if conds.is_empty() {
+        (String::new(), params)
+    } else {
+        (format!(" WHERE {}", conds.join(" AND ")), params)
+    }
+}
+
+/// 入参里的日期两端：空串（或认不出来的写法）= 这一端不限。
+///
+/// 认不出来只留一条 warn，**不折进 gap**：gap 的语义是"这一次没读全"，面板拿到它就
+/// 整张表都不摆 —— 一个写错的日期不该让读得出来的账从屏上消失。面板的日期输入框
+/// 另有"这一条没生效"的可见提示（与列表筛选同一套）。
+fn profit_bounds(from: &str, to: &str) -> (Option<String>, Option<String>) {
+    let norm = |raw: &str, label: &str| -> Option<String> {
+        if raw.trim().is_empty() {
+            return None;
+        }
+        match normalize_date_filter(raw) {
+            Some(v) => Some(v),
+            None => {
+                tracing::warn!("盈亏表的{label}「{raw}」认不出来，这一端按不限处理");
+                None
+            }
+        }
+    };
+    (norm(from, "开始日期"), norm(to, "结束日期"))
+}
+
+/// 分类盈亏统计（可带日期范围，两端都含）：`([(分类, 投入=支出合计, 赚取=收入合计, 条数)], 没读全的原因)`。
 ///
 /// 原因空串 = 这一份可以当完整答案。原先库打不开、语句准备不了、遍历中断、
 /// 单行读不出来四种结局全折成一个空 `Vec`，面板接着印「总投入：0.00 总赚取：0.00」
 /// 加一句「（暂无数据）」—— 一份读不出来的账被写成一份确定的零报告。
-pub fn category_profit_loss() -> (Vec<(String, f64, f64, i64)>, String) {
+pub fn category_profit_loss_range(from: &str, to: &str) -> (Vec<(String, f64, f64, i64)>, String) {
     let mut gaps = ReadGaps::default();
     let conn = match open() {
         Ok(c) => c,
@@ -141,22 +207,33 @@ pub fn category_profit_loss() -> (Vec<(String, f64, f64, i64)>, String) {
             return (Vec::new(), gaps.finish("分类盈亏"));
         }
     };
+    let (lo, hi) = profit_bounds(from, to);
+    let (filter, params) = profit_filter(&lo, &hi, None);
     let mut out = Vec::new();
     let sql = format!(
         "SELECT COALESCE(NULLIF(category, ''), '(未分类)') AS cat,
                 {inv} AS inv,
                 {earn} AS earn,
                 COUNT(*) AS cnt
-         FROM expenses GROUP BY cat ORDER BY inv - earn",
+         FROM expenses{filter} GROUP BY cat ORDER BY inv - earn",
         inv = sum_amount_sql("CASE WHEN type='支出' THEN amount ELSE 0 END"),
         earn = sum_amount_sql("CASE WHEN type='收入' THEN amount ELSE 0 END"),
     );
-    read_profit_rows(&conn, &sql, "分类盈亏", None, &mut out, &mut gaps);
+    read_profit_rows(&conn, &sql, "分类盈亏", &params, &mut out, &mut gaps);
     (out, gaps.finish("分类盈亏"))
 }
 
+/// 分类盈亏（全时段）：老的调用方与既有用例照旧，口径与 `_range("", "")` 完全一致。
+pub fn category_profit_loss() -> (Vec<(String, f64, f64, i64)>, String) {
+    category_profit_loss_range("", "")
+}
+
 /// 指定分类下子分类盈亏：`([(子分类, 投入, 赚取, 条数)], 没读全的原因)`。
-pub fn subcategory_profit_loss(category: &str) -> (Vec<(String, f64, f64, i64)>, String) {
+pub fn subcategory_profit_loss_range(
+    category: &str,
+    from: &str,
+    to: &str,
+) -> (Vec<(String, f64, f64, i64)>, String) {
     let mut gaps = ReadGaps::default();
     let conn = match open() {
         Ok(c) => c,
@@ -165,18 +242,25 @@ pub fn subcategory_profit_loss(category: &str) -> (Vec<(String, f64, f64, i64)>,
             return (Vec::new(), gaps.finish("细分盈亏"));
         }
     };
+    let (lo, hi) = profit_bounds(from, to);
+    let (filter, params) = profit_filter(&lo, &hi, Some(category));
     let mut out = Vec::new();
     let sql = format!(
         "SELECT COALESCE(NULLIF(subcategory, ''), '(未分细类)') AS sub,
                 {inv} AS inv,
                 {earn} AS earn,
                 COUNT(*) AS cnt
-         FROM expenses WHERE category=?1 GROUP BY sub ORDER BY inv - earn",
+         FROM expenses{filter} GROUP BY sub ORDER BY inv - earn",
         inv = sum_amount_sql("CASE WHEN type='支出' THEN amount ELSE 0 END"),
         earn = sum_amount_sql("CASE WHEN type='收入' THEN amount ELSE 0 END"),
     );
-    read_profit_rows(&conn, &sql, "细分盈亏", Some(category), &mut out, &mut gaps);
+    read_profit_rows(&conn, &sql, "细分盈亏", &params, &mut out, &mut gaps);
     (out, gaps.finish("细分盈亏"))
+}
+
+/// 细分盈亏（全时段）：同上，老调用方不动。
+pub fn subcategory_profit_loss(category: &str) -> (Vec<(String, f64, f64, i64)>, String) {
+    subcategory_profit_loss_range(category, "", "")
 }
 
 /// 两张盈亏表共用那一条读法（只有名字列与要不要 `WHERE category=?1` 不同）。
@@ -186,7 +270,7 @@ fn read_profit_rows(
     conn: &rusqlite::Connection,
     sql: &str,
     what: &str,
-    category: Option<&str>,
+    params: &[String],
     out: &mut Vec<(String, f64, f64, i64)>,
     gaps: &mut ReadGaps,
 ) {
@@ -197,10 +281,7 @@ fn read_profit_rows(
             return;
         }
     };
-    let fetched = match category {
-        Some(cat) => stmt.query([cat]),
-        None => stmt.query([]),
-    };
+    let fetched = stmt.query(rusqlite::params_from_iter(params.iter()));
     let mut rows = match fetched {
         Ok(r) => r,
         Err(e) => {
@@ -353,4 +434,289 @@ pub fn days_ago(ids: &[i64]) -> (Vec<(i64, i64, i64)>, Vec<String>) {
 pub fn monthly_summary(year_month: &str) -> (f64, f64) {
     let (expense, income, _, _, _) = monthly_summary_detail(year_month);
     (expense, income)
+}
+
+/// 一个月的合计（概览里的趋势序列一项）。
+#[derive(Debug, Clone)]
+pub struct MonthTotal {
+    pub ym: String,
+    pub expense: f64,
+    pub income: f64,
+}
+
+/// 一个分类在统计月里的合计。
+#[derive(Debug, Clone)]
+pub struct CatTotal {
+    pub category: String,
+    pub expense: f64,
+    pub income: f64,
+    pub count: i64,
+}
+
+/// 统计月里最大的一笔支出。
+#[derive(Debug, Clone)]
+pub struct TopExpense {
+    pub item: String,
+    pub amount: f64,
+    pub date: String,
+}
+
+/// 统计子页一次要的全部读数。
+#[derive(Debug, Clone)]
+pub struct Overview {
+    pub ym: String,
+    pub expense: f64,
+    pub income: f64,
+    pub count: i64,
+    /// 该月已过天数：当月 = 今天几号；历史月 = 当月天数；未来月 = 0。
+    pub days: u32,
+    /// 该月总天数。
+    pub month_days: u32,
+    pub max_expense: Option<TopExpense>,
+    /// 近 N 个月（升序，末尾是 `ym`，缺月补零）。
+    pub months: Vec<MonthTotal>,
+    /// 统计月支出 > 0 的分类，按支出降序。
+    pub cats: Vec<CatTotal>,
+}
+
+/// 统计月横切面的读数：`(概览, 没读全的原因)`。
+///
+/// 面板的统计子页一次要四样：本月合计、本月分类排行、近 N 个月的支出序列、本月最大一笔。
+/// 四趟分开问会让面板每次重建挖四个坑，而且"这个月花了多少"会与月度汇总各读一套 SQL ——
+/// 所以合成一个读数口；失败按段点名（`近 N 个月没读全：…`），面板据此只藏那一段，
+/// 其余照常给数。
+///
+/// `None` = 整份读不出来（月份写法认不出 / 库打不开）：面板只许印原因、不许印零。
+pub fn overview(ym: &str, months: i64) -> (Option<Overview>, String) {
+    let mut gaps = ReadGaps::default();
+    let conn = match open() {
+        Ok(c) => c,
+        Err(e) => {
+            gaps.push(format!("记账库打不开: {e}"));
+            return (None, gaps.finish("统计概览"));
+        }
+    };
+    let Some(ym) = normalize_month(ym) else {
+        gaps.push(format!("月份写法「{ym}」认不出来（需要 YYYY-MM）"));
+        return (None, gaps.finish("统计概览"));
+    };
+    let months = months.clamp(1, 24);
+
+    // 本月合计与月度汇总同一口：两个页面上的"这个月花了多少"不会各读一套 SQL。
+    let mut totals_gaps = ReadGaps::default();
+    let (expense, income, count) = month_totals(&conn, &ym, &mut totals_gaps);
+    if !totals_gaps.0.is_empty() {
+        gaps.push(format!("本月合计没读全：{}", totals_gaps.0.join("；")));
+    }
+
+    let Some(end_idx) = ym_index(&ym) else {
+        gaps.push(format!("月份「{ym}」换算不出来"));
+        return (None, gaps.finish("统计概览"));
+    };
+    let start_idx = (end_idx - (months - 1)).max(YM_MIN);
+    let month_days = month_days_of(&ym).unwrap_or(30);
+    let today = chrono::Local::now().date_naive();
+    let cur_idx = ym_index(&today.format("%Y-%m").to_string()).unwrap_or(end_idx);
+    let days = if end_idx > cur_idx {
+        0
+    } else if end_idx == cur_idx {
+        chrono::Datelike::day(&today)
+    } else {
+        month_days
+    };
+
+    // 近 N 个月的支出/收入：一条 GROUP BY，缺的月在 Rust 侧补零 ——
+    // 不让面板去循环几千行（那是 get_view 的 p95 预算里最贵的一种做法）。
+    let mut months_out: Vec<MonthTotal> = Vec::new();
+    let mut series_gaps: Vec<String> = Vec::new();
+    let lower = format!("{}-01", ym_from_index(start_idx));
+    let series_sql = format!(
+        "SELECT substr(purchase_date, 1, 7) AS ym,
+                {exp}, {inc}
+         FROM expenses WHERE purchase_date >= ?1
+         GROUP BY ym ORDER BY ym",
+        exp = sum_amount_sql("CASE WHEN type='支出' THEN amount ELSE 0 END"),
+        inc = sum_amount_sql("CASE WHEN type='收入' THEN amount ELSE 0 END"),
+    );
+    match conn.prepare(&series_sql) {
+        Ok(mut stmt) => match stmt.query([lower.as_str()]) {
+            Ok(mut rows) => {
+                let mut found: Vec<(String, f64, f64)> = Vec::new();
+                loop {
+                    match rows.next() {
+                        Ok(Some(row)) => match (
+                            row.get::<_, String>(0),
+                            row.get::<_, f64>(1),
+                            row.get::<_, f64>(2),
+                        ) {
+                            (Ok(k), Ok(ex), Ok(inc)) => found.push((k, ex, inc)),
+                            _ => series_gaps.push("有一行读不出来".to_string()),
+                        },
+                        Ok(None) => break,
+                        Err(e) => {
+                            series_gaps.push(format!("读到一半断了: {e}"));
+                            break;
+                        }
+                    }
+                }
+                for idx in start_idx..=end_idx {
+                    let key = ym_from_index(idx);
+                    match found.iter().find(|(k, _, _)| *k == key) {
+                        Some((_, ex, inc)) => months_out.push(MonthTotal {
+                            ym: key,
+                            expense: *ex,
+                            income: *inc,
+                        }),
+                        None => months_out.push(MonthTotal {
+                            ym: key,
+                            expense: 0.0,
+                            income: 0.0,
+                        }),
+                    }
+                }
+            }
+            Err(e) => series_gaps.push(format!("查不动: {e}")),
+        },
+        Err(e) => series_gaps.push(format!("语句准备不了: {e}")),
+    }
+    if !series_gaps.is_empty() {
+        gaps.push(format!(
+            "近 {months} 个月没读全：{}",
+            series_gaps.join("；")
+        ));
+    }
+
+    // 分类排行：只列支出 > 0 的分类（收入分类留在盈亏表里看），排序在 SQL 里定。
+    let mut cats: Vec<CatTotal> = Vec::new();
+    let mut cat_gaps: Vec<String> = Vec::new();
+    let cat_sql = format!(
+        "SELECT COALESCE(NULLIF(category, ''), '(未分类)') AS cat,
+                {exp} AS exp, {inc} AS inc, COUNT(*) AS cnt
+         FROM expenses WHERE purchase_date LIKE ?1
+         GROUP BY cat ORDER BY exp DESC, cat",
+        exp = sum_amount_sql("CASE WHEN type='支出' THEN amount ELSE 0 END"),
+        inc = sum_amount_sql("CASE WHEN type='收入' THEN amount ELSE 0 END"),
+    );
+    match conn.prepare(&cat_sql) {
+        Ok(mut stmt) => match stmt.query([format!("{ym}%").as_str()]) {
+            Ok(mut rows) => loop {
+                match rows.next() {
+                    Ok(Some(row)) => match (
+                        row.get::<_, String>(0),
+                        row.get::<_, f64>(1),
+                        row.get::<_, f64>(2),
+                        row.get::<_, i64>(3),
+                    ) {
+                        (Ok(c), Ok(ex), Ok(inc), Ok(cnt)) => {
+                            if ex > 0.0 {
+                                cats.push(CatTotal {
+                                    category: c,
+                                    expense: ex,
+                                    income: inc,
+                                    count: cnt,
+                                });
+                            }
+                        }
+                        _ => cat_gaps.push("有一行读不出来".to_string()),
+                    },
+                    Ok(None) => break,
+                    Err(e) => {
+                        cat_gaps.push(format!("读到一半断了: {e}"));
+                        break;
+                    }
+                }
+            },
+            Err(e) => cat_gaps.push(format!("查不动: {e}")),
+        },
+        Err(e) => cat_gaps.push(format!("语句准备不了: {e}")),
+    }
+    if !cat_gaps.is_empty() {
+        gaps.push(format!("分类排行没读全：{}", cat_gaps.join("；")));
+    }
+
+    // 本月最大一笔支出（同额取 id 小的那条：补记的两笔谁先记下就是谁）。
+    let mut max_expense: Option<TopExpense> = None;
+    let mut max_gap: Option<String> = None;
+    match conn.query_row(
+        "SELECT item_name, CAST(ROUND(amount * 100) AS INTEGER) / 100.0, purchase_date
+         FROM expenses WHERE type='支出' AND purchase_date LIKE ?1
+         ORDER BY CAST(ROUND(amount * 100) AS INTEGER) DESC, id ASC LIMIT 1",
+        [format!("{ym}%").as_str()],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        },
+    ) {
+        Ok((item, amount, date)) => {
+            max_expense = Some(TopExpense { item, amount, date });
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => {}
+        Err(e) => max_gap = Some(format!("最大一笔没读全：{e}")),
+    }
+    if let Some(g) = max_gap {
+        gaps.push(g);
+    }
+
+    (
+        Some(Overview {
+            ym,
+            expense,
+            income,
+            count,
+            days,
+            month_days,
+            max_expense,
+            months: months_out,
+            cats,
+        }),
+        gaps.finish("统计概览"),
+    )
+}
+
+/// 1970-01 的月序号（`y * 12 + (m - 1)`），序列窗口的下界。
+const YM_MIN: i64 = 1970 * 12;
+
+/// `YYYY-MM` → 月序号；写法不对交 None。
+fn ym_index(ym: &str) -> Option<i64> {
+    let (ys, ms) = ym.split_once('-')?;
+    let y: i64 = ys.parse().ok()?;
+    let m: i64 = ms.parse().ok()?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) {
+        return None;
+    }
+    Some(y * 12 + (m - 1))
+}
+
+/// 月序号 → `YYYY-MM`（越界夹到 1970-01 / 9999-12）。
+fn ym_from_index(idx: i64) -> String {
+    let idx = idx.max(YM_MIN);
+    format!("{:04}-{:02}", idx / 12, idx % 12 + 1)
+}
+
+/// `YYYY-MM` 的当月天数。
+fn month_days_of(ym: &str) -> Option<u32> {
+    let (ys, ms) = ym.split_once('-')?;
+    let y: i32 = ys.parse().ok()?;
+    let m: u32 = ms.parse().ok()?;
+    if !(1..=12).contains(&m) {
+        return None;
+    }
+    Some(month_days(y, m))
+}
+
+/// 某年某月的天数。12 月直接给 31（9999-12 再加一个月就越界了）。
+fn month_days(y: i32, m: u32) -> u32 {
+    if m == 12 {
+        return 31;
+    }
+    match (
+        chrono::NaiveDate::from_ymd_opt(y, m, 1),
+        chrono::NaiveDate::from_ymd_opt(y, m + 1, 1),
+    ) {
+        (Some(a), Some(b)) => (b - a).num_days().max(1) as u32,
+        _ => 30,
+    }
 }

@@ -2043,7 +2043,11 @@ fn an_unopenable_accounting_db_is_a_gap_not_an_empty_page() {
 fn the_read_paths_say_why_the_records_could_not_be_read() {
     let src = include_str!("mod.rs").replace("\r\n", "\n");
     let prod = &src[..src.find("#[cfg(test)]").expect("测试模块的起点找不到了")];
-    for head in ["pub fn get_all_expenses(", "pub fn get_expenses_page("] {
+    for head in [
+        "pub fn get_all_expenses(",
+        "pub fn get_expenses_page(",
+        "pub fn get_expenses_page_q(",
+    ] {
         let at = prod.find(head).unwrap_or_else(|| panic!("{head} 不见了"));
         let rest = &prod[at..];
         let end = rest.find("\n}\n").expect("函数切不出来");
@@ -2081,4 +2085,470 @@ fn add_category_does_not_claim_a_duplicate_was_added() {
     );
     // 反向腿：换个名字照常建
     assert!(add_category("交通", "expense", &[]) > 0);
+}
+
+/// 概览：分单位合计、缺月补零、分类只留支出、最大一笔、已过天数。
+///
+/// 这一条钉的是统计子页那四样读数的算术：0.1+0.2+0.3 逐条 REAL 相加会漂成
+/// 0.6000000000000001，而界面那三行数字用的是这里的结果。
+#[test]
+fn overview_sums_cents_fills_months_and_reports_the_biggest_record() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_overview");
+    init_db().expect("建库失败");
+    for (amount, cat) in [(0.1, "食品"), (0.2, "食品"), (0.4, "交通")] {
+        assert!(
+            add_expense(
+                "支出",
+                "小事",
+                None,
+                "2026-03-05",
+                amount,
+                Some(cat),
+                None,
+                None
+            ) > 0
+        );
+    }
+    assert!(
+        add_expense(
+            "收入",
+            "工资",
+            None,
+            "2026-03-06",
+            100.0,
+            Some("工资收入"),
+            None,
+            None
+        ) > 0
+    );
+    assert!(add_expense("支出", "一月", None, "2026-01-02", 5.0, None, None, None) > 0);
+
+    let (ov, gap) = overview("2026-03", 4);
+    let ov = ov.expect("概览该读得出来");
+    assert_eq!(gap, "", "读全了不许留保留: {gap}");
+    assert_eq!(ov.ym, "2026-03");
+    assert!(
+        (ov.expense - 0.7).abs() < 1e-9,
+        "按分求和后应是 0.70，实得 {}",
+        ov.expense
+    );
+    assert!((ov.income - 100.0).abs() < 1e-9, "实得 {}", ov.income);
+    assert_eq!(ov.count, 4);
+
+    // 近 4 个月：2025-12 … 2026-03，缺月补零、升序
+    let ym: Vec<&str> = ov.months.iter().map(|m| m.ym.as_str()).collect();
+    assert_eq!(ym, ["2025-12", "2026-01", "2026-02", "2026-03"]);
+    assert_eq!(ov.months[0].expense, 0.0);
+    assert!((ov.months[1].expense - 5.0).abs() < 1e-9);
+    assert_eq!(ov.months[2].expense, 0.0);
+    assert!((ov.months[3].expense - 0.7).abs() < 1e-9);
+
+    // 分类排行只收支出 > 0 的；收入分类留在盈亏表里
+    let cats: Vec<&str> = ov.cats.iter().map(|c| c.category.as_str()).collect();
+    assert_eq!(cats, ["交通", "食品"], "按支出降序，收入分类不进榜");
+    assert!((ov.cats[0].expense - 0.4).abs() < 1e-9);
+    assert!((ov.cats[1].expense - 0.3).abs() < 1e-9);
+
+    let max = ov.max_expense.expect("该有最大一笔");
+    assert_eq!(max.item, "小事");
+    assert!((max.amount - 0.4).abs() < 1e-9);
+    assert_eq!(max.date, "2026-03-05");
+    assert_eq!(ov.month_days, 31);
+    assert_eq!(ov.days, 31, "历史月按整月算已过天数");
+}
+
+/// 当月按今天几号算"已过天数"，未来月是 0（日均不许除零）。
+#[test]
+fn overview_days_are_elapsed_this_month_and_zero_in_the_future() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_overview_days");
+    init_db().expect("建库失败");
+    let today = chrono::Local::now().date_naive();
+    let cur = today.format("%Y-%m").to_string();
+    let (ov, _) = overview(&cur, 1);
+    let ov = ov.expect("本月");
+    assert_eq!(ov.days, chrono::Datelike::day(&today));
+
+    let next = today
+        .checked_add_months(chrono::Months::new(1))
+        .expect("下个月")
+        .format("%Y-%m")
+        .to_string();
+    let (ov, gap) = overview(&next, 1);
+    let ov = ov.expect("未来月也要给读数");
+    assert_eq!(gap, "");
+    assert_eq!(ov.days, 0, "未来月一天都没过");
+    assert_eq!(ov.expense, 0.0);
+    assert!(ov.max_expense.is_none(), "没有支出时不许编一笔");
+}
+
+/// 月份写法认不出来：整份不可用，只交原因，绝不交一份零报告。
+#[test]
+fn overview_rejects_an_unreadable_month() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_overview_month");
+    init_db().expect("建库失败");
+    let (ov, gap) = overview("上个月", 12);
+    assert!(ov.is_none(), "认不出来的月份不许给数");
+    assert!(gap.contains("认不出来"), "{gap}");
+}
+
+/// 分页查询：类型白名单、金额排序，且未知类型不静默。
+#[test]
+fn page_query_filters_by_type_and_sorts_by_amount() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_page_query");
+    init_db().expect("建库失败");
+    for (kind, item, amount) in [
+        ("支出", "小的", 10.0),
+        ("支出", "大的", 90.0),
+        ("收入", "工资", 5.0),
+    ] {
+        assert!(add_expense(kind, item, None, "2026-03-05", amount, None, None, None) > 0);
+    }
+
+    let income = PageQuery {
+        rtype: Some("收入".into()),
+        ..PageQuery::default()
+    };
+    let (rows, total, gap) = get_expenses_page_q(&income);
+    assert_eq!(total, 1);
+    assert_eq!(gap, "");
+    assert_eq!(rows[0].item_name, "工资");
+
+    // 不认识的值：这一次不按类型筛，但必须说出来（不许假装筛过了）
+    let bogus = PageQuery {
+        rtype: Some("转账".into()),
+        ..PageQuery::default()
+    };
+    let (_, total, gap) = get_expenses_page_q(&bogus);
+    assert_eq!(total, 3);
+    assert!(gap.contains("不在允许值里"), "{gap}");
+
+    let desc = PageQuery {
+        sort: Sort::AmountDesc,
+        page_size: 10,
+        ..PageQuery::default()
+    };
+    let (rows, _, _) = get_expenses_page_q(&desc);
+    assert_eq!(rows[0].amount, 90.0, "金额降序第一行要是最大一笔");
+    let asc = PageQuery {
+        sort: Sort::AmountAsc,
+        page_size: 10,
+        ..PageQuery::default()
+    };
+    let (rows, _, _) = get_expenses_page_q(&asc);
+    assert_eq!(rows[0].amount, 5.0);
+
+    // 老形状与结构化那条等价（既有调用方一行都不用改）
+    let (old_rows, old_total, _) = get_expenses_page(1, 10, None, None, None, None, None);
+    assert_eq!(old_total, 3);
+    assert_eq!(old_rows.len(), 3);
+}
+
+/// 合计与列表共用同一份 WHERE：条数与金额必须是同一次筛选的结果。
+#[test]
+fn filter_totals_uses_the_same_filters_as_the_page() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_totals");
+    init_db().expect("建库失败");
+    assert!(add_category("合计餐饮", "expense", &[]) > 0);
+    for amount in [10.0, 20.0] {
+        assert!(
+            add_expense(
+                "支出",
+                "午饭",
+                None,
+                "2026-03-05",
+                amount,
+                Some("合计餐饮"),
+                None,
+                None
+            ) > 0
+        );
+    }
+    assert!(add_expense("支出", "别的", None, "2026-03-05", 70.0, None, None, None) > 0);
+    assert!(add_expense("收入", "工资", None, "2026-03-05", 100.0, None, None, None) > 0);
+
+    let q = PageQuery {
+        category: Some("合计餐饮".into()),
+        ..PageQuery::default()
+    };
+    let (expense, income, count, gap) = filter_totals(&q);
+    assert_eq!(gap, "");
+    assert_eq!(count, 2);
+    assert!((expense - 30.0).abs() < 1e-9, "实得 {expense}");
+    assert_eq!(income, 0.0);
+    let (_, total, _) = get_expenses_page_q(&q);
+    assert_eq!(total, count, "列表条数与合计条数必须是同一份筛选");
+
+    // 类型也跟着筛：只看收入时，支出合计是 0
+    let q = PageQuery {
+        rtype: Some("收入".into()),
+        ..PageQuery::default()
+    };
+    let (expense, income, count, _) = filter_totals(&q);
+    assert_eq!(count, 1);
+    assert_eq!(expense, 0.0);
+    assert!((income - 100.0).abs() < 1e-9);
+}
+
+/// 「未分类」是筛选栏里的一等公民：与分组用的是同一个 COALESCE 表达式。
+#[test]
+fn the_unclassified_bucket_is_filterable_like_a_category() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_unclassified");
+    init_db().expect("建库失败");
+    assert!(add_expense("支出", "没分类", None, "2026-03-05", 3.0, None, None, None) > 0);
+    assert!(
+        add_expense(
+            "支出",
+            "有分类",
+            None,
+            "2026-03-05",
+            4.0,
+            Some("食品饮料"),
+            None,
+            None
+        ) > 0
+    );
+
+    let q = PageQuery {
+        category: Some("(未分类)".into()),
+        ..PageQuery::default()
+    };
+    let (rows, total, gap) = get_expenses_page_q(&q);
+    assert_eq!(gap, "");
+    assert_eq!(total, 1, "只该命中没分类的那一条");
+    assert_eq!(rows[0].item_name, "没分类");
+    let (expense, _, count, _) = filter_totals(&q);
+    assert_eq!(count, 1);
+    assert!((expense - 3.0).abs() < 1e-9);
+}
+
+/// 盈亏表的时间范围：两端都含，分类表与细分表走同一把尺子。
+///
+/// 改造前这两张表只有"全时段"一档（面板里的文字报表），想问"这个月哪个分类在亏"
+/// 只能自己心算。范围沿用列表筛选那一套字符串比较，于是"从 1 号到 31 号"必须把
+/// 两端那两笔都算进去；细分表按**展示表达式**匹配分类，下钻「(未分类)」也成立。
+#[test]
+fn profit_range_includes_both_ends_and_filters_both_tables() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_profit_range");
+    init_db().expect("建库失败");
+    assert!(
+        add_category(
+            "范围餐饮",
+            "expense",
+            &["午餐".to_string(), "晚餐".to_string()]
+        ) > 0
+    );
+    let day = |d: &str, amount: f64, sub: &str, rtype: &str| {
+        assert!(
+            add_expense(
+                rtype,
+                "范围一笔",
+                None,
+                d,
+                amount,
+                Some("范围餐饮"),
+                Some(sub),
+                None
+            ) > 0
+        );
+    };
+    // 一月两端各一笔（含边界）、二月一笔当对照；一笔收入用来钉"赚取"那一列
+    day("2026-01-01", 10.0, "午餐", "支出");
+    day("2026-01-31", 20.0, "晚餐", "支出");
+    day("2026-02-01", 100.0, "午餐", "支出");
+    day("2026-01-15", 5.0, "午餐", "收入");
+
+    let (all, gap) = category_profit_loss_range("", "");
+    assert!(gap.is_empty(), "读全了不该带原因: {gap}");
+    let row = all
+        .iter()
+        .find(|(n, ..)| n == "范围餐饮")
+        .expect("全时段该有这一行");
+    assert_eq!(
+        (row.1, row.2, row.3),
+        (130.0, 5.0, 4),
+        "全时段要算四笔: {row:?}"
+    );
+
+    let (jan, gap) = category_profit_loss_range("2026-01-01", "2026-01-31");
+    assert!(gap.is_empty(), "读全了不该带原因: {gap}");
+    let row = jan
+        .iter()
+        .find(|(n, ..)| n == "范围餐饮")
+        .expect("一月该有这一行");
+    assert_eq!(
+        (row.1, row.2, row.3),
+        (30.0, 5.0, 3),
+        "1 号与 31 号那两笔都要算进去: {row:?}"
+    );
+
+    // 手写日期不补零也认（尺子与列表筛选同一把）
+    let (loose, _) = category_profit_loss_range("2026-1-1", "2026-1-31");
+    assert_eq!(loose, jan, "不补零的写法该收成同一份数");
+
+    // 细分表：同一个范围，两笔支出分别在午餐/晚餐，收入那笔进午餐
+    let (subs, gap) = subcategory_profit_loss_range("范围餐饮", "2026-01-01", "2026-01-31");
+    assert!(gap.is_empty(), "读全了不该带原因: {gap}");
+    let lunch = subs
+        .iter()
+        .find(|(n, ..)| n == "午餐")
+        .expect("该有午餐这一行");
+    assert_eq!((lunch.1, lunch.2, lunch.3), (10.0, 5.0, 2), "{lunch:?}");
+    let dinner = subs
+        .iter()
+        .find(|(n, ..)| n == "晚餐")
+        .expect("该有晚餐这一行");
+    assert_eq!((dinner.1, dinner.2, dinner.3), (20.0, 0.0, 1), "{dinner:?}");
+    assert!(
+        !subs.iter().any(|(n, ..)| n == "(未分细类)"),
+        "两笔都写了子分类: {subs:?}"
+    );
+
+    // 空串 = 全时段：老的两参口与新口必须同一份数（改造前那份报表不许悄悄变）
+    let legacy = category_profit_loss();
+    assert_eq!(legacy.0, all, "零参调用要等于全时段");
+}
+
+/// 认不出来的日期不许折进"没读全"。
+///
+/// 面板拿到 gap 就把整张表藏起来（"这一次不给合计"），而一个写错的日期不该让
+/// 读得出来的账从屏上消失 —— 这里钉的是"只留 warn、按不限处理"，与列表筛选
+/// 那套"失效的那一条单独说"一致。
+#[test]
+fn a_junk_profit_date_does_not_become_a_read_gap() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_profit_junk_date");
+    init_db().expect("建库失败");
+    assert!(
+        add_expense(
+            "支出",
+            "两笔之一",
+            None,
+            "2026-04-01",
+            8.0,
+            None,
+            None,
+            None
+        ) > 0
+    );
+    assert!(
+        add_expense(
+            "支出",
+            "两笔之二",
+            None,
+            "2026-04-02",
+            2.0,
+            None,
+            None,
+            None
+        ) > 0
+    );
+
+    // 两端都认不出来 ⇒ 按"不限"算，且 gap 必须是空串（面板据此照常摆表）
+    let (rows, gap) = category_profit_loss_range("昨天", "不是日期");
+    assert!(gap.is_empty(), "坏日期不是读不动: {gap}");
+    let row = rows
+        .iter()
+        .find(|(n, ..)| n == "(未分类)")
+        .expect("两笔没分类的记录该并成一行");
+    assert_eq!((row.1, row.3), (10.0, 2), "{row:?}");
+
+    // 只认出来一端：那一端照常生效
+    let (rows, gap) = category_profit_loss_range("昨天", "2026-04-01");
+    assert!(gap.is_empty(), "{gap}");
+    let row = rows
+        .iter()
+        .find(|(n, ..)| n == "(未分类)")
+        .expect("该有 (未分类) 那一行");
+    assert_eq!(
+        (row.1, row.3),
+        (8.0, 1),
+        "上界那端的 4 月 1 日要生效: {row:?}"
+    );
+}
+
+/// 删分类时历史记录的去向：保留旧名 / 改未分类 / 改到别的分类。
+///
+/// 改造前面板只有一条路（只删分类行）：被删的名字从下拉里消失，那批账再也改不回来。
+/// 三种去向都得真的落到账上；分类行本来就不在时，迁移必须整笔回滚。
+#[test]
+fn deleting_a_category_can_keep_move_or_unclassify_its_records() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_delete_migrate");
+    init_db().expect("建库失败");
+    let mk = |cat: &str, sub: Option<&str>, item: &str| {
+        assert!(add_expense("支出", item, None, "2026-01-05", 10.0, Some(cat), sub, None) > 0);
+    };
+    add_category("迁移甲", "expense", &["午餐".to_string()]);
+    add_category("迁移乙", "expense", &[]);
+    add_category("迁移丙", "expense", &[]);
+    add_category("迁移丁", "expense", &[]);
+    mk("迁移甲", Some("午餐"), "保留档一");
+    mk("迁移甲", Some("午餐"), "保留档二");
+    mk("迁移乙", None, "未分类档");
+    mk("迁移丙", None, "迁移档");
+
+    assert_eq!(
+        category_record_count("迁移甲"),
+        (2, String::new()),
+        "删之前要数得清这类下面有几条"
+    );
+    assert_eq!(category_record_count("没有这个分类").0, 0);
+
+    // ① 保留旧名：只删分类行，记录一个字不动（老行为）
+    let (ok, why) = delete_category_with("迁移甲", CategoryDeleteMode::Keep);
+    assert!(ok, "{why}");
+    let (rows, total, _) = get_expenses_page(1, 50, Some("迁移甲"), None, None, None, None);
+    assert_eq!(total, 2, "保留旧名时记录照旧在: {rows:?}");
+    assert!(
+        rows.iter().all(|r| r.category.as_deref() == Some("迁移甲")),
+        "记录的分类名不该被改: {rows:?}"
+    );
+
+    // ② 改成未分类：category/subcategory 都置空，能按「(未分类)」筛出来
+    let (ok, why) = delete_category_with("迁移乙", CategoryDeleteMode::Unclassified);
+    assert!(ok, "{why}");
+    let (rows, total, _) = get_expenses_page(1, 50, Some("(未分类)"), None, None, None, None);
+    assert_eq!(total, 1, "该只剩迁移乙那一条变成未分类: {rows:?}");
+    assert_eq!(rows[0].item_name, "未分类档");
+    assert!(rows[0].category.is_none());
+
+    // ③ 改到别的分类：分类换成目标、子分类清空
+    let (ok, why) = delete_category_with("迁移丙", CategoryDeleteMode::Move("迁移丁".into()));
+    assert!(ok, "{why}");
+    let (rows, total, _) = get_expenses_page(1, 50, Some("迁移丁"), None, None, None, None);
+    assert_eq!(total, 1, "迁移档该落在目标分类里: {rows:?}");
+    assert_eq!(rows[0].item_name, "迁移档");
+    assert!(rows[0].subcategory.is_none(), "子分类要清空");
+
+    // 目标不存在 / 目标就是自己：拒绝，且一条记录都不许动
+    add_category("迁移戊", "expense", &[]);
+    mk("迁移戊", None, "戊档");
+    let (ok, why) = delete_category_with("迁移戊", CategoryDeleteMode::Move("没这个分类".into()));
+    assert!(!ok, "目标分类不存在要拒");
+    assert!(why.contains("不存在"), "{why}");
+    let (ok, _) = delete_category_with("迁移戊", CategoryDeleteMode::Move("迁移戊".into()));
+    assert!(!ok, "目标不能是它自己");
+    let (_, total, _) = get_expenses_page(1, 50, Some("迁移戊"), None, None, None, None);
+    assert_eq!(total, 1, "被拒的删除一条记录都不许动");
+    assert!(get_all_categories().0.iter().any(|c| c.name == "迁移戊"));
+
+    // 分类行已经不在、账上还挂着这个名字：迁移要整笔回滚（绝不"账改了、分类没删"）
+    {
+        let conn = open().unwrap();
+        conn.execute("DELETE FROM categories WHERE name='迁移戊'", [])
+            .unwrap();
+    }
+    let (ok, why) = delete_category_with("迁移戊", CategoryDeleteMode::Unclassified);
+    assert!(!ok, "分类行不在要如实说");
+    assert!(why.contains("不存在"), "{why}");
+    let (rows, total, _) = get_expenses_page(1, 50, Some("迁移戊"), None, None, None, None);
+    assert_eq!(total, 1, "回滚之后记录还在原分类: {rows:?}");
+    assert_eq!(rows[0].category.as_deref(), Some("迁移戊"));
 }

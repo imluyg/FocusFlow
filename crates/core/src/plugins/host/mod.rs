@@ -483,6 +483,56 @@ pub fn register_host_api(
         }
     }
 
+    /// 把 Lua 交来的筛选表读成 `[accounting::PageQuery]`（缺键走默认）。
+    ///
+    /// 不认识的排序当日期倒序走，并留一行日志：排序是宿主白名单里的一条，
+    /// 面板只会送这四档；**不进 gap** —— gap 说的是"这一页没读全"，一页明明读全了
+    /// 却因为排序写法被藏起来比"按日期排"更糟。
+    fn page_query_from_lua(spec: &Table) -> accounting::PageQuery {
+        let num = |key: &str, default: i64| -> i64 {
+            match spec.get::<mlua::Value>(key) {
+                Ok(mlua::Value::Integer(i)) => i,
+                Ok(mlua::Value::Number(f)) if f.is_finite() => f as i64,
+                Ok(mlua::Value::String(s)) => {
+                    s.to_string_lossy().trim().parse::<i64>().unwrap_or(default)
+                }
+                _ => default,
+            }
+        };
+        let text = |key: &str| -> Option<String> {
+            match spec.get::<mlua::Value>(key) {
+                Ok(mlua::Value::String(s)) => {
+                    let t = s.to_string_lossy().trim().to_string();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
+                }
+                _ => None,
+            }
+        };
+        let sort_raw = text("sort").unwrap_or_default();
+        let sort = match accounting::Sort::parse(&sort_raw) {
+            Some(s) => s,
+            None => {
+                tracing::warn!("记账列表的排序方式「{sort_raw}」不认识，这一次按日期倒序");
+                accounting::Sort::DateDesc
+            }
+        };
+        accounting::PageQuery {
+            page: num("page", 1),
+            page_size: num("size", 10),
+            category: text("category"),
+            subcategory: text("subcategory"),
+            keyword: text("keyword"),
+            date_from: text("from"),
+            date_to: text("to"),
+            rtype: text("type"),
+            sort,
+        }
+    }
+
     let acc_add = lua.create_function(
         |_,
          (rtype, item, store, date, amount, cat, sub, note): (
@@ -534,68 +584,91 @@ pub fn register_host_api(
     )?;
     host.set("accounting_add", acc_add)?;
 
-    // 分页 + 筛选查询：返回 (records, total, gap)。第三个值是"这一份读数完整吗"：
-    // 空串 = 读全了；非空 = 库打不开/条数或明细读不出来（句子里带原因）。
-    // 少了它，面板会把"读不出来"画成"共 0 条"，而库里的记录一条都没少。
-    let acc_query = lua.create_function(
-        |lua,
-         (page, page_size, cat, sub, kw, date_from, date_to): (
-            i64,
-            i64,
-            String,
-            String,
-            String,
-            String,
-            String,
-        )| {
-            ensure_accounting_db();
-            let (records, total, gap) = accounting::get_expenses_page(
-                page,
-                page_size,
-                if cat.is_empty() {
-                    None
-                } else {
-                    Some(cat.as_str())
-                },
-                if sub.is_empty() {
-                    None
-                } else {
-                    Some(sub.as_str())
-                },
-                if kw.is_empty() {
-                    None
-                } else {
-                    Some(kw.as_str())
-                },
-                if date_from.is_empty() {
-                    None
-                } else {
-                    Some(date_from.as_str())
-                },
-                if date_to.is_empty() {
-                    None
-                } else {
-                    Some(date_to.as_str())
-                },
-            );
-            let t = lua.create_table()?;
-            for (i, e) in records.iter().enumerate() {
-                let row = lua.create_table()?;
-                row.set("id", e.id)?;
-                row.set("type", e.rtype.as_str())?;
-                row.set("item", e.item_name.as_str())?;
-                row.set("store", e.store.clone().unwrap_or_default())?;
-                row.set("date", e.purchase_date.as_str())?;
-                row.set("amount", e.amount)?;
-                row.set("category", e.category.clone().unwrap_or_default())?;
-                row.set("subcategory", e.subcategory.clone().unwrap_or_default())?;
-                row.set("note", e.note.clone().unwrap_or_default())?;
-                t.set(i + 1, row)?;
+    // 分页 + 筛选查询（结构化入参）：返回 (records, total, gap)。
+    // 第三个值是"这一份读数完整吗"：空串 = 读全了；非空 = 库打不开/条数或明细读不出来，
+    // 或者某个筛选条件没被认出来（排序/类型写了个不认识的值）。少了它，面板会把
+    // "读不出来"画成"共 0 条"，而库里的记录一条都没少。
+    let acc_query = lua.create_function(|lua, spec: Table| {
+        ensure_accounting_db();
+        let q = page_query_from_lua(&spec);
+        let (records, total, gap) = accounting::get_expenses_page_q(&q);
+        let t = lua.create_table()?;
+        for (i, e) in records.iter().enumerate() {
+            let row = lua.create_table()?;
+            row.set("id", e.id)?;
+            row.set("type", e.rtype.as_str())?;
+            row.set("item", e.item_name.as_str())?;
+            row.set("store", e.store.clone().unwrap_or_default())?;
+            row.set("date", e.purchase_date.as_str())?;
+            row.set("amount", e.amount)?;
+            row.set("category", e.category.clone().unwrap_or_default())?;
+            row.set("subcategory", e.subcategory.clone().unwrap_or_default())?;
+            row.set("note", e.note.clone().unwrap_or_default())?;
+            t.set(i + 1, row)?;
+        }
+        Ok((t, total, gap))
+    })?;
+    host.set("accounting_query_page", acc_query)?;
+
+    // 同一份筛选的合计：与列表共用同一个 WHERE 构造器（`accounting::build_filters`），
+    // 面板上那句「本筛选共 N 条：支出 X · 收入 Y」就是这一条。
+    let acc_totals = lua.create_function(|_, spec: Table| {
+        ensure_accounting_db();
+        let q = page_query_from_lua(&spec);
+        let (expense, income, count, gap) = accounting::filter_totals(&q);
+        Ok((expense, income, count, gap))
+    })?;
+    host.set("accounting_filter_totals", acc_totals)?;
+
+    // 统计概览：`(表 | nil, 没读全的原因)`。一次给齐本月合计、最大一笔、近 N 个月序列、
+    // 本月分类排行 —— 面板的统计子页不该为四样东西各挖一趟库。
+    let acc_overview = lua.create_function(|lua, (ym, months): (String, i64)| {
+        ensure_accounting_db();
+        let (ov, gap) = accounting::overview(&ym, months);
+        let Some(ov) = ov else {
+            return Ok((mlua::Value::Nil, gap));
+        };
+        let t = lua.create_table()?;
+        t.set("month", ov.ym.as_str())?;
+        t.set("expense", ov.expense)?;
+        t.set("income", ov.income)?;
+        t.set("count", ov.count)?;
+        t.set("days", ov.days)?;
+        t.set("month_days", ov.month_days)?;
+        match &ov.max_expense {
+            Some(m) => {
+                t.set("max_item", m.item.as_str())?;
+                t.set("max_amount", m.amount)?;
+                t.set("max_date", m.date.as_str())?;
             }
-            Ok((t, total, gap))
-        },
-    )?;
-    host.set("accounting_query", acc_query)?;
+            None => {
+                t.set("max_item", mlua::Value::Nil)?;
+                t.set("max_amount", mlua::Value::Nil)?;
+                t.set("max_date", mlua::Value::Nil)?;
+            }
+        }
+        let ms = lua.create_table()?;
+        for (i, m) in ov.months.iter().enumerate() {
+            let row = lua.create_table()?;
+            row.set("ym", m.ym.as_str())?;
+            row.set("expense", m.expense)?;
+            row.set("income", m.income)?;
+            ms.set(i + 1, row)?;
+        }
+        t.set("months", ms)?;
+        let cs = lua.create_table()?;
+        for (i, c) in ov.cats.iter().enumerate() {
+            let row = lua.create_table()?;
+            row.set("category", c.category.as_str())?;
+            row.set("expense", c.expense)?;
+            row.set("income", c.income)?;
+            row.set("count", c.count)?;
+            cs.set(i + 1, row)?;
+        }
+        t.set("cats", cs)?;
+        Ok((mlua::Value::Table(t), gap))
+    })?;
+    host.set("accounting_overview", acc_overview)?;
 
     // 分类列表：`(名字数组, 这次没读全的原因)`，原因空串 = 读全了。
     // 第二个值必须交出去：面板拿这份清单去过「用户筛的分类还在不在」，
@@ -655,12 +728,28 @@ pub fn register_host_api(
         })?;
     host.set("accounting_category_rename", acc_cat_rename)?;
 
-    // 删除分类：(ok, msg)
-    let acc_cat_del = lua.create_function(|_, name: String| {
-        ensure_accounting_db();
-        Ok(accounting::delete_category(&name))
-    })?;
+    // 删除分类：(ok, msg)。第二/第三个可选参数决定该分类下**已有记录**的去向
+    // （缺省 `keep` = 老行为；`unclassified` = 改成未分类；`move` + 目标分类名）。
+    let acc_cat_del = lua.create_function(
+        |_, (name, mode, target): (String, Option<String>, Option<String>)| {
+            ensure_accounting_db();
+            let mode = mode.unwrap_or_default();
+            let target = target.unwrap_or_default();
+            match accounting::CategoryDeleteMode::parse(&mode, &target) {
+                Ok(m) => Ok(accounting::delete_category_with(&name, m)),
+                Err(why) => Ok((false, why)),
+            }
+        },
+    )?;
     host.set("accounting_category_delete", acc_cat_del)?;
+
+    // 删除分类前先数一下：这个分类下有几条记录，返回 (条数, 读不出来的原因)。
+    // 面板据它决定"直接删"还是"先问这批记录怎么办"。
+    let acc_cat_count = lua.create_function(|_, name: String| {
+        ensure_accounting_db();
+        Ok(accounting::category_record_count(&name))
+    })?;
+    host.set("accounting_category_record_count", acc_cat_count)?;
 
     // 查询分类类型（expense/income/both），返回 `(类型, 没答上的原因)`：
     // 原样只回一个字符串时，「这个分类没设类型」与「这一轮读不出来」在插件里是同一个空串，
@@ -799,37 +888,49 @@ pub fn register_host_api(
     host.set("accounting_monthly_detail", acc_monthly)?;
 
     // 分类盈亏：返回 ([{category, invested, earned, count}], 没读全的原因)
-    let acc_cat_profit = lua.create_function(|lua, ()| {
-        ensure_accounting_db();
-        let (data, gap) = accounting::category_profit_loss();
-        let t = lua.create_table()?;
-        for (i, (cat, inv, earn, cnt)) in data.iter().enumerate() {
-            let row = lua.create_table()?;
-            row.set("category", cat.as_str())?;
-            row.set("invested", *inv)?;
-            row.set("earned", *earn)?;
-            row.set("count", *cnt)?;
-            t.set(i + 1, row)?;
-        }
-        Ok((t, gap))
-    })?;
+    // 两个可选参数是日期范围（两端都含，`YYYY-MM-DD`，缺省 = 全时段）：零参调用照旧。
+    let acc_cat_profit =
+        lua.create_function(|lua, (from, to): (Option<String>, Option<String>)| {
+            ensure_accounting_db();
+            let (data, gap) = accounting::category_profit_loss_range(
+                from.as_deref().unwrap_or(""),
+                to.as_deref().unwrap_or(""),
+            );
+            let t = lua.create_table()?;
+            for (i, (cat, inv, earn, cnt)) in data.iter().enumerate() {
+                let row = lua.create_table()?;
+                row.set("category", cat.as_str())?;
+                row.set("invested", *inv)?;
+                row.set("earned", *earn)?;
+                row.set("count", *cnt)?;
+                t.set(i + 1, row)?;
+            }
+            Ok((t, gap))
+        })?;
     host.set("accounting_category_profit", acc_cat_profit)?;
 
     // 细分盈亏：返回 ([{subcategory, invested, earned, count}], 没读全的原因)
-    let acc_sub_profit = lua.create_function(|lua, cat: String| {
-        ensure_accounting_db();
-        let (data, gap) = accounting::subcategory_profit_loss(&cat);
-        let t = lua.create_table()?;
-        for (i, (sub, inv, earn, cnt)) in data.iter().enumerate() {
-            let row = lua.create_table()?;
-            row.set("subcategory", sub.as_str())?;
-            row.set("invested", *inv)?;
-            row.set("earned", *earn)?;
-            row.set("count", *cnt)?;
-            t.set(i + 1, row)?;
-        }
-        Ok((t, gap))
-    })?;
+    // 第三个/第四个参数是可选日期范围（同上）；分类按展示表达式匹配，于是「(未分类)」也能下钻。
+    let acc_sub_profit = lua.create_function(
+        |lua, (cat, from, to): (String, Option<String>, Option<String>)| {
+            ensure_accounting_db();
+            let (data, gap) = accounting::subcategory_profit_loss_range(
+                &cat,
+                from.as_deref().unwrap_or(""),
+                to.as_deref().unwrap_or(""),
+            );
+            let t = lua.create_table()?;
+            for (i, (sub, inv, earn, cnt)) in data.iter().enumerate() {
+                let row = lua.create_table()?;
+                row.set("subcategory", sub.as_str())?;
+                row.set("invested", *inv)?;
+                row.set("earned", *earn)?;
+                row.set("count", *cnt)?;
+                t.set(i + 1, row)?;
+            }
+            Ok((t, gap))
+        },
+    )?;
     host.set("accounting_subcategory_profit", acc_sub_profit)?;
 
     // 距今多久：入参 id 数组，返回 ([{id, years, days}], [「哪一条没答上、为什么」])。

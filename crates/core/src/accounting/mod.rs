@@ -42,6 +42,64 @@ pub struct Category {
     pub subs: Vec<String>,
 }
 
+/// 分页查询的筛选条件：分页列表与筛选合计共用同一份。
+///
+/// 从老的那个七位置参数长出来的 —— 再加类型/排序就没法读了；更要紧的是
+/// 「列表共 N 条」与「合计 ¥X」必须是同一次筛选的两种读数，两处各拼一遍 WHERE，
+/// 两个数迟早对不上（本仓为"同一个数两本账"吃过好几回）。
+#[derive(Debug, Clone)]
+pub struct PageQuery {
+    pub page: i64,
+    pub page_size: i64,
+    pub category: Option<String>,
+    pub subcategory: Option<String>,
+    pub keyword: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    /// 「支出」/「收入」；None 或空 = 不按类型筛。
+    pub rtype: Option<String>,
+    pub sort: Sort,
+}
+
+impl Default for PageQuery {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            page_size: 10,
+            category: None,
+            subcategory: None,
+            keyword: None,
+            date_from: None,
+            date_to: None,
+            rtype: None,
+            sort: Sort::DateDesc,
+        }
+    }
+}
+
+/// 列表排序。只认白名单，绝不让调用方拼 SQL。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    DateDesc,
+    DateAsc,
+    AmountDesc,
+    AmountAsc,
+}
+
+impl Sort {
+    /// 宿主拿到的是 Lua 交来的一串字；认不出来交 None，由调用方退回默认并说明。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "date_desc" => Some(Self::DateDesc),
+            "date_asc" => Some(Self::DateAsc),
+            "amount_desc" => Some(Self::AmountDesc),
+            "amount_asc" => Some(Self::AmountAsc),
+            _ => None,
+        }
+    }
+}
+
 pub fn db_path() -> std::path::PathBuf {
     paths::data_dir().join("focusflow_accounting.db")
 }
@@ -601,16 +659,139 @@ pub fn update_category(old_name: &str, new_name: &str, ctype: Option<&str>) -> (
     }
 }
 
-/// 删除分类（不影响已记账记录，其 category 字段保留原字符串），返回 (成功, 错误信息)。
+/// 删除分类，并决定该分类下**已有记录**的去向。
+///
+/// 改造前只有一条路：只删分类行、记录留着旧名字。于是分类表里没有它，分类排行与
+/// 筛选里却照常出现，而用户再也改不了这批记录的分类（下拉里已经没有那个名字）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CategoryDeleteMode {
+    /// 只删分类行（旧行为）：历史记录保留旧分类名。
+    Keep,
+    /// 记录改成未分类（category/subcategory 置空）。
+    Unclassified,
+    /// 记录改到另一个分类；子分类清空（两个分类的子分类不是同一套）。
+    Move(String),
+}
+
+impl CategoryDeleteMode {
+    /// 面板传的是两个字符串（处理方式 + 目标分类）：`keep` / `unclassified` / `move`。
+    pub fn parse(mode: &str, target: &str) -> Result<Self, String> {
+        match mode.trim() {
+            "" | "keep" => Ok(Self::Keep),
+            "unclassified" => Ok(Self::Unclassified),
+            "move" => {
+                let t = target.trim();
+                if t.is_empty() {
+                    return Err("要「改到别的分类」得先选一个目标分类".into());
+                }
+                Ok(Self::Move(t.to_string()))
+            }
+            other => Err(format!(
+                "处理方式「{other}」认不出来（保留旧名 / 改未分类 / 改别的分类）"
+            )),
+        }
+    }
+}
+
+/// 一个分类下有几条记录：`(条数, 读不出来的原因)`。
+///
+/// 面板删分类之前要先知道"会不会动到账"：0 条就直接删，N 条就得让用户选。
+/// 原因不为空时**不许**当成 0 条 —— 那会把"读不动"变成"放心删吧"。
+pub fn category_record_count(name: &str) -> (i64, String) {
+    let conn = match open() {
+        Ok(c) => c,
+        Err(e) => return (0, format!("打开数据库失败: {e}")),
+    };
+    match conn.query_row(
+        "SELECT COUNT(*) FROM expenses WHERE category=?1",
+        [name],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(n) => (n, String::new()),
+        Err(e) => (0, format!("读分类 [{name}] 下的记录条数失败: {e}")),
+    }
+}
+
+/// 删除分类（只删分类行，不影响已记账记录），返回 (成功, 错误信息)。
+/// 这是 delete_category_with 的 Keep 档，老的调用方照旧。
 pub fn delete_category(name: &str) -> (bool, String) {
+    delete_category_with(name, CategoryDeleteMode::Keep)
+}
+
+/// 删除分类，并按 `mode` 处理它下面的记录；返回 (成功, 说明/原因)。
+///
+/// 迁移与删分类必须同事务：分类删了、记录没改，用户被告知"已经改成未分类"，
+/// 而账上仍挂着那个再也不会出现在下拉里的名字。
+pub fn delete_category_with(name: &str, mode: CategoryDeleteMode) -> (bool, String) {
     let conn = match open() {
         Ok(c) => c,
         Err(e) => return (false, format!("打开数据库失败: {e}")),
     };
-    match conn.execute("DELETE FROM categories WHERE name=?1", [name]) {
-        Ok(n) if n > 0 => (true, "删除成功".into()),
-        Ok(_) => (false, format!("分类 [{name}] 不存在")),
-        Err(e) => (false, format!("删除失败: {e}")),
+    // 目标分类必须在库里，且不能是自己：否则"改到 Y"之后记录落在另一个
+    // 也不存在的名字上，而界面已经说改好了。
+    if let CategoryDeleteMode::Move(target) = &mode {
+        if target == name {
+            return (false, "目标分类就是它自己，换个分类".into());
+        }
+        match conn.query_row(
+            "SELECT COUNT(*) FROM categories WHERE name=?1",
+            [target.as_str()],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(0) => {
+                return (
+                    false,
+                    format!("目标分类 [{target}] 不存在，先建一个或换个分类"),
+                )
+            }
+            Ok(_) => {}
+            Err(e) => return (false, format!("查目标分类 [{target}] 失败: {e}")),
+        }
+    }
+    // 显式 BEGIN IMMEDIATE（与 update_category 同一条规矩）：立刻拿写锁，
+    // 失败就明确报错，绝不让"记录改了、分类还在"这种半截状态落盘。
+    if let Err(e) = conn.execute("BEGIN IMMEDIATE;", []) {
+        return (false, format!("删除失败: {e}"));
+    }
+    let apply = (|| -> rusqlite::Result<usize> {
+        let n = match &mode {
+            CategoryDeleteMode::Keep => {
+                conn.execute("DELETE FROM categories WHERE name=?1", [name])?
+            }
+            CategoryDeleteMode::Unclassified => {
+                conn.execute(
+                    "UPDATE expenses SET category=NULL, subcategory=NULL WHERE category=?1",
+                    [name],
+                )?;
+                conn.execute("DELETE FROM categories WHERE name=?1", [name])?
+            }
+            CategoryDeleteMode::Move(target) => {
+                conn.execute(
+                    "UPDATE expenses SET category=?1, subcategory=NULL WHERE category=?2",
+                    rusqlite::params![target, name],
+                )?;
+                conn.execute("DELETE FROM categories WHERE name=?1", [name])?
+            }
+        };
+        Ok(n)
+    })();
+    match apply {
+        // 分类行本来就不在：前面的迁移也一并回滚，绝不"账改了、分类没删"
+        Ok(0) => {
+            let _ = conn.execute("ROLLBACK;", []);
+            (false, format!("分类 [{name}] 不存在"))
+        }
+        Ok(_) => match conn.execute("COMMIT;", []) {
+            Ok(_) => (true, "删除成功".into()),
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK;", []);
+                (false, format!("删除失败: {e}"))
+            }
+        },
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK;", []);
+            (false, format!("删除失败: {e}"))
+        }
     }
 }
 
@@ -1181,22 +1362,12 @@ pub fn normalize_date_filter(raw: &str) -> Option<String> {
         .map(|dt| dt.format("%Y-%m-%d").to_string())
 }
 
-/// 分页 + 筛选查询：返回 `(records, total, gap)`。
-/// category/subcategory/keyword/date_from/date_to 为空时不过滤。
+/// 分页 + 筛选查询（结构化入参）：返回 `(records, total, gap)`。
 ///
 /// `gap` 空串 = 这一页**读全了**；非空 = 这一份读数不完整（库打不开、条数或明细读不出来、
-/// 有整行解码失败），句子里已带上能确定的那部分事实。调用方不许把 `(空, 0)` 念成
-/// "一条记录都没有" —— 那正是这一栏原先的形状（读失败与真的没有共用同一句话）。
-#[allow(clippy::too_many_arguments)]
-pub fn get_expenses_page(
-    page: i64,
-    page_size: i64,
-    category: Option<&str>,
-    subcategory: Option<&str>,
-    keyword: Option<&str>,
-    date_from: Option<&str>,
-    date_to: Option<&str>,
-) -> (Vec<Expense>, i64, String) {
+/// 有整行解码失败、某个筛选条件没被认出来），句子里已带上能确定的那部分事实。
+/// 调用方不许把 `(空, 0)` 念成"一条记录都没有" —— 那正是这一栏原先的形状。
+pub fn get_expenses_page_q(q: &PageQuery) -> (Vec<Expense>, i64, String) {
     let conn = match open() {
         Ok(c) => c,
         Err(e) => {
@@ -1208,57 +1379,14 @@ pub fn get_expenses_page(
             );
         }
     };
-    let mut conds: Vec<String> = Vec::new();
-    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-    if let Some(c) = category.filter(|c| !c.is_empty()) {
-        conds.push("category=?".to_string());
-        params.push(rusqlite::types::Value::Text(c.to_string()));
-    }
-    if let Some(s) = subcategory.filter(|s| !s.is_empty()) {
-        conds.push("subcategory=?".to_string());
-        params.push(rusqlite::types::Value::Text(s.to_string()));
-    }
-    if let Some(k) = keyword.filter(|k| !k.is_empty()) {
-        // 转义 LIKE 通配符，用户输入按字面匹配
-        let escaped = k
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        conds.push(
-            "(item_name LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\'
-             OR subcategory LIKE ? ESCAPE '\\' OR store LIKE ? ESCAPE '\\'
-             OR note LIKE ? ESCAPE '\\')"
-                .to_string(),
-        );
-        let like = format!("%{}%", escaped);
-        for _ in 0..5 {
-            params.push(rusqlite::types::Value::Text(like.clone()));
-        }
-    }
-    // 日期两端先规范成库里那套补零形态，再进字符串比较（见 `normalize_date_filter`）。
-    // 规范不出来的（"上个月"）按"这一条筛选不生效"处理：与其悄悄少筛一半，
-    // 不如把全部列出来 —— 面板那一头会在筛选栏下面把"哪一条没认出来"说清楚。
-    let from_norm = date_from
-        .filter(|f| !f.is_empty())
-        .and_then(normalize_date_filter);
-    if let Some(f) = from_norm.as_deref() {
-        conds.push("purchase_date>=?".to_string());
-        params.push(rusqlite::types::Value::Text(f.to_string()));
-    }
-    let to_norm = date_to
-        .filter(|t| !t.is_empty())
-        .and_then(normalize_date_filter);
-    if let Some(t) = to_norm.as_deref() {
-        conds.push("purchase_date<=?".to_string());
-        params.push(rusqlite::types::Value::Text(t.to_string()));
-    }
-    let where_sql = if conds.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", conds.join(" AND "))
-    };
-    let page = page.clamp(1, 1_000_000);
-    let page_size = page_size.clamp(1, 200);
+    let Filters {
+        where_sql,
+        params,
+        notes,
+    } = build_filters(q);
+    let mut gap = notes.join("；");
+    let page = q.page.clamp(1, 1_000_000);
+    let page_size = q.page_size.clamp(1, 200);
     let offset = (page - 1) * page_size;
 
     let total: i64 = {
@@ -1291,25 +1419,28 @@ pub fn get_expenses_page(
         }
     };
 
-    // 按日期倒序（最新在前），同日期按 id 倒序。
-    // 注意：占位符必须用位置 ?（不能用 ?1/?2 编号），否则带筛选时 LIMIT 会绑到筛选参数上
+    // 排序片段来自白名单（`Sort` 枚举），没有任何一条能拼进调用方给的字符串。
+    // 注意：占位符必须用位置 ?（不能用 ?1/?2 编号），否则带筛选时 LIMIT 会绑到筛选参数上。
     let sql = format!(
         "SELECT {EXPENSE_COLS} FROM expenses{where_sql}
-         ORDER BY purchase_date DESC, id DESC LIMIT ? OFFSET ?"
+         ORDER BY {} LIMIT ? OFFSET ?",
+        order_by(q.sort)
     );
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
         Err(e) => {
             // 条数是刚刚才查证过的真数，不许在这里被改成 0：面板会因此显示
             // 「共 0 条」，而用户的记录一条都没少 —— 那是比"列不出来"更坏的一句假话。
-            // 这一支的矛盾（有 N 条却列不出行）交给 gap 说清，不由条数撒谎来遮。
             tracing::error!(
                 "读记账分页的明细失败（{e}）：条数 {total} 仍然有效，但这一页没有行可读"
             );
             return (
                 Vec::new(),
                 total,
-                format!("这一页的明细没读出来（{e}）：共 {total} 条的计数仍然有效"),
+                join_gap(
+                    gap,
+                    format!("这一页的明细没读出来（{e}）：共 {total} 条的计数仍然有效"),
+                ),
             );
         }
     };
@@ -1320,27 +1451,231 @@ pub fn get_expenses_page(
         rusqlite::params_from_iter(all_params.iter()),
         row_to_expense,
     );
-    let mut gap = String::new();
     let records = match result {
         Ok(rows) => {
             let (kept, dropped) = collect_expenses(rows, "分页列表");
             if dropped > 0 {
-                gap = format!(
-                    "这一页有 {dropped} 行整行读不出来：它们不会出现在列表里，\
-                     却仍被算进共 {total} 条"
+                gap = join_gap(
+                    gap,
+                    format!(
+                        "这一页有 {dropped} 行整行读不出来：它们不会出现在列表里，却仍被算进共 {total} 条"
+                    ),
                 );
             }
             kept
         }
         Err(e) => {
             tracing::error!("读记账分页的明细失败：查询没跑起来（{e}）：条数 {total} 仍然有效");
-            gap = format!("这一页的明细没读出来（{e}）：共 {total} 条的计数仍然有效");
+            gap = join_gap(
+                gap,
+                format!("这一页的明细没读出来（{e}）：共 {total} 条的计数仍然有效"),
+            );
             Vec::new()
         }
     };
     (records, total, gap)
 }
 
+/// 老形状（七个位置参数）：与 `[get_expenses_page_q]` 的默认筛选完全等价。
+///
+/// 保留它是因为既有调用方与用例都按这个形状写；新的面板走结构化的那条。
+#[allow(clippy::too_many_arguments)]
+pub fn get_expenses_page(
+    page: i64,
+    page_size: i64,
+    category: Option<&str>,
+    subcategory: Option<&str>,
+    keyword: Option<&str>,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+) -> (Vec<Expense>, i64, String) {
+    get_expenses_page_q(&PageQuery {
+        page,
+        page_size,
+        category: category.map(str::to_string),
+        subcategory: subcategory.map(str::to_string),
+        keyword: keyword.map(str::to_string),
+        date_from: date_from.map(str::to_string),
+        date_to: date_to.map(str::to_string),
+        rtype: None,
+        sort: Sort::DateDesc,
+    })
+}
+
+/// 同一份筛选条件的合计：`(支出, 收入, 条数, gap)`。
+///
+/// 与分页列表**共用** `[build_filters]`：列表说「共 37 条」、合计说「支出 1234.56」，
+/// 两个数必须来自同一次筛选。分页参数在这里不参与（合计是整批，不是这一页）。
+pub fn filter_totals(q: &PageQuery) -> (f64, f64, i64, String) {
+    let conn = match open() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("读记账合计失败：记账库打不开: {e}");
+            return (0.0, 0.0, 0, format!("记账库打不开，合计没读出来（{e}）"));
+        }
+    };
+    let Filters {
+        where_sql,
+        params,
+        notes,
+    } = build_filters(q);
+    let sql = format!(
+        "SELECT {}, {}, COUNT(*) FROM expenses{where_sql}",
+        sum_amount_sql("CASE WHEN type='支出' THEN amount ELSE 0 END"),
+        sum_amount_sql("CASE WHEN type='收入' THEN amount ELSE 0 END"),
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("读记账合计失败：语句准备不了（{e}）");
+            return (
+                0.0,
+                0.0,
+                0,
+                join_gap(notes.join("；"), format!("合计的语句准备不了（{e}）")),
+            );
+        }
+    };
+    match stmt.query_row(rusqlite::params_from_iter(params.iter()), |r| {
+        Ok((
+            r.get::<_, f64>(0)?,
+            r.get::<_, f64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((expense, income, count)) => {
+            let gap = notes.join("；");
+            if !gap.is_empty() {
+                tracing::error!("记账合计：筛选条件没被完全认出来 —— {gap}");
+            }
+            (expense, income, count, gap)
+        }
+        Err(e) => {
+            tracing::error!("读记账合计失败：{e}");
+            (
+                0.0,
+                0.0,
+                0,
+                join_gap(notes.join("；"), format!("合计读不出来（{e}）")),
+            )
+        }
+    }
+}
+
+/// 分页与合计共用的 WHERE：条件、绑定值，以及"哪几个条件没被认出来"。
+struct Filters {
+    where_sql: String,
+    params: Vec<rusqlite::types::Value>,
+    notes: Vec<String>,
+}
+
+/// 把筛选条件拼成 WHERE。**只此一处**：分页与合计各拼一份是本文件明令禁止的
+/// "同一个数两本账"（列表说共 37 条、合计却是另一次筛选的和）。
+fn build_filters(q: &PageQuery) -> Filters {
+    let mut conds: Vec<String> = Vec::new();
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    // 分类条件按**展示表达式**匹配（与月度明细、分类盈亏的 GROUP BY 同一句）：
+    // 这样「未分类」也能一键筛出来，而它正是最该被找出来补分类的那一批。
+    // 代价是：真有人建了一个叫「(未分类)」的分类，两者会并成一组 —— 已知且可接受。
+    if let Some(c) = q
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        conds.push("COALESCE(NULLIF(category, ''), '(未分类)') = ?".to_string());
+        params.push(rusqlite::types::Value::Text(c.to_string()));
+    }
+    if let Some(s) = q
+        .subcategory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        conds.push("subcategory=?".to_string());
+        params.push(rusqlite::types::Value::Text(s.to_string()));
+    }
+    if let Some(k) = q.keyword.as_deref().filter(|k| !k.is_empty()) {
+        // 转义 LIKE 通配符，用户输入按字面匹配
+        let escaped = k
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        conds.push(
+            "(item_name LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\'
+             OR subcategory LIKE ? ESCAPE '\\' OR store LIKE ? ESCAPE '\\'
+             OR note LIKE ? ESCAPE '\\')"
+                .to_string(),
+        );
+        let like = format!("%{}%", escaped);
+        for _ in 0..5 {
+            params.push(rusqlite::types::Value::Text(like.clone()));
+        }
+    }
+    // 日期两端先规范成库里那套补零形态，再进字符串比较（见 `[normalize_date_filter]`）。
+    // 规范不出来的（"上个月"）按"这一条筛选不生效"处理：与其悄悄少筛一半，
+    // 不如把全部列出来 —— 面板那一头会在筛选栏下面把"哪一条没认出来"说清楚。
+    let from_norm = q
+        .date_from
+        .as_deref()
+        .filter(|f| !f.is_empty())
+        .and_then(normalize_date_filter);
+    if let Some(f) = from_norm.as_deref() {
+        conds.push("purchase_date>=?".to_string());
+        params.push(rusqlite::types::Value::Text(f.to_string()));
+    }
+    let to_norm = q
+        .date_to
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .and_then(normalize_date_filter);
+    if let Some(t) = to_norm.as_deref() {
+        conds.push("purchase_date<=?".to_string());
+        params.push(rusqlite::types::Value::Text(t.to_string()));
+    }
+    // 类型走白名单：合计 SQL 拿字面量比较（type='支出'），拼错的值不会报错、
+    // 只会在所有合计里静默算 0 —— 所以不认识的值既不许落进 WHERE，也不许假装筛过了。
+    if let Some(t) = q.rtype.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if EXPENSE_TYPES.contains(&t) {
+            conds.push("type=?".to_string());
+            params.push(rusqlite::types::Value::Text(t.to_string()));
+        } else {
+            notes.push(format!(
+                "类型「{t}」不在允许值里（支出/收入），这一次没有按类型筛"
+            ));
+        }
+    }
+    let where_sql = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    };
+    Filters {
+        where_sql,
+        params,
+        notes,
+    }
+}
+
+/// 白名单里的排序拼成 ORDER BY 片段（枚举之外的值进不来）。
+fn order_by(sort: Sort) -> &'static str {
+    match sort {
+        Sort::DateDesc => "purchase_date DESC, id DESC",
+        Sort::DateAsc => "purchase_date ASC, id ASC",
+        Sort::AmountDesc => "amount DESC, purchase_date DESC, id DESC",
+        Sort::AmountAsc => "amount ASC, purchase_date DESC, id DESC",
+    }
+}
+
+/// 把两段「没读全」的原因接起来（空串不参与）。
+fn join_gap(head: String, tail: String) -> String {
+    match (head.is_empty(), tail.is_empty()) {
+        (true, _) => tail,
+        (false, true) => head,
+        (false, false) => format!("{head}；{tail}"),
+    }
+}
 /// 月度汇总（含分类明细）：返回 (总支出, 总收入, 条数, [(分类, 净额=收入-支出)]，按净额降序)。
 /// 金额按「分」求和的 SQL 片段（整数相加，精确）。
 ///

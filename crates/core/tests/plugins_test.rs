@@ -1104,12 +1104,12 @@ mod tests {
         );
     }
 
-    /// `accounting_query` 的第三个返回值要真的穿过 Lua 边界：读全了是空串。
+    /// 「accounting_query_page」的第三个返回值要真的穿过 Lua 边界：读全了是空串。
     ///
     /// 少了这条接线，Rust 侧把 gap 交出来了、面板那一头却永远拿到 nil —— 读不出来
     /// 仍会被画成「共 0 条」。读不出来的那一档由 `accounting::tests` 钉（构造打开失败）。
     #[test]
-    fn host_accounting_query_carries_the_read_gap_across_lua() {
+    fn host_accounting_query_page_carries_the_read_gap_across_lua() {
         let _guard = guard();
         let tmp = paths::test_app_dir("host_query_gap");
         focusflow_core::accounting::init_db().expect("记账库应能建起来");
@@ -1127,14 +1127,25 @@ mod tests {
 
         let (rows, total, gap): (i64, i64, String) = lua
             .load(
-                "local t, total, gap = focusflow.accounting_query(1, 20, '', '', '', '', '') \
+                "local t, total, gap = focusflow.accounting_query_page({ page = 1, size = 20 }) \
                  return #t, total, gap or '<nil>'",
             )
             .eval()
-            .expect("accounting_query 该回三个值");
+            .expect("accounting_query_page 该回三个值");
         assert_eq!(rows, 0);
         assert_eq!(total, 0);
         assert_eq!(gap, "", "读全了 gap 必须是空串（不是 nil）");
+
+        // 同一份筛选的合计：也是三个数 + 一个 gap，空库时全 0 且 gap 为空
+        let (expense, income, count, t_gap): (f64, f64, i64, String) = lua
+            .load(
+                "local e, i, c, gap = focusflow.accounting_filter_totals({ page = 1, size = 1 }) \
+                 return e, i, c, gap or '<nil>'",
+            )
+            .eval()
+            .expect("accounting_filter_totals 该回四个值");
+        assert_eq!((expense, income, count), (0.0, 0.0, 0));
+        assert_eq!(t_gap, "", "读全了 gap 必须是空串（不是 nil）");
     }
 
     /// 等 Edge 那一轮后台刷新真的收尾，再让用例继续往下走。
@@ -1299,7 +1310,7 @@ mod tests {
     /// A0.4：面板关掉之后，Lua 里的一次性状态必须清零。
     ///
     /// `closePlugin` 原先只清 JS 侧的 `openModals`，插件的 Lua 状态活着 —— 重开记账
-    /// 面板时 `edit_modal`/`profit_modal`/结果弹窗自己弹出来、人还落在分类管理子页；
+    /// 面板时 `edit_modal`/结果弹窗/盈亏子页自己弹出来、人还落在分类管理子页；
     /// Edge 的 `hint`、定时任务的 `msg` 挂到下一次同类动作才走。
     /// 前端在关闭路径上发一个约定的 `__panel_closed` 动作（宿主没有"面板关闭"入口），
     /// 这条用例钉的就是插件收到它之后的行为。
@@ -1313,18 +1324,30 @@ mod tests {
             .plugin_action(&name, "open_manage")
             .expect("打开分类管理");
         manager
-            .plugin_action(&name, "open_profit_picker")
-            .expect("打开细分盈亏选择");
+            .plugin_action(&name, "open_stats")
+            .expect("打开统计");
         manager
             .plugin_action(&name, "monthly_detail")
             .expect("月度汇总");
         let opened = open_modal_ids(&manager, &name);
         assert!(
-            opened.contains(&"result_modal".to_string())
-                && opened.contains(&"profit_modal".to_string()),
-            "动作之后这些弹窗本就该是打开的（先证明状态确实立起来了）: {opened:?}"
+            opened.contains(&"result_modal".to_string()),
+            "动作之后结果弹窗本就该是打开的（先证明状态确实立起来了）: {opened:?}"
         );
-        assert_eq!(title_of(&manager, &name), "记账本 - 分类管理");
+        assert!(
+            title_of(&manager, &name).contains("统计"),
+            "月度汇总在统计子页上: {}",
+            title_of(&manager, &name)
+        );
+        // 盈亏从"文字弹窗"搬成了一整页：关面板要能把它一起收回主页
+        manager
+            .plugin_action(&name, "cat_profit")
+            .expect("打开盈亏表");
+        assert!(
+            title_of(&manager, &name).contains("盈亏表"),
+            "盈亏现在是一整页: {}",
+            title_of(&manager, &name)
+        );
 
         manager
             .plugin_action(&name, "__panel_closed")
@@ -1504,6 +1527,16 @@ mod tests {
         manager
             .plugin_action(&name, "m_del_cat_sel食品饮料")
             .expect("删除分类");
+        assert!(
+            open_modal_ids(&manager, &name).contains(&"m_cat_del_modal".to_string()),
+            "这一类下面还有记录：删之前要先问这批账怎么处理"
+        );
+        manager
+            .plugin_set_field(&name, "m_del_mode", "keep")
+            .expect("保留旧名");
+        manager
+            .plugin_action(&name, "m_del_cat_confirm")
+            .expect("确认删除");
         assert_eq!(
             select_value(&manager, &name, "f_cat").as_deref(),
             Some("全部"),
@@ -1630,9 +1663,22 @@ mod tests {
         manager
             .plugin_action(&name, "cat_profit")
             .expect("分类盈亏");
-        let ok = report_of(&manager, &name);
-        assert!(ok.contains("测试餐饮"), "正常报告该列出分类:\n{ok}");
-        assert!(!ok.contains("没读全"), "读全了不许报任何保留:\n{ok}");
+        assert!(
+            title_of(&manager, &name).contains("盈亏表"),
+            "盈亏现在是一整页: {}",
+            title_of(&manager, &name)
+        );
+        let ok = labels_of(&manager, &name).join(" | ");
+        assert!(
+            keyvalue_of(&manager, &name, "总投入").as_deref() == Some("12.50"),
+            "读全了要给合计: {ok}"
+        );
+        assert!(!ok.contains("没读全"), "读全了不许报任何保留: {ok}");
+        let ok_rows = first_table_rows(&manager, &name);
+        assert!(
+            ok_rows.iter().any(|r| r.iter().any(|c| c == "测试餐饮")),
+            "正常报告该列出分类: {ok_rows:?}"
+        );
 
         // 把库换成一份读不出来的字节（半截文件 / 被同步盘换成的占位内容）。
         // 先放掉连接池里那一份：关连接会把 WAL 检查点并删掉，反过来的话检查点正好
@@ -1642,14 +1688,26 @@ mod tests {
         manager
             .plugin_action(&name, "cat_profit")
             .expect("读不出来不该让动作本身失败");
-        let bad = report_of(&manager, &name);
+        let bad = labels_of(&manager, &name).join(" | ");
         assert!(bad.contains("这份数没读全"), "要说清这次没读到:\n{bad}");
         assert!(
-            !bad.contains("（暂无数据）"),
+            !bad.contains("（暂无数据）") && !bad.contains("这个范围里没有记录"),
             "读不动不许说成没有数据:\n{bad}"
         );
-        assert!(!bad.contains("总投入："), "不许给一份零报告:\n{bad}");
+        assert!(
+            keyvalue_of(&manager, &name, "总投入").is_none(),
+            "不许给一份零报告:\n{bad}"
+        );
+        assert!(
+            !view_of(&manager, &name)
+                .iter()
+                .any(|w| matches!(w, focusflow_core::plugins::Widget::Table { .. })),
+            "没读全时表先不摆:\n{bad}"
+        );
 
+        manager
+            .plugin_action(&name, "open_stats")
+            .expect("回到统计子页");
         manager
             .plugin_action(&name, "monthly_detail")
             .expect("月度汇总");
@@ -1668,6 +1726,29 @@ mod tests {
         assert!(
             monthly.contains("总支出：读不出来") && monthly.contains("记录数：读不出来"),
             "哪一格没读到要就地说明:\n{monthly}"
+        );
+
+        // 统计子页同理：概览整份读不出来时，屏上只有原因，没有一屏零
+        manager
+            .plugin_action(&name, "clear_result")
+            .expect("关掉报告");
+        manager
+            .plugin_action(&name, "open_stats")
+            .expect("统计子页");
+        let stats = labels_of(&manager, &name).join(" | ");
+        assert!(
+            stats.contains("这份统计没读全"),
+            "统计子页读不动时要先说清这次没读全: {stats}"
+        );
+        assert_eq!(
+            keyvalue_of(&manager, &name, "本月支出").as_deref(),
+            Some("读不出来"),
+            "读不出来时那一格不许摆零: {stats}"
+        );
+        assert_eq!(
+            keyvalue_of(&manager, &name, "最大一笔").as_deref(),
+            Some("读不出来"),
+            "最大一笔那一格也不许摆零: {stats}"
         );
 
         assert!(manager.unload_plugin(&name));
@@ -2479,19 +2560,949 @@ mod tests {
             "一条都没删掉时不许一片安静: {said}"
         );
 
-        // 反向腿：真删掉了就报「已删除 N 条」，不许把成功也说成失败
+        // 反向腿：能读到的记录先出确认弹窗（带合计），确认之后才真删
         manager
             .plugin_action(&name, &format!("del_{id}"))
             .expect("删除动作不该失败");
         assert!(
+            list_has(&manager, &name, "要删掉的这条"),
+            "还没确认之前不许删"
+        );
+        assert!(
+            open_modal_ids(&manager, &name).contains(&"del_modal".to_string()),
+            "删除要先弹确认框"
+        );
+        let prompted = sayings(&manager, &name);
+        assert!(prompted.contains("3.00"), "确认框要给金额合计: {prompted}");
+        manager
+            .plugin_action(&name, "del_confirm")
+            .expect("确认删除");
+        assert!(
             !list_has(&manager, &name, "要删掉的这条"),
-            "删掉的这条要从列表里消失"
+            "确认之后这条要从列表里消失"
         );
         let said2 = sayings(&manager, &name);
         assert!(
             !said2.contains("没删掉"),
             "全部删成就不要把成功也说成失败: {said2}"
         );
+    }
+
+    /// 统计子页：月度概览、近 12 个月趋势、本月分类排行，一次都要在页上。
+    #[test]
+    fn the_stats_page_shows_the_month_overview_and_a_twelve_month_trend() {
+        use focusflow_core::accounting;
+        use focusflow_core::plugins::Widget;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_stats_page", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        assert!(accounting::add_category("统计餐饮", "expense", &[]) > 0);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        for (item, amount) in [("午饭", 120.0), ("晚饭", 30.0)] {
+            assert!(
+                accounting::add_expense(
+                    "支出",
+                    item,
+                    None,
+                    &today,
+                    amount,
+                    Some("统计餐饮"),
+                    None,
+                    None
+                ) > 0
+            );
+        }
+        assert!(accounting::add_expense("收入", "工资", None, &today, 500.0, None, None, None) > 0);
+
+        manager
+            .plugin_action(&name, "open_stats")
+            .expect("打开统计");
+        assert!(
+            title_of(&manager, &name).contains("统计"),
+            "统计子页要有自己的标题"
+        );
+        assert_eq!(
+            keyvalue_of(&manager, &name, "本月支出").as_deref(),
+            Some("150.00")
+        );
+        assert_eq!(
+            keyvalue_of(&manager, &name, "本月收入").as_deref(),
+            Some("500.00")
+        );
+        assert_eq!(keyvalue_of(&manager, &name, "记录数").as_deref(), Some("3"));
+
+        // 趋势图：12 个点（宿主上限 90，够用）；图表控件是第一次被插件使用
+        let points = view_of(&manager, &name)
+            .into_iter()
+            .find_map(|w| match w {
+                Widget::Chart { points, .. } => Some(points),
+                _ => None,
+            })
+            .expect("统计页该有一张趋势图");
+        assert_eq!(points.len(), 12, "近 12 个月要 12 根柱");
+
+        let rows = first_table_rows(&manager, &name);
+        assert!(
+            rows.iter().any(|r| r.iter().any(|c| c == "统计餐饮")),
+            "分类榜应列出统计餐饮: {rows:?}"
+        );
+
+        // 点分类榜的一行：回到记账页，并且已经按这个分类筛好
+        manager
+            .plugin_set_field(&name, "ov_cat", "统计餐饮")
+            .expect("点分类行");
+        assert_eq!(title_of(&manager, &name), "记账本", "点完要回到记账页");
+        assert_eq!(pager_of(&manager, &name).2, 2, "该只剩这个分类的两条");
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 统计月份要同时驱动概览与月度汇总；环比在"上月没有记录"时不许编百分比。
+    #[test]
+    fn the_stats_month_drives_the_overview_and_the_monthly_summary() {
+        use focusflow_core::accounting;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_stats_month", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        let today = chrono::Local::now().date_naive();
+        let this_month = today.format("%Y-%m").to_string();
+        let prev = today
+            .checked_sub_months(chrono::Months::new(1))
+            .expect("上一个月");
+        let prev_ym = prev.format("%Y-%m").to_string();
+        let prev_day = prev.format("%Y-%m-%d").to_string();
+        assert!(
+            accounting::add_expense(
+                "支出",
+                "上月的一笔",
+                None,
+                &prev_day,
+                200.0,
+                None,
+                None,
+                None
+            ) > 0
+        );
+
+        manager
+            .plugin_action(&name, "open_stats")
+            .expect("打开统计");
+        assert!(
+            title_of(&manager, &name).contains(&this_month),
+            "默认落在本月: {}",
+            title_of(&manager, &name)
+        );
+
+        manager.plugin_action(&name, "stat_prev").expect("上一月");
+        assert!(
+            title_of(&manager, &name).contains(&prev_ym),
+            "翻月之后标题要跟着走: {}",
+            title_of(&manager, &name)
+        );
+        assert_eq!(
+            keyvalue_of(&manager, &name, "本月支出").as_deref(),
+            Some("200.00"),
+            "概览要跟着统计月份走"
+        );
+
+        manager
+            .plugin_action(&name, "monthly_detail")
+            .expect("月度汇总");
+        let report = report_of(&manager, &name);
+        assert!(
+            report.contains(&prev_ym),
+            "月度汇总要跟着统计月份: {report}"
+        );
+        assert!(report.contains("总支出：200.00"), "{report}");
+        assert!(
+            report.contains("上月没有支出记录"),
+            "上上月没有记录时不许编一个百分比: {report}"
+        );
+
+        manager
+            .plugin_action(&name, "clear_result")
+            .expect("关闭报告");
+        manager
+            .plugin_action(&name, "stat_today")
+            .expect("回到本月");
+        assert!(title_of(&manager, &name).contains(&this_month));
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 关掉面板再打开：回到记账主页，统计月份回到本月，弹窗不许自己弹出来。
+    #[test]
+    fn closing_the_panel_resets_the_stats_page_month() {
+        use focusflow_core::accounting;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_stats_reset", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        let this_month = chrono::Local::now().format("%Y-%m").to_string();
+
+        manager
+            .plugin_action(&name, "open_stats")
+            .expect("打开统计");
+        manager.plugin_action(&name, "stat_prev").expect("上一月");
+        manager
+            .plugin_action(&name, "__panel_closed")
+            .expect("关面板");
+        assert_eq!(title_of(&manager, &name), "记账本");
+        assert!(
+            open_modal_ids(&manager, &name).is_empty(),
+            "关面板后不该还有弹窗开着"
+        );
+
+        manager
+            .plugin_action(&name, "open_stats")
+            .expect("再打开统计");
+        assert!(
+            title_of(&manager, &name).contains(&this_month),
+            "统计月份要回到本月: {}",
+            title_of(&manager, &name)
+        );
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 类型筛选、金额排序、筛选合计：三个数必须是同一份筛选的结果。
+    #[test]
+    fn the_type_filter_and_amount_sort_drive_the_list_and_its_totals() {
+        use focusflow_core::accounting;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_filter_sort", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        assert!(accounting::add_category("筛选餐饮", "expense", &[]) > 0);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        for i in 0..10 {
+            assert!(
+                accounting::add_expense(
+                    "支出",
+                    &format!("小笔{i}"),
+                    None,
+                    &today,
+                    10.0,
+                    Some("筛选餐饮"),
+                    None,
+                    None
+                ) > 0
+            );
+        }
+        assert!(
+            accounting::add_expense("支出", "一大笔", None, &today, 90.0, None, None, None) > 0
+        );
+        assert!(
+            accounting::add_expense("收入", "一笔收入", None, &today, 5.0, None, None, None) > 0
+        );
+
+        // 直接写库不会自己刷视图：先发一个动作把它重建一次
+        manager.plugin_action(&name, "do_query").expect("刷新");
+
+        // 12 条、每页 10 条：合计行必须是整批，不是这一页
+        assert_eq!(first_table_rows(&manager, &name).len(), 10);
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(
+            said.contains("本筛选共 12 条"),
+            "合计行要说整批条数: {said}"
+        );
+        assert!(said.contains("支出 190.00"), "整批支出合计: {said}");
+        assert!(said.contains("收入 5.00"), "{said}");
+
+        // 类型筛选：只剩收入那一条
+        manager
+            .plugin_set_field(&name, "f_type", "收入")
+            .expect("按类型筛");
+        assert_eq!(pager_of(&manager, &name).2, 1);
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(said.contains("本筛选共 1 条"), "{said}");
+        assert!(said.contains("收入 5.00"), "{said}");
+
+        // 回到全部，按金额降序：最大的一笔在最前
+        manager
+            .plugin_set_field(&name, "f_type", "全部")
+            .expect("取消类型筛选");
+        manager
+            .plugin_set_field(&name, "f_sort", "amount_desc")
+            .expect("按金额降序");
+        let rows = first_table_rows(&manager, &name);
+        assert_eq!(rows[0][4], "90.00", "金额降序第一行应是最大一笔: {rows:?}");
+
+        // 分类筛选：合计跟着变成这一类的那 10 条
+        manager
+            .plugin_set_field(&name, "f_cat", "筛选餐饮")
+            .expect("按分类筛");
+        assert_eq!(pager_of(&manager, &name).2, 10);
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(said.contains("本筛选共 10 条"), "{said}");
+        assert!(said.contains("支出 100.00"), "{said}");
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 快捷区间按钮：日期框要填对（纯日历算法，不借 86400 秒）。
+    #[test]
+    fn the_quick_range_buttons_fill_the_date_fields() {
+        use focusflow_core::accounting;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_quick_range", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        let today = chrono::Local::now().date_naive();
+        let ym = today.format("%Y-%m").to_string();
+        let first = chrono::NaiveDate::from_ymd_opt(
+            chrono::Datelike::year(&today),
+            chrono::Datelike::month(&today),
+            1,
+        )
+        .expect("本月一号");
+        let last_day = first
+            .checked_add_months(chrono::Months::new(1))
+            .expect("下个月一号")
+            .checked_sub_days(chrono::Days::new(1))
+            .expect("本月最后一天")
+            .format("%Y-%m-%d")
+            .to_string();
+        let month_from = format!("{ym}-01");
+        let today_s = today.format("%Y-%m-%d").to_string();
+
+        manager.plugin_action(&name, "range_month").expect("本月");
+        assert_eq!(
+            textinput_value(&manager, &name, "f_from").as_deref(),
+            Some(month_from.as_str())
+        );
+        assert_eq!(
+            textinput_value(&manager, &name, "f_to").as_deref(),
+            Some(last_day.as_str())
+        );
+
+        manager.plugin_action(&name, "range_7d").expect("近 7 天");
+        let expect_from = (today - chrono::Days::new(6))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(
+            textinput_value(&manager, &name, "f_from").as_deref(),
+            Some(expect_from.as_str())
+        );
+        assert_eq!(
+            textinput_value(&manager, &name, "f_to").as_deref(),
+            Some(today_s.as_str())
+        );
+
+        manager.plugin_action(&name, "range_all").expect("全部时间");
+        assert_eq!(
+            textinput_value(&manager, &name, "f_from").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            textinput_value(&manager, &name, "f_to").as_deref(),
+            Some("")
+        );
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 单行快速记账：金额/名称/分类/子分类/@日期，加号开头表示收入；错误输入不写库。
+    #[test]
+    fn quick_entry_parses_the_line_and_refuses_bad_input_without_writing() {
+        use focusflow_core::accounting;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_quick_add", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        assert!(accounting::add_category("快速餐饮", "expense", &["午餐".to_string()]) > 0);
+        assert!(accounting::add_category("快速收入", "income", &["月薪".to_string()]) > 0);
+
+        manager
+            .plugin_set_field(&name, "q_input", "25 午饭 快速餐饮/午餐")
+            .expect("填快速记账");
+        manager.plugin_action(&name, "q_save").expect("记一笔");
+        let (rows, total, _) =
+            accounting::get_expenses_page(1, 10, Some("快速餐饮"), Some("午餐"), None, None, None);
+        assert_eq!(total, 1, "应有且只有一条");
+        assert_eq!(rows[0].amount, 25.0);
+        assert_eq!(rows[0].item_name, "午饭");
+        assert_eq!(rows[0].rtype, "支出");
+        assert_eq!(rows[0].subcategory.as_deref(), Some("午餐"));
+        assert_eq!(
+            textinput_value(&manager, &name, "q_input").as_deref(),
+            Some(""),
+            "记完要清空输入框"
+        );
+
+        manager
+            .plugin_set_field(&name, "q_input", "+5000 工资 快速收入/月薪")
+            .expect("填收入");
+        manager.plugin_action(&name, "q_save").expect("记一笔");
+        let (rows, total, _) =
+            accounting::get_expenses_page(1, 10, None, None, Some("工资"), None, None);
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].rtype, "收入", "加号开头要记成收入");
+        assert_eq!(rows[0].amount, 5000.0);
+
+        // 被拒的三档：都要说清原因，而且一条都不许写进去
+        let before = accounting::get_expenses_page(1, 200, None, None, None, None, None).1;
+        for (input, needle) in [
+            ("午饭", "金额"),
+            // 显式写了「分类/子分类」才当分类解析：裸词不认识时按名称处理，不吞正文
+            ("25 午饭 不存在的分类/子分类", "不在分类清单里"),
+            ("25 午饭 快速餐饮/不存在的子分类", "没有子分类"),
+        ] {
+            manager
+                .plugin_set_field(&name, "q_input", input)
+                .expect("填坏输入");
+            manager.plugin_action(&name, "q_save").expect("记一笔");
+            let said = labels_of(&manager, &name).join(" | ");
+            assert!(said.contains("没记上"), "被拒要有话: {said}");
+            assert!(said.contains(needle), "要说清是哪一格: {said}");
+        }
+        let after = accounting::get_expenses_page(1, 200, None, None, None, None, None).1;
+        assert_eq!(before, after, "被拒的快速记账一条都不许写库");
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 盈亏表：日期范围一按表就跟着变；点一行能下钻到这个分类的细分（同一范围）。
+    #[test]
+    fn the_profit_page_takes_a_date_range_and_drills_into_a_category() {
+        use focusflow_core::accounting;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_profit_page", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        assert!(
+            accounting::add_category(
+                "盈亏餐饮",
+                "expense",
+                &["午餐".to_string(), "晚餐".to_string()]
+            ) > 0
+        );
+        let today = chrono::Local::now().date_naive();
+        let this_month = today.format("%Y-%m").to_string();
+        let this_day = today.format("%Y-%m-%d").to_string();
+        let prev_day = today
+            .checked_sub_months(chrono::Months::new(1))
+            .expect("上个月")
+            .format("%Y-%m-%d")
+            .to_string();
+        for (d, amount, sub) in [(&this_day, 30.0, "午餐"), (&prev_day, 70.0, "晚餐")] {
+            assert!(
+                accounting::add_expense(
+                    "支出",
+                    "盈亏一笔",
+                    None,
+                    d,
+                    amount,
+                    Some("盈亏餐饮"),
+                    Some(sub),
+                    None
+                ) > 0
+            );
+        }
+
+        manager
+            .plugin_action(&name, "open_stats")
+            .expect("统计子页");
+        manager.plugin_action(&name, "cat_profit").expect("盈亏表");
+        assert!(
+            title_of(&manager, &name).contains("盈亏表"),
+            "盈亏该是一整页: {}",
+            title_of(&manager, &name)
+        );
+        // 默认全时段：两笔都在（改造前那张文字报表就是这一份数）
+        assert_eq!(
+            keyvalue_of(&manager, &name, "总投入").as_deref(),
+            Some("100.00"),
+            "默认范围该是全部时间"
+        );
+        let rows = first_table_rows(&manager, &name);
+        assert_eq!(rows.len(), 1, "只该有一行分类: {rows:?}");
+        assert_eq!(rows[0][0], "盈亏餐饮");
+        assert_eq!(rows[0][4], "2", "全时段两笔: {rows:?}");
+
+        // 本月：只剩今天这一笔
+        manager.plugin_action(&name, "pl_range").expect("按本月");
+        assert_eq!(
+            keyvalue_of(&manager, &name, "总投入").as_deref(),
+            Some("30.00"),
+            "范围要真的收窄（本月只有一笔）"
+        );
+        let rows = first_table_rows(&manager, &name);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][4], "1", "本月只有一笔: {rows:?}");
+
+        // 下钻：点分类行看细分（同一个本月范围）
+        manager
+            .plugin_set_field(&name, "pl_cat", "盈亏餐饮")
+            .expect("点分类行");
+        assert!(
+            title_of(&manager, &name).contains("盈亏餐饮"),
+            "下钻要进这个分类: {}",
+            title_of(&manager, &name)
+        );
+        let sub_rows = first_table_rows(&manager, &name);
+        assert!(
+            sub_rows
+                .iter()
+                .any(|r| r.first().map(|c| c == "午餐").unwrap_or(false)),
+            "细分表要列出午餐: {sub_rows:?}"
+        );
+        assert!(
+            !sub_rows
+                .iter()
+                .any(|r| r.first().map(|c| c == "晚餐").unwrap_or(false)),
+            "晚餐那笔在上个月，不该出现在本月范围里: {sub_rows:?}"
+        );
+
+        manager.plugin_action(&name, "pl_back").expect("回全部分类");
+        assert_eq!(title_of(&manager, &name), "记账本 - 盈亏表");
+        manager.plugin_action(&name, "pl_close").expect("回统计");
+        assert!(
+            title_of(&manager, &name).contains(&this_month),
+            "回统计子页且月份还在: {}",
+            title_of(&manager, &name)
+        );
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 常用模板：存一条、重载后还在、一键记一笔、分类被删后拒绝、删掉就没了。
+    #[test]
+    fn templates_record_a_fixed_entry_and_survive_a_reload() {
+        use focusflow_core::accounting;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_templates", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        assert!(accounting::add_category("模板餐饮", "expense", &["午餐".to_string()]) > 0);
+
+        manager.plugin_action(&name, "open_tpl").expect("模板子页");
+        assert!(
+            labels_of(&manager, &name)
+                .iter()
+                .any(|t| t.contains("还没有模板")),
+            "空状态要说清怎么建: {:?}",
+            labels_of(&manager, &name)
+        );
+        manager
+            .plugin_set_field(&name, "tpl_name", "每月午饭")
+            .expect("模板名");
+        manager
+            .plugin_set_field(&name, "tpl_syntax", "25 午饭 模板餐饮/午餐")
+            .expect("内容");
+        manager.plugin_action(&name, "tpl_add").expect("存模板");
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(said.contains("已存模板"), "存上了要有话: {said}");
+        let rows = first_table_rows(&manager, &name);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0][0], "每月午饭");
+
+        // 坏输入不许落库
+        manager
+            .plugin_set_field(&name, "tpl_name", "坏的")
+            .expect("模板名");
+        manager
+            .plugin_set_field(&name, "tpl_syntax", "午饭")
+            .expect("坏内容");
+        manager.plugin_action(&name, "tpl_add").expect("存坏模板");
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(said.contains("没存模板"), "被拒要有话: {said}");
+        assert_eq!(
+            first_table_rows(&manager, &name).len(),
+            1,
+            "被拒的模板不许落库"
+        );
+
+        // 落盘是 300ms 去抖的：等它写完再重载，验证模板真的从 state.json 读回来
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert!(manager.unload_plugin(&name));
+        let file = tmp.path().join("plugins").join("accounting_plugin.lua");
+        let reloaded = manager
+            .load_plugin(&file, focusflow_core::plugins::PluginSource::Builtin)
+            .expect("重新加载记账插件");
+        assert_eq!(reloaded, name);
+        manager.plugin_action(&name, "open_tpl").expect("模板子页");
+        let rows = first_table_rows(&manager, &name);
+        assert_eq!(rows.len(), 1, "重载后模板该从存储里读回来: {rows:?}");
+        assert_eq!(rows[0][0], "每月午饭");
+
+        // 一键记一笔：写库、回列表、说清按哪个模板记的
+        manager
+            .plugin_set_field(&name, "tpl_row", "1")
+            .expect("选中模板");
+        manager
+            .plugin_action(&name, "tpl_use")
+            .expect("按模板记一笔");
+        assert_eq!(title_of(&manager, &name), "记账本", "记完回列表");
+        let (list, total, _) =
+            accounting::get_expenses_page(1, 10, None, None, Some("午饭"), None, None);
+        assert_eq!(total, 1, "模板要真的写进库");
+        assert_eq!(list[0].amount, 25.0);
+        assert_eq!(list[0].category.as_deref(), Some("模板餐饮"));
+        assert_eq!(list[0].subcategory.as_deref(), Some("午餐"));
+        assert!(
+            labels_of(&manager, &name)
+                .join(" | ")
+                .contains("按模板「每月午饭」记一笔"),
+            "要说清是按哪个模板记的"
+        );
+
+        // 分类被删之后：模板不许再往一个不存在的分类里写
+        assert!(accounting::delete_category("模板餐饮").0, "删掉分类");
+        manager.plugin_action(&name, "open_tpl").expect("模板子页");
+        manager
+            .plugin_set_field(&name, "tpl_row", "1")
+            .expect("选中模板");
+        manager
+            .plugin_action(&name, "tpl_use")
+            .expect("按模板记一笔");
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(
+            said.contains("已经不在分类清单里"),
+            "要说明这条模板已经用不了: {said}"
+        );
+        assert_eq!(
+            accounting::get_expenses_page(1, 100, None, None, None, None, None).1,
+            1,
+            "被拒的那一次一条都不许写库"
+        );
+
+        // 删模板：删掉之后就真没了
+        manager.plugin_action(&name, "tpl_del_sel").expect("删模板");
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(said.contains("已删除模板"), "{said}");
+        assert!(said.contains("还没有模板"), "删空之后回到空状态: {said}");
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 删分类前先问"这类下 N 条记录怎么办"：取消是默认结局，三种去向都真的落到账上。
+    #[test]
+    fn deleting_a_category_asks_where_its_records_go() {
+        use focusflow_core::accounting;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_cat_del_migrate", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        assert!(accounting::add_category("删除甲", "expense", &["午餐".to_string()]) > 0);
+        assert!(accounting::add_category("删除乙", "expense", &[]) > 0);
+        for item in ["一笔", "两笔"] {
+            assert!(
+                accounting::add_expense(
+                    "支出",
+                    item,
+                    None,
+                    "2026-02-01",
+                    10.0,
+                    Some("删除甲"),
+                    Some("午餐"),
+                    None
+                ) > 0
+            );
+        }
+
+        manager
+            .plugin_action(&name, "open_manage")
+            .expect("分类管理");
+        manager
+            .plugin_action(&name, "m_del_cat_sel删除甲")
+            .expect("删除分类");
+        assert!(
+            open_modal_ids(&manager, &name).contains(&"m_cat_del_modal".to_string()),
+            "这一类下面还有记录：删之前要先问这批账怎么处理"
+        );
+        assert!(
+            accounting::get_all_categories()
+                .0
+                .iter()
+                .any(|c| c.name == "删除甲"),
+            "确认之前不许删"
+        );
+
+        // 取消是默认结局：分类与记录都不动
+        manager
+            .plugin_action(&name, "m_del_cat_cancel")
+            .expect("取消删除");
+        assert!(accounting::get_all_categories()
+            .0
+            .iter()
+            .any(|c| c.name == "删除甲"));
+        assert!(report_of(&manager, &name).contains("已取消删除分类"));
+
+        // 改到别的分类：记录换分类、子分类清空
+        manager
+            .plugin_action(&name, "m_del_cat_sel删除甲")
+            .expect("再删一次");
+        manager
+            .plugin_set_field(&name, "m_del_mode", "move")
+            .expect("改到别的分类");
+        manager
+            .plugin_set_field(&name, "m_del_target", "删除乙")
+            .expect("目标分类");
+        manager
+            .plugin_action(&name, "m_del_cat_confirm")
+            .expect("确认删除");
+        let said = report_of(&manager, &name);
+        assert!(
+            said.contains("删除甲") && said.contains("改到分类 [删除乙]"),
+            "要说清这批账去了哪: {said}"
+        );
+        let (rows, total, _) =
+            accounting::get_expenses_page(1, 50, Some("删除乙"), None, None, None, None);
+        assert_eq!(total, 2, "两条记录该落在目标分类里: {rows:?}");
+        assert!(
+            rows.iter().all(|r| r.subcategory.is_none()),
+            "换分类之后子分类要清空: {rows:?}"
+        );
+        assert!(!accounting::get_all_categories()
+            .0
+            .iter()
+            .any(|c| c.name == "删除甲"));
+
+        // 改成未分类
+        assert!(accounting::add_category("删除丙", "expense", &[]) > 0);
+        assert!(
+            accounting::add_expense(
+                "支出",
+                "三笔",
+                None,
+                "2026-02-02",
+                5.0,
+                Some("删除丙"),
+                None,
+                None
+            ) > 0
+        );
+        manager
+            .plugin_action(&name, "open_manage")
+            .expect("分类管理");
+        manager
+            .plugin_action(&name, "m_del_cat_sel删除丙")
+            .expect("删除分类");
+        manager
+            .plugin_set_field(&name, "m_del_mode", "unclassified")
+            .expect("改成未分类");
+        manager
+            .plugin_action(&name, "m_del_cat_confirm")
+            .expect("确认删除");
+        assert!(report_of(&manager, &name).contains("1 条记录已改成未分类"));
+        let (_, total, _) =
+            accounting::get_expenses_page(1, 50, Some("(未分类)"), None, None, None, None);
+        assert_eq!(total, 1, "那条该能被「未分类」筛出来");
+
+        // 目标没选就确认：拒绝，分类还在
+        assert!(accounting::add_category("删除丁", "expense", &[]) > 0);
+        assert!(
+            accounting::add_expense(
+                "支出",
+                "四笔",
+                None,
+                "2026-02-03",
+                1.0,
+                Some("删除丁"),
+                None,
+                None
+            ) > 0
+        );
+        manager
+            .plugin_action(&name, "m_del_cat_sel删除丁")
+            .expect("删除分类");
+        manager
+            .plugin_set_field(&name, "m_del_mode", "move")
+            .expect("改到别的分类");
+        manager
+            .plugin_action(&name, "m_del_cat_confirm")
+            .expect("没选目标就确认");
+        assert!(
+            report_of(&manager, &name).contains("先在下拉里选一个目标分类"),
+            "没选目标要说清"
+        );
+        assert!(accounting::get_all_categories()
+            .0
+            .iter()
+            .any(|c| c.name == "删除丁"));
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 预算：总预算与分类预算都能存，超支要在页面上说出来，重载后还在。
+    #[test]
+    fn the_budget_page_flags_overspend_and_survives_a_reload() {
+        use focusflow_core::accounting;
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_budget", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        assert!(accounting::add_category("预算餐饮", "expense", &[]) > 0);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        for (item, amount) in [("午饭", 120.0), ("晚饭", 80.0)] {
+            assert!(
+                accounting::add_expense(
+                    "支出",
+                    item,
+                    None,
+                    &today,
+                    amount,
+                    Some("预算餐饮"),
+                    None,
+                    None
+                ) > 0
+            );
+        }
+
+        // 没设预算时主页不许凭空多一行
+        assert!(
+            !labels_of(&manager, &name).join(" | ").contains("本月预算"),
+            "没设预算就别摆那一行: {:?}",
+            labels_of(&manager, &name)
+        );
+
+        manager.plugin_action(&name, "open_budget").expect("预算页");
+        assert!(title_of(&manager, &name).contains("预算"));
+        manager
+            .plugin_set_field(&name, "bud_total", "150")
+            .expect("总预算");
+        manager
+            .plugin_action(&name, "bud_save_total")
+            .expect("保存总预算");
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(said.contains("总预算已存"), "存上了要有话: {said}");
+
+        // 分类预算：点一行、填金额、设置 ⇒ 表里这一行写着"超 100.00"
+        manager
+            .plugin_set_field(&name, "bud_sel", "预算餐饮")
+            .expect("选中分类");
+        manager
+            .plugin_set_field(&name, "bud_amount", "100")
+            .expect("分类预算");
+        manager.plugin_action(&name, "bud_set").expect("设置");
+        let rows = first_table_rows(&manager, &name);
+        assert!(
+            rows.iter().any(|r| {
+                r.first().map(|c| c == "预算餐饮").unwrap_or(false)
+                    && r.get(1).map(|c| c == "100.00").unwrap_or(false)
+                    && r.get(3).map(|c| c == "超 100.00").unwrap_or(false)
+            }),
+            "分类预算那一行要写清超了多少: {rows:?}"
+        );
+
+        // 回主页：预算 150、本月已花 200 ⇒ 明说"已超支 50.00"
+        manager
+            .plugin_action(&name, "close_budget")
+            .expect("回主页");
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(said.contains("本月预算 150.00"), "{said}");
+        assert!(said.contains("已超支 50.00"), "超支要当面说: {said}");
+
+        // 统计子页也有这一段
+        manager.plugin_action(&name, "open_stats").expect("统计");
+        let said = labels_of(&manager, &name).join(" | ");
+        assert!(said.contains("已超支 50.00"), "{said}");
+
+        // 落盘是 300ms 去抖的：等它写完再重载，预算要从 state.json 读回来
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert!(manager.unload_plugin(&name));
+        let file = tmp.path().join("plugins").join("accounting_plugin.lua");
+        let reloaded = manager
+            .load_plugin(&file, focusflow_core::plugins::PluginSource::Builtin)
+            .expect("重新加载记账插件");
+        assert_eq!(reloaded, name);
+        manager.plugin_action(&name, "open_budget").expect("预算页");
+        assert_eq!(
+            textinput_value(&manager, &name, "bud_total").as_deref(),
+            Some("150.00"),
+            "重载后总预算要从存储里读回来"
+        );
+        let rows = first_table_rows(&manager, &name);
+        assert!(
+            rows.iter().any(|r| r.iter().any(|c| c == "预算餐饮")),
+            "分类预算也要读回来: {rows:?}"
+        );
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
+    }
+
+    /// 记住上次的分类/子分类：关面板再开要预填，重载插件后从存储里读回来。
+    #[test]
+    fn the_add_modal_remembers_the_last_category() {
+        use focusflow_core::accounting;
+
+        /// 新增弹窗里某一格的当前值（弹窗字段不在页面级控件里）。
+        fn add_modal_field(manager: &PluginManager, name: &str, field: &str) -> Option<String> {
+            view_of(manager, name)
+                .into_iter()
+                .find(|w| matches!(w, Widget::ModalForm { id, .. } if id == "add_modal"))
+                .and_then(|m| modal_field(&m, field))
+        }
+
+        let _guard = guard();
+        let (tmp, mut manager, name) = bundled_in("acct_remember", "accounting_plugin.lua");
+        accounting::init_db().expect("记账库应能建起来");
+        assert!(accounting::add_category("记住分类", "expense", &["午餐".to_string()]) > 0);
+
+        // 走弹窗字段保存一笔（与前端同一个入口）
+        manager
+            .plugin_set_field(&name, "d_item", "第一笔")
+            .expect("名称");
+        manager
+            .plugin_set_field(&name, "d_amount", "12")
+            .expect("金额");
+        manager
+            .plugin_set_field(&name, "d_category", "记住分类")
+            .expect("分类");
+        manager
+            .plugin_set_field(&name, "d_subcategory", "午餐")
+            .expect("子分类");
+        manager.plugin_action(&name, "add_record").expect("保存");
+        assert_eq!(
+            add_modal_field(&manager, &name, "d_category").as_deref(),
+            Some("记住分类"),
+            "保存完草稿该留着上次那一套"
+        );
+
+        manager
+            .plugin_action(&name, "__panel_closed")
+            .expect("关面板");
+        assert_eq!(
+            add_modal_field(&manager, &name, "d_category").as_deref(),
+            Some("记住分类"),
+            "关面板再开也要预填"
+        );
+
+        // 落盘是 300ms 去抖的：等它写完，再卸载重载，验证真的从 state.json 读回来
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert!(manager.unload_plugin(&name));
+        // bundled_in 把插件放在程序目录的平铺 plugins/ 下（旧布局），而 discover 扫的是
+        // plugins/builtin + 数据目录 —— 重新加载直接用那份拷贝的路径。
+        let file = tmp.path().join("plugins").join("accounting_plugin.lua");
+        let reloaded = manager
+            .load_plugin(&file, PluginSource::Builtin)
+            .expect("重新加载记账插件");
+        assert_eq!(reloaded, name);
+        assert_eq!(
+            add_modal_field(&manager, &name, "d_category").as_deref(),
+            Some("记住分类"),
+            "重载后要从插件存储里读回上次的分类"
+        );
+        assert_eq!(
+            add_modal_field(&manager, &name, "d_subcategory").as_deref(),
+            Some("午餐")
+        );
+
+        assert!(manager.unload_plugin(&name));
+        drop(tmp);
     }
 
     /// 两条「分类改名」的入口必须做同一件前置：先 trim、空名就地拦下。
@@ -2679,6 +3690,12 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
+        // 源码窗口按**字符**切：按字节切，改一行中文注释就可能让边界落进一个汉字的中间，
+        // 症状是 "byte index is not a char boundary" 的 panic，与"判据失败"长得完全不同。
+        fn window(code: &str, at: usize, chars: usize) -> String {
+            code[at..].chars().take(chars).collect()
+        }
+
         // 两个调用点都要接住第二个返回值（原因）
         assert_eq!(
             code.matches("local t, why = focusflow.accounting_category_type(")
@@ -2704,7 +3721,7 @@ mod tests {
         let open_at = code
             .find("m_edit_cat_sel")
             .expect("打开修改弹窗那条动作找不到了");
-        let open_body = &code[open_at..open_at + 1200];
+        let open_body = window(&code, open_at, 1200);
         assert!(
             open_body.contains("m_type_unknown = why ~= nil and why ~= \"\""),
             "打开弹窗时没接住\"这一轮答没答上\""
@@ -2714,7 +3731,7 @@ mod tests {
         let save_at = code
             .find("m_save_edit_cat")
             .expect("保存修改那条动作找不到了");
-        let save_body = &code[save_at..save_at + 1200];
+        let save_body = window(&code, save_at, 1200);
         assert!(
             save_body.contains("local ctype = m_type_unknown and \"\" or m_type"),
             "保存时还在用下拉里显示的那个值 —— 读不出来时它是上一个分类留下的"
@@ -2728,7 +3745,7 @@ mod tests {
         let field_at = code
             .find("elseif field == \"m_type\" then")
             .expect("m_type 的回写入口找不到了");
-        let field_body = &code[field_at..field_at + 400];
+        let field_body = window(&code, field_at, 400);
         assert!(
             field_body.contains("m_type_unknown = false"),
             "用户挑过类型之后必须撤销\"没读出来\"的标志，不然这个分类从此改不了类型"
@@ -2738,7 +3755,7 @@ mod tests {
         let reset_at = code
             .find("local function reset_transient_state")
             .expect("面板关闭时清一次性状态那段找不到了");
-        let reset_body = &code[reset_at..reset_at + 700];
+        let reset_body = window(&code, reset_at, 700);
         assert!(
             reset_body.contains("m_type_unknown = false"),
             "关面板没把这个标志清掉 ⇒ 它会漏到下一次会话"
