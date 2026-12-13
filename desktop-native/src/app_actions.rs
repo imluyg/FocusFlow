@@ -12,6 +12,10 @@ impl App {
         if self.busy {
             return;
         }
+        // 别的动作一按下就把「清空归类」的待确认撤掉：那颗钮的第二次点击必须是紧接着的。
+        if which != CLEAR_CATS_ACTION {
+            self.cats_clear_armed = false;
+        }
         // 截图清理的预演结果就在这一格里：取走那一刻确认框随之关闭，且清单不会变。
         let shot_plan = if which == SHOT_CLEANUP_ACTION {
             self.shot_cleanup.take()
@@ -156,6 +160,11 @@ impl App {
                             cleanup_status_line(30, &r)
                         }
                     }
+                    CLEAR_CATS_ACTION => match focusflow_core::app_categories::clear_all() {
+                        Ok(0) => "本来就没有归类".to_string(),
+                        Ok(n) => format!("已清空 {n} 条应用归类"),
+                        Err(e) => format!("清空应用归类失败：{e:#}"),
+                    },
                     6 => {
                         let dir = match std::env::var("FOCUSFLOW_IMPORT_DIR") {
                             // 测试钩子：给了目录就不弹框

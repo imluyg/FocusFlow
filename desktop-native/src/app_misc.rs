@@ -12,6 +12,20 @@ impl App {
         let s = self.scale(hwnd);
         let (x, y) = (px / s, py / s);
         self.ptr = (x, y);
+        // 归类菜单开着时只更新它自己那一项的高亮（模态：底下那层不亮）。
+        if self.cat_menu.is_some() {
+            let item = self
+                .cat_menu
+                .as_ref()
+                .and_then(|m| cat_menu_item_at(m, w, h, x, y));
+            let mut changed = false;
+            if let Some(m) = self.cat_menu.as_mut() {
+                changed = m.hover != item;
+                m.hover = item;
+            }
+            changed |= self.hover.take().is_some() | self.ctl.take().is_some();
+            return changed;
+        }
         // 设备详情弹窗开着 = 页面模态：这一屏除了右上角三颗什么都不许亮着。
         if self.detail.is_some() {
             let ctl = self.control_at(w, h, x, y);

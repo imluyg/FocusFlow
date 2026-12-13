@@ -343,13 +343,16 @@ pub(crate) fn export_html_text(s: &Snapshot) -> String {
         ));
     }
 
-    out.push_str("<h2>应用排行</h2><table><tr><th>排名</th><th>应用</th><th>时长</th></tr>");
+    out.push_str(
+        "<h2>应用排行</h2><table><tr><th>排名</th><th>应用</th><th>时长</th><th>归类</th></tr>",
+    );
     for (i, (k, v)) in s.apps.iter().enumerate() {
         out.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             i + 1,
             html_escape(k),
-            duration_text(*v)
+            duration_text(*v),
+            html_escape(app_cat_label(s, k))
         ));
     }
     out.push_str("</table>\n");
@@ -410,7 +413,9 @@ pub(crate) fn export_json_text(s: &Snapshot) -> String {
         .apps
         .iter()
         .enumerate()
-        .map(|(i, (k, v))| json!({"rank": i + 1, "app": k, "seconds": v}))
+        .map(|(i, (k, v))| {
+            json!({"rank": i + 1, "app": k, "seconds": v, "category": app_cat_label(s, k)})
+        })
         .collect();
     let devices: Vec<serde_json::Value> = s
         .devices
@@ -489,14 +494,15 @@ pub(crate) fn export_csv_text(s: &Snapshot) -> String {
         out.push_str(&format!("{},{},{},{share}\r\n", i + 1, csv_field(k), v));
     }
 
-    out.push_str("\r\n[应用排行]\r\n排名,应用,时长(秒),时长\r\n");
+    out.push_str("\r\n[应用排行]\r\n排名,应用,时长(秒),时长,归类\r\n");
     for (i, (k, v)) in s.apps.iter().enumerate() {
         out.push_str(&format!(
-            "{},{},{},{}\r\n",
+            "{},{},{},{},{}\r\n",
             i + 1,
             csv_field(k),
             v,
-            duration_text(*v)
+            duration_text(*v),
+            app_cat_label(s, k)
         ));
     }
 
@@ -545,4 +551,9 @@ pub(crate) fn table_footer_text(snap: &Snapshot, lane: &str, tab: usize) -> Stri
         );
     }
     foot
+}
+
+/// 导出里那一列归类：没归类的应用写「未归类」（与屏上、与分析页同一句话）。
+fn app_cat_label(s: &Snapshot, app: &str) -> &'static str {
+    s.app_cats.get(app).map(|c| c.label()).unwrap_or("未归类")
 }

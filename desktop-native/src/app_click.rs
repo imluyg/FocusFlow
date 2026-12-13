@@ -32,6 +32,23 @@ impl App {
         let (w, h) = self.client_dip(hwnd);
         let s = self.scale(hwnd);
         let (x, y) = (px / s, py / s);
+        // 归类菜单开着时这一层是模态：点菜单项 = 归类；点别处 = 只关菜单（不穿透）。
+        if self.cat_menu.is_some() {
+            let item = self
+                .cat_menu
+                .as_ref()
+                .and_then(|m| cat_menu_item_at(m, w, h, x, y));
+            match item {
+                Some(i) => self.apply_category(hwnd, i),
+                None => {
+                    self.cat_menu = None;
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            return;
+        }
 
         // 最上面一层：窗口按钮 → 详情弹窗（点框外或点关闭都算关）→ 页面。
         match top_owner(self.detail.is_some(), w, x, y) {
@@ -616,6 +633,21 @@ impl App {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
+                    SItem::Action(a) if a == CLEAR_CATS_ACTION => {
+                        // 破坏性但可重来：同一颗钮连点两次才执行（第一下只给一句话）。
+                        if !self.cats_clear_armed {
+                            self.cats_clear_armed = true;
+                            self.status = Some(
+                                "再点一次「清空应用归类…」确认：归类删掉后要重新点".to_string(),
+                            );
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        } else {
+                            self.cats_clear_armed = false;
+                            self.run_action(hwnd, a);
+                        }
+                    }
                     SItem::Action(a) => self.run_action(hwnd, a),
                     SItem::Basic(Basic::Autostart) => self.toggle_autostart(hwnd),
                     SItem::Basic(Basic::Hotkey) => self.toggle_hotkey(hwnd),
@@ -800,6 +832,72 @@ impl App {
             }
             None => self.sel = None,
         }
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    /// 右键压在应用行上：开归类菜单。返回 `true` = 这条右键已被菜单接走，
+    /// 别再落到「复制截断格」那条路上（两条都开会让菜单一闪就被复制提示顶掉）。
+    pub(crate) fn open_cat_menu(&mut self, hwnd: HWND, x: f32, y: f32) -> bool {
+        if self.view != V_APPS {
+            return false;
+        }
+        let (w, h) = self.client_dip(hwnd);
+        let r = left_card(w, h);
+        let g = table_geom(r);
+        let Some((idx, vis)) = self.snap.lock().ok().and_then(|s| {
+            let count = left_rows(&s, self.view, self.rank_tab, self.rank_filter).len();
+            table_row_at(count, &g, r, self.view, self.scroll, x, y)
+        }) else {
+            return false;
+        };
+        let app = self
+            .snap
+            .lock()
+            .ok()
+            .and_then(|s| s.apps.get(idx).map(|(n, _)| n.clone()));
+        let Some(app) = app else {
+            return false;
+        };
+        // 锚点就是那一行（菜单盘在行下方/上方，几何由 `select_menu_geom` 兜边）。
+        let anchor = rect(
+            g.x_name,
+            g.list_top + vis as f32 * g.row_h,
+            name_col_width(&g),
+            g.row_h,
+        );
+        self.cat_menu = Some(CatMenu {
+            app,
+            anchor,
+            hover: None,
+        });
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        true
+    }
+
+    /// 菜单里点中的那一项：0..3 = 三类，3 = 取消归类。成功立刻重读快照（标签与占比同拍更新）。
+    fn apply_category(&mut self, hwnd: HWND, item: usize) {
+        let Some(menu) = self.cat_menu.take() else {
+            return;
+        };
+        let app = menu.app;
+        use focusflow_core::app_categories::Category;
+        let outcome = if let Some(cat) = Category::ALL.get(item) {
+            focusflow_core::app_categories::set(&app, *cat).map(|_| cat.label().to_string())
+        } else {
+            focusflow_core::app_categories::clear_app(&app).map(|_| "未归类".to_string())
+        };
+        match outcome {
+            Ok(label) => {
+                self.status = Some(format!("{app} → {label}"));
+                self.refresh_now();
+            }
+            Err(e) => self.status = Some(format!("归类失败：{e:#}")),
+        }
+        tracing_note(self.status.as_deref().unwrap_or(""));
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }

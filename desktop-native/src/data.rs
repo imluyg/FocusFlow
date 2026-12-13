@@ -446,6 +446,12 @@ pub struct Snapshot {
     /// 「0m」就是又一处「没读来」冒充「真的没有」。悬浮窗那一格另有
     /// [`Self::today_app_unreadable`]（今日窗口可能与当前周期不是同一趟读）。
     pub app_unreadable: bool,
+    /// 应用归类表（应用名 → 专注/中性/分心）。没进这张表的应用就是「未归类」——
+    /// 那是正常状态，不是 0% 也不是"中性"。
+    pub app_cats: focusflow_core::app_categories::Table,
+    /// 归类文件这一轮读不出来/损坏时的那句话：界面必须看得见（"没归类"与"归类没读到"
+    /// 在屏上长得一模一样）。
+    pub app_cats_note: Option<String>,
     pub devices: Vec<DevRow>,
     /// 设备侧这一轮读回来的总次数 —— `devices` 那些行的分母。
     ///
@@ -505,6 +511,12 @@ impl Snapshot {
     /// `total - mouse_total`），所以这里不另存一个数，免得同一件事有两份答案。
     pub fn rank_share_base(&self) -> i64 {
         self.mouse_total.max(0) + self.keyboard_total.max(0)
+    }
+
+    /// 当前周期的三桶 + 未归类（Top 各 3 个）。判据在 core（`Split::adds_up`），
+    /// 这里只把"这一屏的那一份应用行"交过去，不另算一遍总数。
+    pub fn category_split(&self) -> focusflow_core::app_categories::Split {
+        focusflow_core::app_categories::split(&self.apps, &self.app_cats, 3)
     }
 }
 
@@ -927,6 +939,7 @@ pub fn load(period: i64) -> Snapshot {
     // `queries::PANEL_READ_DOMAINS` 里已经写好答案）。全历史「最高单日」那几条的形状是
     // 「年份: 原因」、不带域名 ⇒ 屏上按域名过滤的那几格接不到它（`main.rs::gap_years`
     // 是按域名字样挑的），它只进导出里那句全句（`main.rs::gap_line` 念整串）。
+    let app_cats = focusflow_core::app_categories::load();
     let mut gaps: Vec<String> = Vec::new();
     gaps.extend(stats.unreadable);
     let app_unreadable = !app_read.unreadable.is_empty();
@@ -961,6 +974,8 @@ pub fn load(period: i64) -> Snapshot {
         app_rows_total,
         app_total: app_read.total,
         app_unreadable,
+        app_cats: app_cats.table,
+        app_cats_note: app_cats.note,
         devices,
         device_total: device_read.total,
         daily,

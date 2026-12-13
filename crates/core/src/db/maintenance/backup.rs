@@ -919,6 +919,9 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
     let alias_frozen = suspicious_detail.is_some();
     backup_alias_snapshot(&timestamp);
     rotate_alias_backups(max_backups.max(1) as usize, alias_frozen);
+    // 应用归类（F-3）与别名同族：一条条点出来的用户数据，库里没有第二份。
+    backup_categories_snapshot(&timestamp);
+    rotate_categories_backups(max_backups.max(1) as usize, alias_frozen);
     rotate_state_backups(max_backups.max(1) as usize, alias_frozen);
     if !backed_up.is_empty() {
         let mut policy = RetentionPolicy::from_config(config);
@@ -990,15 +993,15 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
 ///
 /// 列表读不出来要交出去，不能折成空表：调用方靠"已有的是哪一份"决定
 /// 这次要不要再留、以及旧的要不要删，空表在那两处都长成"backup/ 里一份都没有"
-/// （见 [`prev_alias_snapshot`]）。
-pub(crate) fn alias_backups() -> Result<Vec<std::path::PathBuf>, String> {
+/// （见 [`prev_snapshot`]）。
+pub(crate) fn snapshot_files(prefix: &str) -> Result<Vec<std::path::PathBuf>, String> {
     let dir = paths::backup_dir();
     let entries = match std::fs::read_dir(&dir) {
         Ok(it) => it,
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
     // 枚举到一半的条目错误同样"问不出"，不许折成"这份快照不存在"：
-    // 那会让 `prev_alias_snapshot` 把"比不了"当成"还没有上一份"，静默多留一份。
+    // 那会让 `prev_snapshot` 把"比不了"当成"还没有上一份"，静默多留一份。
     let (paths, unreadable, first_err) = collect_dir_entries(entries.map(|e| e.map(|e| e.path())));
     if unreadable > 0 {
         return Err(format!(
@@ -1013,7 +1016,7 @@ pub(crate) fn alias_backups() -> Result<Vec<std::path::PathBuf>, String> {
             p.file_name()
                 .map(|n| {
                     let n = n.to_string_lossy();
-                    n.starts_with("focusflow_aliases_") && n.ends_with(".json")
+                    n.starts_with(prefix) && n.ends_with(".json")
                 })
                 .unwrap_or(false)
         })
@@ -1051,8 +1054,8 @@ pub(crate) enum PrevAlias {
 }
 
 /// 当前 `bytes` 与该组最新一份快照的比对（列表旧→新，取末尾）。
-pub(crate) fn prev_alias_snapshot(bytes: &[u8]) -> PrevAlias {
-    let files = match alias_backups() {
+pub(crate) fn prev_snapshot(bytes: &[u8], prefix: &str) -> PrevAlias {
+    let files = match snapshot_files(prefix) {
         Ok(f) => f,
         Err(e) => return PrevAlias::Unreadable(format!("备份目录读不出来（{e}）")),
     };
@@ -1082,30 +1085,49 @@ pub(crate) fn prev_alias_snapshot(bytes: &[u8]) -> PrevAlias {
 /// "留一份"（宁可重复，也不丢掉这次改名），但要记一句 warn —— 没有那句，`backup/` 里
 /// 逐字节相同的一串 json 就查不出是哪几轮比不了（见 [`prev_alias_snapshot`]）。
 pub(crate) fn backup_alias_snapshot(timestamp: &str) {
-    let src = crate::device_alias::file_path();
-    let bytes = match std::fs::read(&src) {
+    backup_json_snapshot(
+        &crate::device_alias::file_path(),
+        "focusflow_aliases_",
+        "设备别名",
+        timestamp,
+    );
+}
+
+/// 给 `data/app_categories.json` 留一份快照（F-3）：理由与别名表相同 —— 它是用户一条条
+/// 点出来的归类，库里没有第二份；内容没变不重复留。
+pub(crate) fn backup_categories_snapshot(timestamp: &str) {
+    backup_json_snapshot(
+        &crate::app_categories::file_path(),
+        "focusflow_categories_",
+        "应用归类",
+        timestamp,
+    );
+}
+
+fn backup_json_snapshot(src: &std::path::Path, prefix: &str, label: &str, timestamp: &str) {
+    let bytes = match std::fs::read(src) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
             tracing::error!(
-                "设备别名快照跳过：别名文件此刻读不出来（{}）: {e}",
+                "{label}快照跳过：文件此刻读不出来（{}）: {e}",
                 src.display()
             );
             return;
         }
     };
-    match prev_alias_snapshot(&bytes) {
-        // 结论不变（照样留一份，宁可重复也不丢掉这次改名），修的是"没说"：
+    match prev_snapshot(&bytes, prefix) {
+        // 结论不变（照样留一份，宁可重复也不丢掉这次改动），修的是"没说"：
         // 没有这一句，backup/ 里逐字节相同的一串 json 就查不出是哪几轮比不了。
         PrevAlias::Unreadable(why) => {
-            tracing::warn!("设备别名快照：{why}，这次按「内容变了」处理，可能多留一份相同的快照")
+            tracing::warn!("{label}快照：{why}，这次按「内容变了」处理，可能多留一份相同的快照")
         }
         PrevAlias::Same => return,
         PrevAlias::Absent | PrevAlias::Changed => {}
     }
-    let dst = paths::backup_dir().join(format!("focusflow_aliases_{timestamp}.json"));
+    let dst = paths::backup_dir().join(format!("{prefix}{timestamp}.json"));
     if let Err(e) = std::fs::write(&dst, &bytes) {
-        tracing::error!("设备别名快照写入失败 {}: {e}", dst.display());
+        tracing::error!("{label}快照写入失败 {}: {e}", dst.display());
     }
 }
 
@@ -1115,15 +1137,24 @@ pub(crate) fn backup_alias_snapshot(timestamp: &str) {
 /// 体积按天涨"的库快照；别名快照按内容去重，留最近 N 份就是"最近 N 次改名前的
 /// 样子"，正是找回旧名字要的东西。异常体检冻结轮转时一份都不删，与库同口径。
 pub(crate) fn rotate_alias_backups(keep: usize, freeze: bool) {
+    rotate_json_backups("focusflow_aliases_", "别名", keep, freeze);
+}
+
+/// 应用归类快照的轮转：与别名同口径（按内容去重，留最近 N 份）。
+pub(crate) fn rotate_categories_backups(keep: usize, freeze: bool) {
+    rotate_json_backups("focusflow_categories_", "应用归类", keep, freeze);
+}
+
+fn rotate_json_backups(prefix: &str, label: &str, keep: usize, freeze: bool) {
     if freeze {
         return;
     }
-    let files = match alias_backups() {
+    let files = match snapshot_files(prefix) {
         Ok(f) => f,
         // 轮转的前提是认得出哪几份是旧的；列表读不出来时它什么都删不到，
         // 而这句必须留下 —— 否则 `backup/` 一直涨，日志里却是"每次备份都成功"。
         Err(e) => {
-            tracing::warn!("别名快照轮转跳过：备份目录读不出来（{e}），旧快照一份都没删");
+            tracing::warn!("{label}快照轮转跳过：备份目录读不出来（{e}），旧快照一份都没删");
             return;
         }
     };
@@ -1133,7 +1164,7 @@ pub(crate) fn rotate_alias_backups(keep: usize, freeze: bool) {
     for old in files.iter().take(files.len() - keep) {
         if let Err(e) = remove_backup(old) {
             tracing::warn!(
-                "别名快照轮转：这一份该删的旧快照删不掉（{e}），它会继续占着「最近 N 份」的名额"
+                "{label}快照轮转：这一份该删的旧快照删不掉（{e}），它会继续占着「最近 N 份」的名额"
             );
         }
     }

@@ -1,0 +1,183 @@
+use super::*;
+
+fn setup(name: &str) -> (crate::paths::TestAppDir, std::path::PathBuf) {
+    (crate::paths::test_app_dir(name), file_path())
+}
+
+fn seed(path: &std::path::Path, json: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, json).unwrap();
+}
+
+/// 三类字面量必须与 JSON 文件、屏上标签三处一致（手改文件的人按这里认词）。
+#[test]
+fn the_three_categories_round_trip_through_their_file_words() {
+    for c in Category::ALL {
+        assert_eq!(Category::parse(c.as_str()), Some(c));
+        assert!(!c.label().is_empty());
+    }
+    assert_eq!(Category::parse("PRODUCTIVE"), Some(Category::Productive));
+    assert_eq!(
+        Category::parse("  distracting "),
+        Some(Category::Distracting)
+    );
+    assert_eq!(Category::parse("专注"), None, "文件里只认英文小写词");
+    assert_eq!(Category::parse(""), None);
+}
+
+/// 设置/取消/清空都落到同一个 JSON 文件，且重读能看到。
+#[test]
+fn set_clear_and_clear_all_round_trip() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let (_tmp, path) = setup("appcats_roundtrip");
+    assert!(load().table.is_empty(), "首启没有文件就是空表");
+    assert!(load().note.is_none(), "没有文件不是错误");
+
+    assert_eq!(set("code.exe", Category::Productive).unwrap(), 1);
+    assert_eq!(set("chrome.exe", Category::Distracting).unwrap(), 2);
+    let t = load().table;
+    assert_eq!(t.get("code.exe"), Some(Category::Productive));
+    assert_eq!(t.get("chrome.exe"), Some(Category::Distracting));
+    assert_eq!(t.get("notepad.exe"), None, "没归类就是 None，不许默认中性");
+
+    // 文件里是英文词，直接手改也能读。
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("productive") && text.contains("distracting"),
+        "{text}"
+    );
+
+    assert!(clear_app("code.exe").unwrap());
+    assert_eq!(load().table.get("code.exe"), None);
+    assert!(!clear_app("code.exe").unwrap(), "删不存在的条目不算删到");
+
+    assert_eq!(clear_all().unwrap(), 1);
+    assert!(load().table.is_empty());
+    assert_eq!(clear_all().unwrap(), 0, "已经空了就不再动盘");
+}
+
+/// 一个认不出的归类词只丢那一条：手改文件敲错一个词，不该让其余归类一起消失。
+#[test]
+fn one_unknown_word_does_not_poison_the_whole_file() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let (_tmp, path) = setup("appcats_unknown_word");
+    seed(
+        &path,
+        r#"{"code.exe":"productive","bad.exe":"focus","chat.exe":"distracting"}"#,
+    );
+    let loaded = load();
+    assert!(loaded.note.is_none(), "坏一条不是整份损坏");
+    assert_eq!(loaded.table.len(), 2);
+    assert_eq!(loaded.table.get("code.exe"), Some(Category::Productive));
+    assert_eq!(loaded.table.get("chat.exe"), Some(Category::Distracting));
+    assert_eq!(loaded.table.get("bad.exe"), None);
+}
+
+/// 损坏的文件：原文另存 `.json.bad`、这一轮空表 + 一条可见提示；下一次写入能从空表开始。
+#[test]
+fn a_corrupt_file_is_kept_as_bad_and_reported() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let (_tmp, path) = setup("appcats_corrupt");
+    seed(&path, "{not json at all");
+    let loaded = load();
+    assert!(loaded.table.is_empty());
+    assert!(
+        loaded.note.as_deref().is_some_and(|n| n.contains("损坏")),
+        "损坏必须在屏上说出来: {:?}",
+        loaded.note
+    );
+    let bad = path.with_extension("json.bad");
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{not json at all");
+    // 坏文件之后仍能正常归类（语义与别名表一致）。
+    assert_eq!(set("code.exe", Category::Neutral).unwrap(), 1);
+    assert_eq!(load().table.get("code.exe"), Some(Category::Neutral));
+}
+
+/// 读不出来的文件（这里用"路径是目录"造出来）不许被一次归类写回抹掉。
+#[test]
+fn an_unreadable_file_refuses_the_write() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let (_tmp, path) = setup("appcats_unreadable");
+    std::fs::create_dir_all(&path).unwrap();
+    let loaded = load();
+    assert!(loaded.table.is_empty());
+    assert!(loaded.note.is_some(), "读不出来也要有提示");
+    let err = set("code.exe", Category::Productive).expect_err("读不出时必须拒绝写回");
+    assert!(err.to_string().contains("取消本次改动"), "{err}");
+}
+
+/// 空白应用名直接拒绝：它不可能出现在应用排行里，写进去只会是一条永远匹配不上的脏数据。
+#[test]
+fn blank_app_names_are_refused() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let (_tmp, _path) = setup("appcats_blank");
+    assert!(set("   ", Category::Neutral).is_err());
+    assert!(clear_app("").is_err());
+}
+
+/// 三桶 + 未归类必须正好等于应用总时长；未归类不许折进"中性"。
+#[test]
+fn the_split_adds_up_and_keeps_unclassified_apart() {
+    let mut t = Table::default();
+    t.map.insert("code.exe".into(), Category::Productive);
+    t.map.insert("chrome.exe".into(), Category::Distracting);
+    t.map.insert("slack.exe".into(), Category::Neutral);
+    let apps = vec![
+        ("code.exe".to_string(), 3600),
+        ("chrome.exe".to_string(), 1200),
+        ("slack.exe".to_string(), 600),
+        ("unknown.exe".to_string(), 300),
+        ("zero.exe".to_string(), 0),
+    ];
+    let s = split(&apps, &t, 3);
+    assert_eq!(s.total_secs, 5700, "含未归类");
+    assert_eq!(s.by_category, [3600, 600, 1200]);
+    assert_eq!(s.unclassified, 300);
+    assert!(s.adds_up(), "三类 + 未归类 = 总数");
+    assert_eq!(s.top[0], vec![("code.exe".to_string(), 3600)]);
+    assert_eq!(s.top_unclassified, vec![("unknown.exe".to_string(), 300)]);
+}
+
+/// 同一类里按秒数降序、同秒按名字升序；Top 只留前 N 个。
+#[test]
+fn the_split_sorts_and_truncates_each_bucket() {
+    let mut t = Table::default();
+    for app in ["a.exe", "b.exe", "c.exe"] {
+        t.map.insert(app.into(), Category::Productive);
+    }
+    let apps = vec![
+        ("b.exe".to_string(), 100),
+        ("a.exe".to_string(), 100),
+        ("c.exe".to_string(), 900),
+    ];
+    let s = split(&apps, &t, 2);
+    assert_eq!(
+        s.top[0],
+        vec![("c.exe".to_string(), 900), ("a.exe".to_string(), 100)],
+        "秒数降序、同秒名字升序，且只留两个"
+    );
+    assert_eq!(s.by_category[0], 1100);
+}
+
+/// 一个都没归类：三桶全 0、全部进未归类（分析页据此说"尚未分类"）。
+#[test]
+fn without_any_category_everything_is_unclassified() {
+    let apps = vec![("code.exe".to_string(), 60)];
+    let s = split(&apps, &Table::default(), 5);
+    assert_eq!(s.by_category, [0, 0, 0]);
+    assert_eq!(s.unclassified, 60);
+    assert_eq!(s.total_secs, 60);
+    assert!(s.adds_up());
+}
+
+/// 负数时长按 0 计：坏数据不许让两个桶的合计超过总数。
+#[test]
+fn negative_seconds_do_not_break_the_sum() {
+    let mut t = Table::default();
+    t.map.insert("bad.exe".into(), Category::Productive);
+    let apps = vec![("bad.exe".to_string(), -50), ("x.exe".to_string(), 10)];
+    let s = split(&apps, &t, 3);
+    assert_eq!(s.total_secs, 10);
+    assert_eq!(s.unclassified, 10);
+    assert!(s.adds_up());
+}

@@ -140,9 +140,11 @@ fn the_hover_line_names_the_slot_and_its_share() {
 /// 而屏上没有任何一句话解释为什么。
 #[test]
 fn the_rhythm_is_wired_to_the_sixth_tab_and_reads_the_same_window() {
-    assert_eq!(ATABS.len(), 6);
+    assert_eq!(ATABS.len(), 7, "F-3 在末尾追加了「专注」");
     assert_eq!(ATABS[5], "节奏");
     assert!(atab_tabs()[5].left > atab_tabs()[4].right);
+    assert_eq!(ATABS[6], "专注");
+    assert!(atab_tabs()[6].left > atab_tabs()[5].right);
 
     let data_src = include_str!("../data.rs").replace("\r\n", "\n");
     let cut = data_src.find("#[cfg(test)]").unwrap_or(data_src.len());

@@ -223,6 +223,11 @@ fn copy_data_tree_moves_data_and_backup_but_not_program_files() {
     // 这条断言盯的是搬家只认 `data`/`backup` 两棵子树这个口径 —— 一旦有人把
     // `screenshots_dir()` 挪到 data_home 根下，这里会从 4 变回 3 并且读不到文件。
     write_file(&src.path().join("data/screenshots/snip_a.png"), "png-bytes");
+    // 应用归类（F-3）也是用户数据：随 data/ 整体迁移，不该留在旧目录。
+    write_file(
+        &src.path().join("data/app_categories.json"),
+        "{\"code.exe\":\"productive\"}",
+    );
     write_file(&src.path().join("backup/focusflow_2026.db"), "backup-bytes");
     // 留在程序目录的两样：日志与插件，不该被这次复制带过去
     write_file(&src.path().join("logs/2026-09-27"), "log");
@@ -230,7 +235,7 @@ fn copy_data_tree_moves_data_and_backup_but_not_program_files() {
 
     let s = copy_data_tree(src.path(), dst.path());
     assert!(s.errors.is_empty(), "{:?}", s.errors);
-    assert_eq!(s.copied, 4);
+    assert_eq!(s.copied, 5);
     assert!(s.bytes > 0);
     assert_eq!(
         std::fs::read_to_string(dst.path().join("data/reports/week.md")).unwrap(),
@@ -240,6 +245,11 @@ fn copy_data_tree_moves_data_and_backup_but_not_program_files() {
         std::fs::read_to_string(dst.path().join("data/screenshots/snip_a.png")).unwrap(),
         "png-bytes",
         "截图没被带走：说明 screenshots 不在 data/ 下面，或者搬家漏了新目录"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst.path().join("data/app_categories.json")).unwrap(),
+        "{\"code.exe\":\"productive\"}",
+        "应用归类没被带走：搬家只认 data/ 两棵子树的口径破了"
     );
     assert_eq!(
         std::fs::read_to_string(dst.path().join("backup/focusflow_2026.db")).unwrap(),

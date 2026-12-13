@@ -4,10 +4,10 @@ use crate::data::Snapshot;
 use crate::floating_render::fmt_duration as duration_text;
 use crate::ui::widgets::{rect, share_text, thousands};
 use crate::{
-    device_name_width, device_name_x, draw_vscroll, empty_board_line, left_rows, name_col_width,
-    note_tooltip, period_text, rank_pill_captions, rank_pills, rank_summary_box, rename_button,
-    restore_button, table_footer_text, table_geom, Ctl, ViewState, KIND_CHIP_W, NUM_COL_W, P,
-    R_CARD, R_CONTROL, R_MICRO, SHARE_COL_W, V_KEYS,
+    device_name_width, device_name_x, draw_vscroll, empty_board_line, hit, left_rows,
+    name_col_width, note_tooltip, period_text, rank_pill_captions, rank_pills, rank_summary_box,
+    rename_button, restore_button, table_footer_text, table_geom, CatMenu, Ctl, ViewState,
+    CAT_MENU_ITEMS, KIND_CHIP_W, NUM_COL_W, P, R_CARD, R_CONTROL, R_MICRO, SHARE_COL_W, V_KEYS,
 };
 use focusflow_core::db::queries;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -348,10 +348,24 @@ pub(crate) fn draw_table(
                 let share = share_text(*secs, snap.app_total);
                 // 应用名是库里原样存的，长度没有上限；这一格不夹就会一路画进右边的时长列
                 // （设备详情那一列已经这么夹了，看板卡片也是）。
-                let cell = rect(g.x_name, y + 3.0, name_col_width(&g), 18.0);
-                let clipped = p.clip(app, &p.fmt.table_name, name_col_width(&g));
+                // 归了类的行在名字右边挂一个小标签（2 个汉字）；没归类的不留空位 ——
+                // "没归类"是正常状态，不是少画了一块。
+                let cat = snap.app_cats.get(app);
+                let tag_w = if cat.is_some() { 30.0 } else { 0.0 };
+                let name_w = (name_col_width(&g) - tag_w).max(40.0);
+                let cell = rect(g.x_name, y + 3.0, name_w, 18.0);
+                let clipped = p.clip(app, &p.fmt.table_name, name_w);
                 note_tooltip(tip, vs, cell, app, clipped != app.as_str());
                 p.text(&clipped, cell, &p.fmt.table_name, &p.br.fg);
+                if let Some(cat) = cat {
+                    let tag = rect(g.x_name + name_col_width(&g) - tag_w, y + 4.0, tag_w, 18.0);
+                    let color = match cat {
+                        focusflow_core::app_categories::Category::Productive => &p.br.accent,
+                        focusflow_core::app_categories::Category::Neutral => &p.br.muted,
+                        focusflow_core::app_categories::Category::Distracting => &p.br.danger,
+                    };
+                    p.text(cat.label(), tag, &p.fmt.caption_right, color);
+                }
                 p.text(
                     &duration_text(*secs),
                     rect(g.x_count_right - NUM_COL_W, y + 4.0, NUM_COL_W, 18.0),
@@ -444,4 +458,34 @@ pub(crate) fn draw_table(
         &p.fmt.caption,
         &p.br.muted,
     );
+}
+
+/// 归类菜单的几何（菜单矩形 + 每一项）：画与命中读同一份。
+pub(crate) fn cat_menu_geom(menu: &CatMenu, w: f32, h: f32) -> (D2D_RECT_F, Vec<D2D_RECT_F>) {
+    let (m, items, _) =
+        crate::plugin_view::select_menu_geom(menu.anchor, CAT_MENU_ITEMS.len(), 0, w, h);
+    (m, items)
+}
+
+/// 指针压着菜单里哪一项（`None` = 点在菜单外）。
+pub(crate) fn cat_menu_item_at(menu: &CatMenu, w: f32, h: f32, x: f32, y: f32) -> Option<usize> {
+    let (_, items) = cat_menu_geom(menu, w, h);
+    items.iter().position(|r| hit(*r, x, y))
+}
+
+/// 画在正文最上层：归类菜单（F-3）。与插件下拉同一套观感（overlay_card + 悬停底色）。
+pub(crate) fn draw_cat_menu(p: &P<'_>, w: f32, h: f32, menu: &CatMenu) {
+    let (m, items) = cat_menu_geom(menu, w, h);
+    p.overlay_card(m, R_CONTROL);
+    for (i, ir) in items.iter().enumerate() {
+        if menu.hover == Some(i) {
+            p.fill(*ir, &p.br.accent_soft);
+        }
+        p.text(
+            CAT_MENU_ITEMS[i],
+            rect(ir.left + 8.0, ir.top + 3.0, ir.right - ir.left - 16.0, 18.0),
+            &p.fmt.caption,
+            &p.br.fg,
+        );
+    }
 }

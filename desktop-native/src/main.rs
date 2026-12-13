@@ -496,7 +496,23 @@ pub(crate) enum Ctl {
 /// 症状是改了设置项之后那一行还显示旧值。
 type SettingsItemsCache = ((String, usize, Arc<Snapshot>), Vec<SItem>);
 
+/// 应用行右键那一张小菜单（F-3）：锚点是那一行，选项固定四项。
+///
+/// 走的是与插件下拉同一套几何（`select_menu_geom`，画与命中读同一份），
+/// 只是选项不来自插件、且多一项"取消归类"。开着时这一层是模态：点别处只关菜单。
+pub(crate) struct CatMenu {
+    pub app: String,
+    pub anchor: D2D_RECT_F,
+    pub hover: Option<usize>,
+}
+
+pub(crate) const CAT_MENU_ITEMS: [&str; 4] = ["专注", "中性", "分心", "取消归类"];
+
 struct App {
+    /// 应用行右键打开的归类菜单（F-3）；`Some` = 菜单开着，这一层是模态。
+    cat_menu: Option<CatMenu>,
+    /// "清空应用归类"已经点过一次、正在等第二次确认（防误点把全部归类抹掉）。
+    cats_clear_armed: bool,
     d2d: ID2D1Factory,
     /// 只为持有生命周期：文本格式对象各自持有自己的引用，但工厂得活着。
     #[allow(dead_code)]
@@ -1351,6 +1367,9 @@ mod table_band_tests;
 #[path = "tests/plugin_view_title_tests.rs"]
 mod plugin_view_title_tests;
 
+#[cfg(test)]
+#[path = "tests/cat_menu_tests.rs"]
+mod cat_menu_tests;
 /// 空下拉：一块空白小卡在屏上与「点坏了」分不开，要写一句话。
 #[cfg(test)]
 #[path = "tests/select_menu_tests.rs"]

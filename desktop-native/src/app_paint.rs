@@ -424,6 +424,8 @@ impl App {
                 plugin_uninstall: None,
                 cleanup_confirm: false,
                 shot_cleanup: None,
+                cat_menu: None,
+                cats_clear_armed: false,
                 restore_confirm: None,
                 plugin_panel_was: None,
                 pv_scroll: 0,
@@ -750,6 +752,7 @@ impl App {
                 self.pv_modal.as_deref(),
                 &self.plugin_sel,
                 &mut tip,
+                self.cat_menu.as_ref(),
             );
             self.tooltip_text = tip.map(|(text, _)| text);
             self.pv_scroll = pv_scroll;

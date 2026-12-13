@@ -297,6 +297,8 @@ pub(crate) fn draw_screen(
     plugin_sel: &HashMap<String, Vec<String>>,
     // 画的时候顺手记下"指针压着哪个被截断的格子"：提示框与右键复制同源。
     tip: &mut Option<(String, D2D_RECT_F)>,
+    // 应用归类菜单（F-3）：开着时压在正文上，点哪一项由点击分发读同一份几何。
+    cat_menu: Option<&CatMenu>,
 ) {
     let m = 16.0;
 
@@ -530,6 +532,9 @@ pub(crate) fn draw_screen(
     if let Some(plan) = restore_confirm {
         draw_restore_prompt(p, w, h, plan);
     }
+    if let Some(menu) = cat_menu {
+        draw_cat_menu(p, w, h, menu);
+    }
 
     // 模态最后画：它压在所有东西上面。三页各自一份画法，位移与遮罩共用。
     if let Some(d) = detail {
@@ -608,15 +613,15 @@ pub(crate) fn nav_step(view: usize, dir: isize, show_board: bool) -> usize {
     views[(at + dir).rem_euclid(views.len() as isize) as usize]
 }
 
-/// 活跃分析页的子页签（趋势 / 小时 / 星期 / 热力 / 日历 / 节奏）。
+/// 活跃分析页的子页签（趋势 / 小时 / 星期 / 热力 / 日历 / 节奏 / 专注）。
 ///
 /// 「日历」数的是**近一年**、不跟随顶部周期（其余五张图都跟）：这一条由它自己标题
 /// 右边那半句说清，不靠用户猜。「节奏」是 7×24 的星期×小时网格：小时/星期两张图
 /// 各自把另一维加总掉了，只有这一张看得出「周三 10 点」这种具体时段。
-pub(crate) const ATABS: [&str; 6] = ["趋势", "小时", "星期", "热力", "日历", "节奏"];
+pub(crate) const ATABS: [&str; 7] = ["趋势", "小时", "星期", "热力", "日历", "节奏", "专注"];
 
-pub(crate) fn atab_tabs() -> [D2D_RECT_F; 6] {
-    let mut out = [rect(0.0, 0.0, 0.0, 0.0); 6];
+pub(crate) fn atab_tabs() -> [D2D_RECT_F; 7] {
+    let mut out = [rect(0.0, 0.0, 0.0, 0.0); 7];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = rect(16.0 + i as f32 * 68.0, 258.0, 64.0, 24.0);
     }

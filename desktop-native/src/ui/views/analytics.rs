@@ -1,4 +1,4 @@
-//! 分析页视图：周期药丸下的六档（趋势 / 小时 / 星期 / 热力 / 日历 / 节奏）分发
+//! 分析页视图：周期药丸下的七档（趋势 / 小时 / 星期 / 热力 / 日历 / 节奏 / 专注）分发
 //! 与各张图的绘制（O1.1 从 main.rs 拆出，纯搬家不改逻辑）。
 use crate::data::{self, Snapshot};
 use crate::ui::theme::with_alpha;
@@ -65,6 +65,10 @@ pub(crate) fn draw_analytics(p: &P<'_>, w: f32, h: f32, snap: &Snapshot, vs: Vie
         }
         4 => {
             draw_calendar(p, card, snap, vs.chart_hover);
+        }
+        // 「专注」是 F-3 的 V1：只回答当前周期三类怎么分（不画按天趋势）。
+        6 => {
+            draw_categories(p, card, snap);
         }
         _ => {
             draw_rhythm(p, card, snap, vs.chart_hover);
@@ -1177,5 +1181,167 @@ fn draw_month_bars(p: &P<'_>, r: D2D_RECT_F, buckets: &[(String, i64)]) {
             &p.fmt.center_small,
             &p.br.muted,
         );
+    }
+}
+
+/// 「专注」页：当前周期三类占比 + 未归类 + 每类 Top（F-3 V1）。
+///
+/// 三条口径写在这里：① 三类与未归类**相加必须等于应用总时长**（core `Split::adds_up`）；
+/// ② 一个都没归类时说"尚未分类"，绝不印成三个 0%（那看起来像"你不专注"，实际是"没归过类"）；
+/// ③ 归类文件损坏/读不出来时把那句话印在标题下面 —— 与"没归类"分开。
+fn draw_categories(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
+    use crate::floating_render::fmt_duration;
+    use focusflow_core::app_categories::Category;
+
+    p.card(r, R_CARD);
+    let pad = 16.0;
+    let inner_w = (r.right - r.left) - pad * 2.0;
+    p.text(
+        "专注分布",
+        rect(r.left + pad, r.top + 14.0, 160.0, 20.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    p.text(
+        &p.clip(
+            &format!(
+                "按{} · 已归类 {} 个应用",
+                data::window_text(snap.period),
+                snap.app_cats.len()
+            ),
+            &p.fmt.caption,
+            260.0,
+        ),
+        rect(r.right - pad - 260.0, r.top + 16.0, 260.0, 18.0),
+        &p.fmt.caption_right,
+        &p.br.muted,
+    );
+
+    let mut note_y = r.top + 36.0;
+    if let Some(note) = &snap.app_cats_note {
+        p.text(
+            &p.clip(note, &p.fmt.caption, inner_w),
+            rect(r.left + pad, note_y, inner_w, 16.0),
+            &p.fmt.caption,
+            &p.br.danger,
+        );
+        note_y += 18.0;
+    }
+    if snap.app_unreadable {
+        p.text(
+            "应用时长没读全：下面的占比只按这一轮读到的那部分算",
+            rect(r.left + pad, note_y, inner_w, 16.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+        note_y += 18.0;
+    }
+
+    let split = snap.category_split();
+    if split.total_secs <= 0 {
+        p.text(
+            "这一周期还没有应用时长",
+            rect(r.left + pad, r.top + 72.0, inner_w, 20.0),
+            &p.fmt.body,
+            &p.br.muted,
+        );
+        return;
+    }
+
+    let any_classified = split.by_category.iter().any(|s| *s > 0);
+    if !any_classified {
+        p.text(
+            "尚未分类：在「排行 → 应用」里右键一行即可归类",
+            rect(r.left + pad, r.top + 72.0, inner_w, 20.0),
+            &p.fmt.body,
+            &p.br.fg,
+        );
+        p.text(
+            &format!(
+                "当前 {} 全部记为「未归类」，不计入任何一类",
+                fmt_duration(split.total_secs)
+            ),
+            rect(r.left + pad, r.top + 96.0, inner_w, 18.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+    }
+
+    // 四行：三类 + 未归类。每行 = 标签 / 横条 / 时长与占比。
+    let row_h = 44.0;
+    let mut y = (note_y + 10.0).max(r.top + 64.0);
+    let bar_x = r.left + pad + 52.0;
+    let value_w = 120.0;
+    let bar_w = (inner_w - 52.0 - value_w).max(60.0);
+    let rows = [
+        (
+            Category::Productive.label(),
+            split.by_category[0],
+            &p.br.accent,
+        ),
+        (Category::Neutral.label(), split.by_category[1], &p.br.muted),
+        (
+            Category::Distracting.label(),
+            split.by_category[2],
+            &p.br.danger,
+        ),
+        ("未归类", split.unclassified, &p.br.border),
+    ];
+    for (label, secs, color) in rows {
+        p.text(
+            label,
+            rect(r.left + pad, y + 2.0, 44.0, 18.0),
+            &p.fmt.caption,
+            &p.br.fg,
+        );
+        let track = rect(bar_x, y + 7.0, bar_w, 10.0);
+        p.round(track, R_MICRO, &p.br.header, None);
+        let ratio = (secs as f32 / split.total_secs as f32).clamp(0.0, 1.0);
+        if ratio > 0.0 {
+            p.round(
+                rect(bar_x, y + 7.0, (bar_w * ratio).max(2.0), 10.0),
+                R_MICRO,
+                color,
+                None,
+            );
+        }
+        p.text(
+            &format!(
+                "{}  {}",
+                fmt_duration(secs),
+                share_text(secs, split.total_secs)
+            ),
+            rect(r.left + pad + inner_w - value_w, y + 2.0, value_w, 18.0),
+            &p.fmt.caption_right,
+            &p.br.fg,
+        );
+        y += row_h;
+    }
+
+    // 每类 Top：只列这一周期里真的占时间的应用，最多三个；放不下就不画（不叠字）。
+    let mut tip_y = y + 6.0;
+    let buckets = [
+        (Category::Productive.label(), &split.top[0]),
+        (Category::Neutral.label(), &split.top[1]),
+        (Category::Distracting.label(), &split.top[2]),
+        ("未归类", &split.top_unclassified),
+    ];
+    for (label, apps) in buckets {
+        if apps.is_empty() || tip_y > r.bottom - 24.0 {
+            continue;
+        }
+        let names = apps
+            .iter()
+            .map(|(a, s)| format!("{a} {}", fmt_duration(*s)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let text = format!("{label} Top：{names}");
+        p.text(
+            &p.clip(&text, &p.fmt.caption, inner_w),
+            rect(r.left + pad, tip_y, inner_w, 16.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+        tip_y += 19.0;
     }
 }

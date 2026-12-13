@@ -933,6 +933,13 @@ pub(crate) unsafe extern "system" fn wndproc(
         WM_RBUTTONDOWN => {
             // 右键压在"被截断的那一格"上 = 复制它的全文（提示框里看到什么就复制什么）。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
+                // 应用排行上先问归类菜单：压在行上就开菜单，不落到下面那条复制路上。
+                let s = app.scale(hwnd);
+                let x = (l.0 & 0xFFFF) as u16 as i16 as f32 / s;
+                let y = ((l.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / s;
+                if app.open_cat_menu(hwnd, x, y) {
+                    return LRESULT(0);
+                }
                 if let Some(text) = app.tooltip_text.clone() {
                     match copy_text_to_clipboard(hwnd, &text) {
                         Ok(()) => app.status = Some(format!("已复制：{text}")),
@@ -1230,6 +1237,18 @@ pub(crate) unsafe extern "system" fn wndproc(
         // 录入态要接住 Alt 组合：带 Alt 的那一击系统发的是 `WM_SYSKEYDOWN`，
         // 只接 `WM_KEYDOWN` 的话"ctrl+alt+f1"永远录不出来（而且 Alt 还会顺手叫出菜单）。
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            // 归类菜单开着 = 模态：只认 Esc（关菜单），其余键一律吞掉。
+            if let Some(app) = unsafe { app_ptr(hwnd) } {
+                if app.cat_menu.is_some() {
+                    if w.0 == 0x1B {
+                        app.cat_menu = None;
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
             let handled = unsafe {
                 match app_ptr(hwnd) {
                     Some(app) => app.capture_key(hwnd, w.0),

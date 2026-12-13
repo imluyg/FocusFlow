@@ -993,7 +993,11 @@ fn an_unreadable_previous_snapshot_says_why_it_wrote_another_one() {
 
     crate::device_alias::set("HID#VID_24AE&PID_1464&MI_00", "新鼠标").unwrap();
     backup_alias_snapshot("20260928_100000000");
-    assert_eq!(alias_backups().unwrap().len(), 1, "第一次改名该留一份");
+    assert_eq!(
+        snapshot_files("focusflow_aliases_").unwrap().len(),
+        1,
+        "第一次改名该留一份"
+    );
 
     // 把"最新那一份"变成一个同名目录：列表照样认得出它（过滤器只看文件名），
     // 而 read() 必然失败 —— 正是"看得见、读不动"那种状态。文件名比已有那份大，
@@ -1002,7 +1006,10 @@ fn an_unreadable_previous_snapshot_says_why_it_wrote_another_one() {
     std::fs::create_dir_all(&fake).unwrap();
     let bytes = std::fs::read(crate::device_alias::file_path()).unwrap();
     assert!(
-        matches!(prev_alias_snapshot(&bytes), PrevAlias::Unreadable(_)),
+        matches!(
+            prev_snapshot(&bytes, "focusflow_aliases_"),
+            PrevAlias::Unreadable(_)
+        ),
         "上一份读不出来时不该折成 Absent / Changed"
     );
 
@@ -1069,7 +1076,10 @@ fn a_backup_dir_that_cannot_be_listed_says_it_skipped_the_rotation() {
         "年度库那套轮转同一条判据，不能只修别名半边: {logs:?}"
     );
     assert!(
-        matches!(prev_alias_snapshot(b"x"), PrevAlias::Unreadable(_)),
+        matches!(
+            prev_snapshot(b"x", "focusflow_aliases_"),
+            PrevAlias::Unreadable(_)
+        ),
         "快照比对也要把'列表读不出来'从'一份都没有'里分出去"
     );
 }
@@ -1089,21 +1099,29 @@ fn alias_snapshot_only_when_content_changed() {
     backup_alias_snapshot("20260928_100000000");
     backup_alias_snapshot("20260928_100001000");
     assert_eq!(
-        alias_backups().unwrap().len(),
+        snapshot_files("focusflow_aliases_").unwrap().len(),
         1,
         "内容没变不该再留一份（改名是低频动作，备份每次退出都跑）"
     );
 
     crate::device_alias::set("HID#VID_24AE&PID_1464&MI_01", "旧键盘").unwrap();
     backup_alias_snapshot("20260928_100002000");
-    assert_eq!(alias_backups().unwrap().len(), 2, "改过名就该多一份");
+    assert_eq!(
+        snapshot_files("focusflow_aliases_").unwrap().len(),
+        2,
+        "改过名就该多一份"
+    );
 
     // 冻结轮转（异常体检）时不得删任何东西，与 .db 同口径
     rotate_alias_backups(1, true);
-    assert_eq!(alias_backups().unwrap().len(), 2, "冻结时一份都不许删");
+    assert_eq!(
+        snapshot_files("focusflow_aliases_").unwrap().len(),
+        2,
+        "冻结时一份都不许删"
+    );
 
     rotate_alias_backups(1, false);
-    let left = alias_backups().unwrap();
+    let left = snapshot_files("focusflow_aliases_").unwrap();
     assert_eq!(left.len(), 1);
     assert!(
         left[0]
@@ -1117,6 +1135,44 @@ fn alias_snapshot_only_when_content_changed() {
     crate::device_alias::invalidate_cache();
 }
 
+/// 应用归类快照与别名同一条纪律：内容变了才留，冻结时一份不删，轮转只留最近 N 份。
+#[test]
+fn category_snapshot_only_when_content_changed() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("cat_snap");
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+    let count = || {
+        std::fs::read_dir(paths::backup_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("focusflow_categories_")
+            })
+            .count()
+    };
+
+    // 没有归类文件：不留、也不报错（从没归过类的人不该每次备份多一个空 json）。
+    backup_categories_snapshot("20261213_095900000");
+    assert_eq!(count(), 0, "文件不存在时不许留快照");
+
+    use crate::app_categories::{set, Category};
+    set("code.exe", Category::Productive).unwrap();
+    backup_categories_snapshot("20261213_100000000");
+    backup_categories_snapshot("20261213_100001000");
+    assert_eq!(count(), 1, "内容没变不该再留一份");
+
+    set("chrome.exe", Category::Distracting).unwrap();
+    backup_categories_snapshot("20261213_100002000");
+    assert_eq!(count(), 2, "改过归类就该多一份");
+
+    rotate_categories_backups(1, true);
+    assert_eq!(count(), 2, "冻结时一份都不许删");
+    rotate_categories_backups(1, false);
+    assert_eq!(count(), 1, "轮转只留最近一份");
+}
+
 /// 从没改过名（别名文件不存在）：这一步整个跳过，不留文件也不许把备份判成失败。
 #[test]
 fn missing_alias_file_leaves_no_snapshot() {
@@ -1128,7 +1184,7 @@ fn missing_alias_file_leaves_no_snapshot() {
     let out = backup_database(5);
     assert!(matches!(out, BackupOutcome::NothingToDo), "{out:?}");
     assert_eq!(
-        alias_backups().unwrap().len(),
+        snapshot_files("focusflow_aliases_").unwrap().len(),
         0,
         "没有别名文件就不该凭空造一份"
     );
@@ -1151,7 +1207,7 @@ fn alias_snapshot_lands_even_with_no_databases() {
         matches!(out, BackupOutcome::NothingToDo),
         "别名不该改变库的备份结论: {out:?}"
     );
-    let snaps = alias_backups().unwrap();
+    let snaps = snapshot_files("focusflow_aliases_").unwrap();
     assert_eq!(snaps.len(), 1);
     let body = std::fs::read_to_string(&snaps[0]).unwrap();
     assert!(body.contains("手柄"), "快照内容就是别名表本身: {body}");

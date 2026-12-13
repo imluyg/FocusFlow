@@ -371,7 +371,8 @@ fn four_more_fixed_width_cells_clip_their_own_text() {
             ("&p.fmt.text12,note_w)", 16),
             // 键名/应用名是库里的原文，长度没有上限：与设备名同一把夹取尺子
             (
-                "letcell=rect(g.x_name,y+3.0,name_col_width(&g),18.0);letclipped=p.clip(app,&p.fmt.table_name,name_col_width(&g));",
+                // F-3：归了类的行右边要留 30px 标签位，名字与夹取**共用同一个 name_w**。
+                "letcell=rect(g.x_name,y+3.0,name_w,18.0);letclipped=p.clip(app,&p.fmt.table_name,name_w);",
                 1,
             ),
             (
