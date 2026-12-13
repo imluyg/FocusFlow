@@ -159,6 +159,32 @@ pub(crate) fn category_rows_top(any_classified: bool, note_y: f32, card_top: f32
     }
 }
 
+/// 四条占比之和必须正好是 100.0：逐行四舍五入会给出 13.4 + 26.2 + 60.5 = 100.1，
+/// 屏上看起来像算错了（时长本身是对的，错的是四个独立取整）。
+///
+/// 做法：先各自取到一位小数，再把差出来的 0.1 补给最大的那一桶 —— 最大桶的基数大，
+/// 0.1 与它的真实占比差不超过 0.05 个百分点；`adds_up()` 钉的是时长，这里钉的是显示。
+pub(crate) fn category_shares(parts: [i64; 4], total: i64) -> [f64; 4] {
+    if total <= 0 {
+        return [0.0; 4];
+    }
+    let mut out = [0.0f64; 4];
+    for (i, part) in parts.iter().enumerate() {
+        out[i] = (*part as f64 / total as f64 * 1000.0).round() / 10.0;
+    }
+    let diff = ((100.0 - out.iter().sum::<f64>()) * 10.0).round() / 10.0;
+    if diff.abs() >= 0.05 {
+        let biggest = parts
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| **v)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        out[biggest] = ((out[biggest] + diff) * 10.0).round() / 10.0;
+    }
+    out
+}
+
 pub(crate) fn draw_heat(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
     p.card(r, R_CARD);
     p.text(
@@ -1300,7 +1326,16 @@ fn draw_categories(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
         ),
         ("未归类", split.unclassified, &p.br.border),
     ];
-    for (label, secs, color) in rows {
+    let shares = category_shares(
+        [
+            split.by_category[0],
+            split.by_category[1],
+            split.by_category[2],
+            split.unclassified,
+        ],
+        split.total_secs,
+    );
+    for (i, (label, secs, color)) in rows.into_iter().enumerate() {
         p.text(
             label,
             rect(r.left + pad, y + 2.0, 44.0, 18.0),
@@ -1319,11 +1354,7 @@ fn draw_categories(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
             );
         }
         p.text(
-            &format!(
-                "{}  {}",
-                fmt_duration(secs),
-                share_text(secs, split.total_secs)
-            ),
+            &format!("{}  {:.1}%", fmt_duration(secs), shares[i]),
             rect(r.left + pad + inner_w - value_w, y + 2.0, value_w, 18.0),
             &p.fmt.caption_right,
             &p.br.fg,
