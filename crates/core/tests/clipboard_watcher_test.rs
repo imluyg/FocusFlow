@@ -29,12 +29,29 @@ fn watcher_captures_external_text_and_skips_own_writes() {
 
     // 真正的外部写入：另起一个进程（clip.exe）设剪贴板。所有者不是我们自己的窗口，
     // 正好绕开"自身写入"那三道闸。
-    let out = std::process::Command::new("cmd")
-        .arg("/C")
-        .arg("echo external-marker-42| clip")
-        .output()
-        .expect("clip.exe 应能起来");
-    assert!(out.status.success(), "clip.exe 退出码不为 0: {out:?}");
+    //
+    // 剪贴板会被两边抢（我们的监听线程每次变化都会短暂占用；用户真机上还开着正式版，
+    // 它也会在同一个变化上开一次）：fixture 失败必须重试，否则"没放上去"会被读成
+    // "监控漏收"（与下面文件/图片那两条 Set-Clipboard 同一个理由，2026-12-13 实测）。
+    let mut last = None;
+    let mut placed = false;
+    for _ in 0..20 {
+        let out = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("echo external-marker-42| clip")
+            .output()
+            .expect("clip.exe 应能起来");
+        if out.status.success() {
+            placed = true;
+            break;
+        }
+        last = Some(out);
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        placed,
+        "clip.exe 重试 20 次都失败（夹具没把内容放上剪贴板）: {last:?}"
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut got = None;
     while Instant::now() < deadline {
