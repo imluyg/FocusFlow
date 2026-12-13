@@ -244,8 +244,8 @@ fn defaults_and_overrides() {
 /// 那份快照），退出前的强制 save 就把那一行还原了，一行日志都没有 ——
 /// `app_stats.rs`/`stats.rs` 注释里"改文件立刻生效"因此从来没成立过。
 /// （`[app_stats] exclude`、`[device_stats] enabled` 这几个从前也在名单里，现在设置页能改了；
-/// `[rest] *` 则整个不进这份名单了——那六行零读点，按 `DEPRECATED_CONFIG` 清掉，
-/// 见下面那条「废弃键不采纳」的用例。这条用例保护的仍然是"任何手改的行都不许被盖掉"。）
+/// `[rest] *` 的老五格按 `DEPRECATED_CONFIG` 清掉，但 `enabled` / `after_minutes` /
+/// `break_gap_minutes` 是正式键，手改仍会被采纳。这条用例保护的仍然是"任何手改的行都不许被盖掉"。）
 #[test]
 fn an_external_edit_survives_the_next_save() {
     let _lock = crate::paths::test_app_dir_lock();
@@ -638,31 +638,32 @@ fn a_deprecated_key_on_disk_is_not_adopted() {
     );
 }
 
-/// 整节都进废弃名单时，老文件里那一段要**连节头一起**消失。
+/// `[rest]` 重建为三键后：老五格清掉，`enabled` 与两个新键留下，别的节不许被牵连。
 ///
-/// 这条是「`[rest]` 那六格删掉之后不再在盘上继续假装成一个开关」的验收：只清键会留下
-/// 一句光秃秃的 `[rest]`，而用户照着节名去设置页找那六格就找不到 —— 唯一出口是
-/// `flush_section` 那句"节头之外还有内容才保留整节"。
-/// 别的节不许被牵连（同一份文件里 `[gui]` 那行必须还在）。
+/// 这条守的是两件事同时成立：① 老文件里那五个没人读的键不会继续假装成开关；
+/// ② 新三键所在的节**不能**被 `flush_section` 当成"整节废弃"收掉 —— 那正是只改
+/// `DEPRECATED_CONFIG` 一半（把整节的键都列进去）时最容易犯的错。
 #[test]
-fn a_whole_deprecated_section_leaves_the_file_with_its_header() {
+fn the_rest_section_keeps_only_the_three_live_keys() {
     let _lock = crate::paths::test_app_dir_lock();
     let app = crate::paths::test_app_dir("cfg_rest_section_pruned");
     let path = app.path().join("config.ini");
     std::fs::write(
         &path,
-        "[rest]\nenabled = false\nwindow_minutes = 5\nkey_threshold = 20\ncooldown_minutes = 1\nrest_seconds = 30\ncheck_interval = 5\n[gui]\ntheme = dark\n",
+        "[rest]\nenabled = true\nwindow_minutes = 5\nkey_threshold = 20\ncooldown_minutes = 1\nrest_seconds = 30\ncheck_interval = 5\n[gui]\ntheme = dark\n",
     )
     .unwrap();
     let cfg = FocusFlowConfig::load(&path).unwrap();
     cfg.save().unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(cfg.get("gui", "theme"), "dark", "别的节不许被牵连");
+    assert_eq!(cfg.get("rest", "enabled"), "true", "老开关要继续沿用");
+    assert_eq!(cfg.get("rest", "after_minutes"), "50", "新键要有默认值");
+    assert_eq!(cfg.get("rest", "break_gap_minutes"), "5");
     assert!(
-        !parse_ini(&text).contains_key("rest"),
-        "「rest」这一节读回来还在内存里: {text}"
+        text.contains("[rest]"),
+        "三键所在的节头不许被整块收掉: {text}"
     );
-    assert!(!text.contains("[rest]"), "节头留下了: {text}");
     for key in [
         "window_minutes",
         "key_threshold",
@@ -670,8 +671,10 @@ fn a_whole_deprecated_section_leaves_the_file_with_its_header() {
         "rest_seconds",
         "check_interval",
     ] {
-        assert!(!text.contains(key), "这一行没被清掉: {key} 在\n{text}");
+        assert!(!text.contains(key), "老键没被清掉: {key} 在\n{text}");
     }
+    assert!(text.contains("after_minutes = 50"), "新键没落盘: {text}");
+    assert!(text.contains("break_gap_minutes = 5"), "新键没落盘: {text}");
 }
 
 #[test]

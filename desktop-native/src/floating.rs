@@ -1725,15 +1725,25 @@ mod text_path_ab_tests {
         vec![
             (
                 "nums",
-                fr::build_content(m, 12345, false, 3 * 3600 + 30 * 60, false, true, false, 41),
+                fr::build_content(
+                    m,
+                    12345,
+                    false,
+                    3 * 3600 + 30 * 60,
+                    false,
+                    true,
+                    false,
+                    41,
+                    None,
+                ),
             ),
             (
                 "paused",
-                fr::build_content(m, 7, false, 95, false, true, true, 0),
+                fr::build_content(m, 7, false, 95, false, true, true, 0, None),
             ),
             (
                 "dash",
-                fr::build_content(m, 7, false, 95, false, false, false, 0),
+                fr::build_content(m, 7, false, 95, false, false, false, 0, None),
             ),
         ]
     }

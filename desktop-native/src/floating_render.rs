@@ -136,7 +136,8 @@ pub struct PillContent {
 
 /// 拼出卡片内容。
 ///
-/// 与旧 WebView 版同一口径（`floating.html`）：**活跃 / 时长（可选） / 速度**。
+/// 与旧 WebView 版同一口径（`floating.html`）：**活跃 / 时长（可选） / 速度**；
+/// 久坐提醒到点时在最后加一行短句（`rest_minutes`，如「久坐 50 分」）。
 /// 采集没开时速度画「—」、暂停时画「暂停」，这一格永远在 —— 行数变了卡片会跳高。
 /// 旧版在原生端刚接上时没有采集进程，才用「目标」顶了这一格；现在 `collect::cpm()`
 /// 有了，目标回到主窗口，卡片恢复"打字速度"这件事。
@@ -150,6 +151,7 @@ pub fn build_content(
     collector_on: bool,
     paused: bool,
     cpm: i64,
+    rest_minutes: Option<i64>,
 ) -> PillContent {
     // 读不出来与"今天确实没有前台时长"是两件事：前者会是一条读失败的下界，
     // 后者才是 0s。卡片没有展开详情的地方，所以只在这一格里念「读不出」。
@@ -208,6 +210,17 @@ pub fn build_content(
         accent,
         suffix,
     });
+    // 久坐那一行只在这个进程真的坐够了才存在：卡片高度跟着 `rows.len()` 走，
+    // 所以「多一行」不需要另写一套版面。文案保持 ≤8 个汉字（旧版 20 字横带两种
+    // 渲染器都读不全，那正是它被删掉的原因）。
+    if let Some(minutes) = rest_minutes {
+        rows.push(Row {
+            label: "久坐",
+            value: format!("{} 分", minutes.clamp(1, 999)),
+            accent: true,
+            suffix: "",
+        });
+    }
     PillContent { rows }
 }
 
@@ -536,7 +549,17 @@ mod tests {
     /// 只有 both 才三行。最后一格恒为「速度」。
     #[test]
     fn metric_decides_which_rows_exist_and_speed_is_always_last() {
-        let t = build_content(Metric::Times, 1234, false, 3700, false, true, false, 45);
+        let t = build_content(
+            Metric::Times,
+            1234,
+            false,
+            3700,
+            false,
+            true,
+            false,
+            45,
+            None,
+        );
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.rows[0].value, "1,234");
         assert_eq!(t.rows[1].label, "速度");
@@ -544,28 +567,89 @@ mod tests {
         assert_eq!(t.rows[1].suffix, "/分");
         assert!(t.rows[1].accent);
 
-        let d = build_content(Metric::Duration, 1234, false, 3700, false, true, false, 45);
+        let d = build_content(
+            Metric::Duration,
+            1234,
+            false,
+            3700,
+            false,
+            true,
+            false,
+            45,
+            None,
+        );
         assert_eq!(d.rows.len(), 2);
         assert_eq!(d.rows[0].value, "1h 1m");
         assert_eq!(d.rows[0].label, "时长", "装的是时长就写时长，别再叫活跃");
         assert_eq!(d.rows[1].label, "速度");
 
-        let b = build_content(Metric::Both, 1234, false, 3700, false, true, false, 45);
+        let b = build_content(
+            Metric::Both,
+            1234,
+            false,
+            3700,
+            false,
+            true,
+            false,
+            45,
+            None,
+        );
         assert_eq!(b.rows.len(), 3);
         assert_eq!(b.rows[1].label, "时长");
         assert_eq!(b.rows[2].label, "速度");
     }
 
+    /// 久坐那一行只在真的到点时出现；多一行之后卡片自己按 `rows.len()` 长高（版面同一套）。
+    ///
+    /// 文案上限是旧版被删的直接原因：20 个汉字在两种渲染器里都读不全。这里钉"≤8 个汉字"
+    /// 与三位数夹取 —— 卡片只有 104px 宽，四位数会把值挤到卡外（NO_WRAP + CLIP，没有省略号）。
+    #[test]
+    fn the_rest_row_only_exists_when_the_reminder_fires() {
+        let base = build_content(Metric::Times, 1, false, 0, false, true, false, 0, None);
+        assert_eq!(base.rows.len(), 2, "没到点不许常驻一行");
+
+        let sitting = build_content(Metric::Times, 1, false, 0, false, true, false, 0, Some(50));
+        assert_eq!(sitting.rows.len(), 3, "到点后多一行，卡片跟着长高");
+        let row = sitting.rows.last().unwrap();
+        assert_eq!(row.label, "久坐");
+        assert_eq!(row.value, "50 分");
+        assert!(row.accent, "提醒那一行用强调色，不跟正文抢同一档");
+        let cjk = row
+            .label
+            .chars()
+            .chain(row.value.chars())
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .count();
+        assert!(cjk <= 8, "久坐文案超过 8 个汉字：{cjk}");
+
+        let big = build_content(
+            Metric::Times,
+            1,
+            false,
+            0,
+            false,
+            true,
+            false,
+            0,
+            Some(1000),
+        );
+        assert_eq!(
+            big.rows.last().unwrap().value,
+            "999 分",
+            "四位数会把值挤出卡片"
+        );
+    }
+
     /// 采集没开 / 暂停时速度那一格仍在，只是写「—」/「暂停」并且不再用强调色。
     #[test]
     fn a_silent_collector_still_occupies_the_speed_row() {
-        let off = build_content(Metric::Times, 10, false, 0, false, false, false, 0);
+        let off = build_content(Metric::Times, 10, false, 0, false, false, false, 0, None);
         assert_eq!(off.rows.len(), 2);
         assert_eq!(off.rows[1].value, "—");
         assert_eq!(off.rows[1].suffix, "");
         assert!(!off.rows[1].accent);
 
-        let paused = build_content(Metric::Times, 10, false, 0, false, true, true, 0);
+        let paused = build_content(Metric::Times, 10, false, 0, false, true, true, 0, None);
         assert_eq!(paused.rows[1].value, "暂停");
         assert_eq!(paused.rows[1].suffix, "");
         assert!(!paused.rows[1].accent);
@@ -574,23 +658,23 @@ mod tests {
     /// 时长读不出来时不能念成 `0s`：那与"今天真的一秒都没有"长得一模一样。
     #[test]
     fn an_unreadable_duration_says_so_instead_of_zero_seconds() {
-        let bad = build_content(Metric::Duration, 10, false, 0, true, true, false, 0);
+        let bad = build_content(Metric::Duration, 10, false, 0, true, true, false, 0, None);
         assert_eq!(bad.rows[0].label, "时长");
         assert_eq!(bad.rows[0].value, "读不出");
         assert_eq!(bad.rows.len(), 2, "读不出来也还是两行，卡片不该跳高");
 
-        let zero = build_content(Metric::Duration, 10, false, 0, false, true, false, 0);
+        let zero = build_content(Metric::Duration, 10, false, 0, false, true, false, 0, None);
         assert_eq!(zero.rows[0].value, "0s", "真的没有时长时照旧念 0s");
     }
 
     /// 今日数读不出来时同样念「读不出」，不许折成 `0`。
     #[test]
     fn an_unreadable_today_says_so_instead_of_zero() {
-        let bad = build_content(Metric::Times, 10, true, 0, false, true, false, 0);
+        let bad = build_content(Metric::Times, 10, true, 0, false, true, false, 0, None);
         assert_eq!(bad.rows[0].label, "活跃");
         assert_eq!(bad.rows[0].value, "读不出");
         assert_eq!(bad.rows.len(), 2, "读不出来也还是两行，卡片不该跳高");
-        let ok = build_content(Metric::Times, 10, false, 0, false, true, false, 0);
+        let ok = build_content(Metric::Times, 10, false, 0, false, true, false, 0, None);
         assert_eq!(ok.rows[0].value, "10", "读全了照旧念数字");
     }
 

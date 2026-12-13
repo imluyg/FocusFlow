@@ -63,7 +63,57 @@ impl Surface {
     }
 }
 
-/// 把三格数拼成卡片内容（活跃 / 时长 / 速度）。
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+// 卡片线程里那份久坐判定（每 500ms 一读；没有别的人碰）。
+thread_local! {
+    static REST: RefCell<focusflow_core::rest::RestTracker> =
+        RefCell::new(focusflow_core::rest::RestTracker::default());
+    /// 单调秒的零点：只用来算"这一段坐了多久"，进程内单调即可。
+    static REST_CLOCK: std::time::Instant = std::time::Instant::now();
+    /// 上一次看到的输入 tick 与那一刻的单调时钟（算"距上次输入多久"）。
+    static LAST_INPUT_AT: Cell<Option<(u32, std::time::Instant)>> = const { Cell::new(None) };
+}
+
+fn rest_now_secs() -> i64 {
+    REST_CLOCK.with(|t| t.elapsed().as_secs() as i64)
+}
+
+/// 距上一次键鼠输入多少秒（系统口径，鼠标移动也算）—— 与主窗口的空闲钟同一来源。
+fn input_idle_secs() -> Option<i64> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() || info.dwTime == 0 {
+        return None;
+    }
+    // 这里不另要 GetTickCount（那会把 `Win32_System_SystemInformation` 这一档特性
+    // 拖进桌面端）：`dwTime` 只跟自己的上一拍比"变没变"。变了 = 刚刚有过输入，
+    // 记下此刻；没变 = 从那一刻起一直空闲。第一次观察按"刚输入过"起算，宁可晚一轮。
+    let now = std::time::Instant::now();
+    let idle = LAST_INPUT_AT.with(|cell| match cell.get() {
+        Some((tick, at)) if tick == info.dwTime => now.saturating_duration_since(at),
+        _ => {
+            cell.set(Some((info.dwTime, now)));
+            std::time::Duration::ZERO
+        }
+    });
+    Some(idle.as_secs() as i64)
+}
+
+/// 这一拍卡片上该不该出"久坐 N 分"：关着/暂停/刚休息过都回 `None`。
+fn rest_minutes_now() -> Option<i64> {
+    if crate::collect::is_paused() {
+        REST.with(|r| r.borrow_mut().reset());
+        return None;
+    }
+    let idle = input_idle_secs()?;
+    let cfg = focusflow_core::rest::RestConfig::from_config(focusflow_core::config::instance());
+    REST.with(|r| r.borrow_mut().observe(rest_now_secs(), idle, &cfg))
+}
+
+/// 把三格数拼成卡片内容（活跃 / 时长 / 速度；久坐到点时再加一行）。
 pub(super) fn current_content() -> fr::PillContent {
     let cfg = focusflow_core::config::instance();
     let metric = fr::metric_from(&cfg.get("gui", "floating_metric"));
@@ -84,6 +134,7 @@ pub(super) fn current_content() -> fr::PillContent {
         crate::collect::is_listening(),
         crate::collect::is_paused(),
         crate::collect::cpm(),
+        rest_minutes_now(),
     )
 }
 

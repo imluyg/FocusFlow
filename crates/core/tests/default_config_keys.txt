@@ -50,5 +50,8 @@ plugins/memory_limit_mb
 pomodoro/auto_break
 pomodoro/break_minutes
 pomodoro/work_minutes
+rest/after_minutes
+rest/break_gap_minutes
+rest/enabled
 snip/hide_floating
 stats/cpm_window

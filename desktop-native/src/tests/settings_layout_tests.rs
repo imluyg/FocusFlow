@@ -19,6 +19,7 @@ fn advanced_snapshot() -> Snapshot {
             row("gui", "start_to_tray"),
             row("clipboard", "enabled"),
             row("listener", "mouse_enabled"),
+            row("rest", "enabled"),
             row("gui", "active_refresh_interval"),
             row("app_stats", "enabled"),
             row("device_stats", "enabled"),

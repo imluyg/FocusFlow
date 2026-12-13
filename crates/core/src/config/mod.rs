@@ -213,12 +213,17 @@ pub fn default_config() -> HashMap<String, HashMap<String, String>> {
             ("auto_break", "true"),
         ],
     );
-    // 注：`[rest]` 那六行不再写默认值 —— 久坐提醒在原生重写后没有任何生产代码读它
-    // （`desktop-native/src/floating.rs` 的头注释、`floating_render.rs` 的同一段都记着这条横带
-    // 没回来，2026-10-31 连 `core::stats::RestMonitor` 那份零调用方的判定一起摘掉了）。
-    // 与上面 `[pin] renderer` 那句"全仓零读点却天天落盘，用户改了没反应"是同一族：
-    // 此前那六行屏上点得到、值也落盘，却不改变任何行为。老文件里的这六行在 load 时清掉
-    // （见 DEPRECATED_CONFIG），设置页那六格也一并摘掉了。
+    // 久坐提醒（2026-12-13 重建，F-5）：只三键，默认关 —— "默认关"本身就是产品口径：
+    // 提醒频率是口味，不该由程序替用户决定开不开。旧版那六格（window_minutes 等）在
+    // load 时清掉，只保留 `enabled` 与这两个新键；设置页在「高级 → 休息」里。
+    s(
+        "rest",
+        &[
+            ("enabled", "false"),
+            ("after_minutes", "50"),
+            ("break_gap_minutes", "5"),
+        ],
+    );
     map
 }
 
@@ -265,14 +270,12 @@ const DEPRECATED_CONFIG: &[(&str, &[&str])] = &[
     // 它此前还天天写进新装的 config.ini，值就是那个已经不存在的 `webview` ——
     // 2026-10-30 按"每次落盘、全仓零读点"这把尺子收掉（与上面 gui 那几行同一族）。
     ("pin", &["renderer"]),
-    // 久坐提醒那六行：原生重写后全仓零读点（判定那份已于 2026-10-31 摘掉），设置页也不再
-    // 暴露这六格。它们此前天天落盘、用户改了没反应，与上面 `pin.renderer` 同一族。
-    // 整节的键都在这份名单里 ⇒ 用户老文件里那一段会被 `flush_section` 当作空节整块收掉，
-    // 不会留下一行光秃秃的 `[rest]`。
+    // 久坐提醒的老五格（2026-12-13 重建为三键口径后清掉）。`enabled` 留下来继续用；
+    // `after_minutes` / `break_gap_minutes` 是新键、不在废弃表里 —— 所以这一节不会再被
+    // 当作空节整块收掉，老文件里剩下的那五行会被逐行清掉。
     (
         "rest",
         &[
-            "enabled",
             "window_minutes",
             "key_threshold",
             "cooldown_minutes",
@@ -363,7 +366,7 @@ pub(crate) fn parse_ini(text: &str) -> HashMap<String, HashMap<String, String>> 
 /// 直接按 `HashMap` 迭代序排 ⇒ 实测同一份默认配置，重建路给
 /// `app_stats, plugins, device_stats`、逐行重写路给 `app_stats, device_stats, plugins`，
 /// 每跑一次进程都可能换个样子。现在两边都是"清单位置 → 同名兜底"。
-const SECTION_ORDER: [&str; 15] = [
+const SECTION_ORDER: [&str; 16] = [
     "database",
     "stats",
     "paths",
@@ -376,6 +379,7 @@ const SECTION_ORDER: [&str; 15] = [
     "floating",
     "pin",
     "pomodoro",
+    "rest",
     "app_stats",
     "device_stats",
     "plugins",
@@ -995,8 +999,9 @@ impl FocusFlowConfig {
     /// `instruction_limit`、`[gui] floating_metric`、`[pomodoro] *` 这些键仍然没有界面入口，
     /// 手改 config.ini 是唯一的写法，而程序常驻后台 ⇒ 用户永远是在"程序运行中"改的。
     /// （`[app_stats] exclude`、`[device_stats] enabled` 从前也在这份名单里，现在「设置 →
-    /// 高级」那一页能改了；`[rest] *` 也从名单里出去了，但它走的是另一条——那六行全仓零读点，
-    /// 已按 `DEPRECATED_CONFIG` 在 load 时清掉。这一句话对上面这些键一直成立。）
+    /// 高级」那一页能改了；`[rest]` 的老五格也按 `DEPRECATED_CONFIG` 在 load 时清掉，
+    /// 但它现在是正式的三键（enabled / after_minutes / break_gap_minutes），手改仍会被采纳。
+    /// 这一句话对上面这些键一直成立。）
     /// 旧写法里 `serialize_preserving_structure` 对"文件与内存都有这个键"一律写内存值
     /// （那是启动时读进来的快照），于是退出前那次强制 save 把他刚改的那一行盖回旧值，
     /// 一行日志都没有 —— `app_stats.rs` 与 `stats.rs` 注释里"改文件立刻生效"那句

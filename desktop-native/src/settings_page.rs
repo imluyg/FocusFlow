@@ -76,19 +76,21 @@ pub(crate) const SETTINGS_CATS: [(&str, &str); 5] = [
     ("热键与截图", "呼出窗口、区域截图"),
     ("目标", "每日目标、上周周报"),
     ("数据", "目录、备份、导入导出"),
-    ("高级", "剪贴板、键鼠、界面等 5 组"),
+    ("高级", "剪贴板、键鼠、休息、界面、应用与设备等 6 组"),
 ];
 
 /// 「高级」页里的分组小标题，顺序就是屏上从上到下的顺序。
-pub(crate) const ADVANCED_GROUPS: [&str; 5] = ["剪贴板", "键鼠", "界面", "应用与设备", "调试"];
+pub(crate) const ADVANCED_GROUPS: [&str; 6] =
+    ["剪贴板", "键鼠", "休息", "界面", "应用与设备", "调试"];
 
 pub(crate) fn advanced_group(section: &str, key: &str) -> Option<usize> {
     match (section, key) {
         ("clipboard", _) => Some(0),
         ("listener", _) => Some(1),
-        ("gui", "active_refresh_interval") => Some(2),
-        ("app_stats" | "device_stats", _) => Some(3),
-        ("gui", "trace_log") => Some(4),
+        ("rest", _) => Some(2),
+        ("gui", "active_refresh_interval") => Some(3),
+        ("app_stats" | "device_stats", _) => Some(4),
+        ("gui", "trace_log") => Some(5),
         _ => None,
     }
 }

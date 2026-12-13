@@ -21,6 +21,7 @@ pub mod migration;
 pub mod paths;
 pub mod plugins;
 pub mod pomodoro;
+pub mod rest;
 pub mod reveal;
 pub mod scheduler;
 pub mod screenshots;
