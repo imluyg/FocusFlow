@@ -253,7 +253,9 @@ pub(crate) fn draw_plugins(
                 &p.fmt.center_small,
                 card.right - card.left,
             ),
-            rect(card.left, card.top + 120.0, card.right - card.left, 20.0),
+            // 表格起点之上那一段现在归「内置页面」用（panels_section_h），空清单那句
+            // 得跟着表格一起下移 —— 写死在 card.top + 120 会正好压在第二个药丸上。
+            rect(card.left, list_top + 8.0, card.right - card.left, 20.0),
             &p.fmt.center_small,
             &p.br.muted,
         );

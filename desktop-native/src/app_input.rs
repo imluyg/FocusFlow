@@ -218,11 +218,7 @@ impl App {
         let name = self.plugin_open.clone()?;
         let key = (name.clone(), w.to_bits(), h.to_bits(), self.pv_scroll);
         if self.pv_targets_key.as_ref() != Some(&key) {
-            let view = self
-                .pm
-                .as_ref()
-                .and_then(|pm| pm.get_plugin(&name))
-                .and_then(|p| p.view.clone());
+            let view = self.open_view().map(|(_, v)| v);
             let Some(view) = view else {
                 self.pv_targets.clear();
                 self.pv_targets_key = None;
@@ -269,11 +265,10 @@ impl App {
             }
             V_PLUGINS => {
                 if self.plugin_open.is_some() {
-                    let name = self.plugin_open.as_deref()?;
-                    let view = self.pm.as_ref()?.get_plugin(name)?.view.as_ref()?;
+                    let view = self.open_view()?.1;
                     let area = plugin_scroll_area(w, h);
                     let visible = plugin_scroll_visible(h);
-                    let content = plugin_content_height(view, area);
+                    let content = plugin_content_height(&view, area);
                     let track = rect(w - 32.0 - 11.0, area.top, 6.0, visible);
                     Some((
                         ScrollLane::PluginView,
@@ -419,12 +414,8 @@ impl App {
                 if self.plugin_open.is_some() {
                     let card = content_card(w, h, content_top(V_PLUGINS));
                     let clip = plugin_content_clip(card);
-                    let view = self
-                        .plugin_open
-                        .as_deref()
-                        .and_then(|name| self.pm.as_ref().and_then(|pm| pm.get_plugin(name)))
-                        .and_then(|p| p.view.as_ref());
-                    if let Some(view) = view {
+                    let view = self.open_view().map(|(_, v)| v);
+                    if let Some(view) = view.as_ref() {
                         let ops = plugin_view_ops(
                             view,
                             plugin_scroll_area(w, h),

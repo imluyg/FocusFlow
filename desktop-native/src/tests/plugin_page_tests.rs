@@ -965,3 +965,26 @@ fn the_pages_section_pushes_the_table_down_by_its_own_height() {
     assert!((shifted.0 - plain.0 - panels_section_h(2)).abs() < 0.01);
     assert!(shifted.2 < plain.2, "推下去之后一屏能装的格子要跟着变少");
 }
+/// 视图的取法只有一份：画 / 命中 / 点击 / 滚轮都走 `open_view()`。
+///
+/// 2026-12-14 在真窗口里抓到过这一条：打开的是原生页（`panel_view` 有、`pm` 里没有），
+/// 点击那一支还按"从管理器取视图"判活，于是点一下按钮就弹一句「插件 pomodoro 的视图已经
+/// 没了」并退回清单。四处各查各的就是这种形状 —— 判断只有一份才不会走岔。
+#[test]
+fn every_plugin_view_reader_goes_through_open_view() {
+    let prod = crate::src_scan_util::prod_src();
+    let code: String = prod
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        code.contains("pub(crate) fn open_view(&self)"),
+        "取视图的那一份没了"
+    );
+    let callers = code.matches("open_view()").count();
+    assert!(
+        callers >= 6,
+        "走 open_view() 的地方只剩 {callers} 处：画/命中/点击/滚轮有一头又回去自己查了"
+    );
+}

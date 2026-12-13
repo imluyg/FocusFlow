@@ -540,6 +540,23 @@ impl App {
         self.panel_refreshed_at = std::time::Instant::now();
     }
 
+    /// 当前打开页面的视图：内置页面优先，其余仍从 Lua 管理器取。
+    ///
+    /// 画 / 命中 / 点击 / 滚轮四头必须读同一份。各查各的症状 2026-12-14 在真窗口里抓到过：
+    /// 打开的是原生页、点击却按「插件视图没了」处理，一点就弹回清单。
+    pub(crate) fn open_view(&self) -> Option<(String, focusflow_core::ui_model::PluginView)> {
+        if let Some((name, view)) = self.panel_view.as_ref() {
+            return Some((name.clone(), view.clone()));
+        }
+        let name = self.plugin_open.as_ref()?;
+        self.pm
+            .as_ref()?
+            .get_plugin(name)?
+            .view
+            .as_ref()
+            .map(|v| (name.clone(), v.clone()))
+    }
+
     /// 当前打开的是内置页面时，它到点该重算了吗。
     pub(crate) fn panel_view_due(&self) -> bool {
         let Some(id) = self.plugin_open.as_deref().filter(|n| self.panels.has(n)) else {

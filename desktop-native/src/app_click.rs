@@ -181,11 +181,7 @@ impl App {
             // 插件视图打开时：弹窗/下拉 → 返回 → 视图里的控件。
             if let Some(name) = self.plugin_open.clone() {
                 let card = content_card(w, h, content_top(V_PLUGINS));
-                let pv = self.pm.as_ref().and_then(|pm| {
-                    pm.get_plugin(&name)
-                        .and_then(|p| p.view.as_ref())
-                        .map(|v| (name.clone(), v.clone()))
-                });
+                let pv = self.open_view();
                 let Some((n, view)) = pv else {
                     // 插件已经不在了（文件被删、热重载把它卸了）或视图取不出来。屏上这一拍
                     // 画的是**清单**，而点击还按"视图开着"处理就会被这里全吞掉：点哪里都没

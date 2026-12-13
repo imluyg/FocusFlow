@@ -1171,11 +1171,9 @@ pub(crate) unsafe extern "system" fn wndproc(
                     if app.plugin_detail_open.is_some() {
                         return LRESULT(0);
                     }
-                    if let Some(name) = app.plugin_open.clone() {
+                    if app.plugin_open.is_some() {
                         let (cw, ch) = app.client_dip(hwnd);
-                        let view = app.pm.as_ref().and_then(|pm| {
-                            pm.get_plugin(&name).and_then(|p| p.view.as_ref()).cloned()
-                        });
+                        let view = app.open_view().map(|(_, v)| v);
                         if let Some(view) = view {
                             // 弹窗开着：滚轮不滚正文（弹窗自己没内容可滚）。
                             if find_modal(&view, app.pv_modal.as_deref()).is_some() {
@@ -1333,9 +1331,7 @@ pub(crate) unsafe extern "system" fn wndproc(
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     } else if let Some(name) = app.plugin_open.clone() {
-                        let view = app.pm.as_ref().and_then(|pm| {
-                            pm.get_plugin(&name).and_then(|p| p.view.as_ref()).cloned()
-                        });
+                        let view = app.open_view().map(|(_, v)| v);
                         let mut handled = false;
                         if let Some(v) = view.as_ref() {
                             if let Some(m) = find_modal(v, app.pv_modal.as_deref()) {
