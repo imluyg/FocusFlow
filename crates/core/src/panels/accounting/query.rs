@@ -4,12 +4,12 @@
 //! 读数全部走 `accounting::*`，这里只负责拼控件树与那几句「读不全不许给零报告」的话。
 
 use crate::accounting::{self, Expense, PageQuery, Sort};
-use crate::panels::PANEL_CLOSED;
 use crate::ui_model::{FormField, PluginView, Widget};
 
 use super::{
-    budget_progress_text, date_add, fmt2, fmt_net, month_bounds, norm_date, reset_transient,
-    save_last, shift_month, today, AccountingPanel, PendingDel, PAGE_SIZE, UNCLASSIFIED,
+    btn, budget_progress_text, cats_readout, date_add, fmt2, fmt_net, modal_btn, month_bounds,
+    norm_date, save_last, sel_btn, shift_month, subs_readout, today, AccountingPanel, PendingDel,
+    PAGE_SIZE, UNCLASSIFIED,
 };
 
 // ===== 读数 =====
@@ -44,54 +44,7 @@ fn filter_value(raw: &str) -> Option<String> {
     (!raw.is_empty() && raw != "全部").then(|| raw.to_string())
 }
 
-/// 分类清单 + 这一轮有没有读全（空串 = 每行都读出来了）。
-fn cats_readout() -> (Vec<String>, String) {
-    let (list, why) = accounting::get_all_categories();
-    (list.into_iter().map(|c| c.name).collect(), why)
-}
-
-/// 子分类清单 + 这一轮没答上来的原因（空串 = 答上了）。
-fn subs_readout(cat: &str) -> (Vec<String>, String) {
-    if cat.is_empty() || cat == "全部" {
-        return (Vec::new(), String::new());
-    }
-    accounting::subcategories_readout(cat)
-}
-
 // ===== 控件小工 =====
-
-fn btn(id: &str, text: &str) -> Widget {
-    Widget::Button {
-        id: id.to_string(),
-        text: text.to_string(),
-        disabled: false,
-        modal: None,
-        sel: false,
-        group: String::new(),
-    }
-}
-
-fn modal_btn(id: &str, text: &str, modal: &str) -> Widget {
-    Widget::Button {
-        id: id.to_string(),
-        text: text.to_string(),
-        disabled: false,
-        modal: Some(modal.to_string()),
-        sel: false,
-        group: String::new(),
-    }
-}
-
-fn sel_btn(id: &str, text: &str) -> Widget {
-    Widget::Button {
-        id: id.to_string(),
-        text: text.to_string(),
-        disabled: false,
-        modal: None,
-        sel: true,
-        group: String::new(),
-    }
-}
 
 fn select(
     field: &str,
@@ -145,7 +98,7 @@ fn filter_cat_opts(cats: &[String]) -> Vec<(String, String)> {
 // ===== 状态 =====
 
 /// 第一帧才读盘（Lua 的 `ensure_defaults`）：打开面板之前不碰偏好文件。
-fn ensure_defaults(p: &mut AccountingPanel) {
+pub(crate) fn ensure_defaults(p: &mut AccountingPanel) {
     if p.prefs_loaded {
         return;
     }
@@ -574,15 +527,6 @@ pub(crate) fn build_view(p: &mut AccountingPanel) -> PluginView {
 // ===== 动作 =====
 
 pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
-    if id == PANEL_CLOSED {
-        reset_transient(p);
-        return;
-    }
-    // 除了删除这一族，任何动作都取消「待确认删除」：用户去点了别的，
-    // 就不该还把上一次的删除意图挂在屏上。
-    if !id.starts_with("del_") {
-        p.pending_del = None;
-    }
     if id == "del_confirm" {
         del_confirm(p);
         return;

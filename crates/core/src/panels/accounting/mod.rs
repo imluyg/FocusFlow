@@ -11,10 +11,12 @@
 //! `accounting::prefs`（`data/accounting_prefs.json`，首次启动从插件 `state.json` 迁移）。
 
 use crate::accounting::prefs::{self, Prefs};
-use crate::panels::Panel;
-use crate::ui_model::PluginView;
+use crate::panels::{Panel, PANEL_CLOSED};
+use crate::ui_model::{PluginView, Widget};
 
+pub(crate) mod budget;
 pub(crate) mod query;
+pub(crate) mod quick;
 
 /// 列表每页条数（Lua 的 `PAGE_SIZE`）。
 pub(crate) const PAGE_SIZE: i64 = 10;
@@ -84,6 +86,19 @@ pub struct AccountingPanel {
     /// 结果弹窗（月度汇总 / 距今多久）。
     pub(crate) result_text: String,
     pub(crate) result_title: String,
+    // ===== 模板子页 =====
+    pub(crate) tpl_open: bool,
+    pub(crate) tpl_sel: String,
+    pub(crate) tpl_msg: String,
+    pub(crate) tpl_name: String,
+    pub(crate) tpl_syntax: String,
+    // ===== 预算子页 =====
+    /// 关面板时**刻意不清**（与 Lua 一致：`budget_open` 不在 `reset_transient_state` 里）。
+    pub(crate) budget_open: bool,
+    pub(crate) bud_total_input: String,
+    pub(crate) bud_sel: String,
+    pub(crate) bud_amount: String,
+    pub(crate) bud_msg: String,
 }
 
 impl AccountingPanel {
@@ -107,6 +122,16 @@ impl AccountingPanel {
             q_input: String::new(),
             result_text: String::new(),
             result_title: "统计结果".to_string(),
+            tpl_open: false,
+            tpl_sel: String::new(),
+            tpl_msg: String::new(),
+            tpl_name: String::new(),
+            tpl_syntax: String::new(),
+            budget_open: false,
+            bud_total_input: String::new(),
+            bud_sel: String::new(),
+            bud_amount: String::new(),
+            bud_msg: String::new(),
         }
     }
 }
@@ -136,17 +161,52 @@ impl Panel for AccountingPanel {
     }
 
     fn view(&mut self) -> PluginView {
+        // 与 Lua 的 `get_view` 同一条：先 `ensure_defaults()`（第一帧读偏好），再按子页分派。
+        query::ensure_defaults(self);
+        if self.budget_open {
+            return budget::budget_view(self);
+        }
+        if self.tpl_open {
+            return quick::templates_view(self);
+        }
         query::build_view(self)
     }
 
     fn action(&mut self, id: &str) {
+        if id == PANEL_CLOSED {
+            reset_transient(self);
+            return;
+        }
+        // 除了删除这一族，任何动作都取消「待确认删除」：用户去点了别的，
+        // 就不该还把上一次的删除意图挂在屏上（Lua 在 on_action 顶部做同一件事）。
+        if !id.starts_with("del_") {
+            self.pending_del = None;
+        }
+        if quick::handles(id) {
+            quick::on_action(self, id);
+            return;
+        }
+        if budget::handles(id) {
+            budget::on_action(self, id);
+            return;
+        }
         query::on_action(self, id);
     }
 
     fn set_field(&mut self, field: &str, value: &str) {
+        if quick::field_handled(field) {
+            quick::set_field(self, field, value);
+            return;
+        }
+        if budget::field_handled(field) {
+            budget::set_field(self, field, value);
+            return;
+        }
         query::set_field(self, field, value);
     }
 }
+
+// ===== 共用小件 =====
 
 /// 今天（`YYYY-MM-DD`）。
 pub(crate) fn today() -> String {
@@ -170,6 +230,53 @@ pub(crate) fn fmt_net(v: f64) -> String {
         format!("+{v:.2}")
     } else {
         format!("{v:.2}")
+    }
+}
+
+/// 分类清单 + 这一轮有没有读全（空串 = 每行都读出来了）。
+pub(crate) fn cats_readout() -> (Vec<String>, String) {
+    let (list, why) = crate::accounting::get_all_categories();
+    (list.into_iter().map(|c| c.name).collect(), why)
+}
+
+/// 子分类清单 + 这一轮没答上来的原因（空串 = 答上了）。
+pub(crate) fn subs_readout(cat: &str) -> (Vec<String>, String) {
+    if cat.is_empty() || cat == "全部" {
+        return (Vec::new(), String::new());
+    }
+    crate::accounting::subcategories_readout(cat)
+}
+
+pub(crate) fn btn(id: &str, text: &str) -> Widget {
+    Widget::Button {
+        id: id.to_string(),
+        text: text.to_string(),
+        disabled: false,
+        modal: None,
+        sel: false,
+        group: String::new(),
+    }
+}
+
+pub(crate) fn modal_btn(id: &str, text: &str, modal: &str) -> Widget {
+    Widget::Button {
+        id: id.to_string(),
+        text: text.to_string(),
+        disabled: false,
+        modal: Some(modal.to_string()),
+        sel: false,
+        group: String::new(),
+    }
+}
+
+pub(crate) fn sel_btn(id: &str, text: &str) -> Widget {
+    Widget::Button {
+        id: id.to_string(),
+        text: text.to_string(),
+        disabled: false,
+        modal: None,
+        sel: true,
+        group: String::new(),
     }
 }
 
@@ -255,6 +362,8 @@ pub(crate) fn budget_progress_text(total: f64, used: f64) -> String {
 /// 关面板时清掉的瞬时态（Lua 的 `reset_transient_state`）。
 ///
 /// 刻意**保留**筛选条件与页码：那是用户选的「看哪一批」，不是一次性状态（要清有「重置」按钮）。
+/// 预算子页那几项也刻意保留 —— Lua 的 `reset_transient_state` 就没清它们（关面板再开会落回预算页），
+/// 属于既成行为，P4 不顺手改。
 pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.editing_id = None;
     p.draft.rtype = p.prefs.last_type.clone();
@@ -271,6 +380,11 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.edit_msg.clear();
     p.pending_del = None;
     p.q_input.clear();
+    p.tpl_open = false;
+    p.tpl_sel.clear();
+    p.tpl_msg.clear();
+    p.tpl_name.clear();
+    p.tpl_syntax.clear();
 }
 
 /// 把「上次那一套」写回偏好文件（Lua 的 `save_defaults`）。

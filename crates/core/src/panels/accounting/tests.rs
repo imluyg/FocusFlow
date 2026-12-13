@@ -4,9 +4,11 @@
 //! 这一页的逻辑本来就是「读库 + 拼字符串」，把读数换成假数据反而测不到「读不全不许给零报告」那一族。
 
 use crate::accounting;
+use crate::accounting::prefs::Prefs;
 use crate::panels::{Panel, PANEL_CLOSED};
 use crate::ui_model::{PluginView, Widget};
 
+use super::quick::parse_quick;
 use super::{AccountingPanel, PAGE_SIZE};
 
 /// 隔离程序目录 + 建库；锁与目录一起交回，用例期间必须一直持有。
@@ -60,6 +62,23 @@ fn modal_parts(w: &Widget) -> (String, String, String, bool) {
         } => (title.clone(), submit.clone(), content.clone(), *open),
         _ => panic!("不是弹窗"),
     }
+}
+
+fn modal_field_labels(w: &Widget) -> Vec<String> {
+    match w {
+        Widget::ModalForm { fields, .. } => fields.iter().map(|f| f.label.clone()).collect(),
+        _ => panic!("不是弹窗"),
+    }
+}
+
+fn table_ids(v: &PluginView) -> Vec<String> {
+    v.widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Table { ids, .. } => Some(ids.clone()),
+            _ => None,
+        })
+        .expect("视图上没有表格")
 }
 
 fn table(v: &PluginView) -> (Vec<String>, Vec<Vec<String>>) {
@@ -457,4 +476,342 @@ fn the_panel_declares_its_id_title_and_cadence() {
 #[test]
 fn the_page_size_matches_the_lua_constant() {
     assert_eq!(PAGE_SIZE, 10);
+}
+
+// ===== 快速记账：一行写法 =====
+
+/// 语法：`[+]<金额> <名称...> [分类[/子分类]] [@日期]`，从右往左摘。
+#[test]
+fn parse_quick_reads_amount_name_category_and_date() {
+    let (_lock, _tmp) = setup("acc_quick_parse");
+    let rec = parse_quick("25 午饭 食品饮料/午餐 @2026-12-05").expect("该解析出来");
+    assert_eq!(rec.rtype, "支出");
+    assert_eq!(rec.amount, 25.0);
+    assert_eq!(rec.item, "午饭");
+    assert_eq!(rec.category, "食品饮料");
+    assert_eq!(rec.subcategory, "午餐");
+    assert_eq!(rec.date, "2026-12-05");
+
+    let rec = parse_quick("+100 工资 工资收入").expect("加号 = 收入，分类名单独出现也认");
+    assert_eq!(rec.rtype, "收入");
+    assert_eq!(rec.amount, 100.0);
+    assert_eq!(rec.item, "工资");
+    assert_eq!(rec.category, "工资收入");
+    assert!(rec.subcategory.is_empty());
+    assert_eq!(rec.date, super::today());
+
+    let rec = parse_quick("8.5 打车").expect("不带分类也能记");
+    assert_eq!(rec.item, "打车");
+    assert!(rec.category.is_empty());
+}
+
+/// 每一条拒绝都要说清是哪一步：金额、名称、分类、子分类、日期各一句。
+#[test]
+fn parse_quick_names_the_step_that_failed() {
+    let (_lock, _tmp) = setup("acc_quick_errors");
+    assert_eq!(
+        parse_quick("  ").unwrap_err(),
+        "先写金额和名称（例如 25 午饭 食品饮料/午餐）"
+    );
+    assert_eq!(
+        parse_quick("abc 午饭").unwrap_err(),
+        "第一个词得是金额（例如 25 或 12.50，加号开头表示收入）"
+    );
+    assert_eq!(
+        parse_quick("25").unwrap_err(),
+        "金额后面要有名称（例如 25 午饭）"
+    );
+    assert_eq!(
+        parse_quick("25 午饭 不存在的分类/子").unwrap_err(),
+        "分类「不存在的分类」不在分类清单里（要新建请去「分类管理」）"
+    );
+    assert!(parse_quick("25 午饭 食品饮料/没有这个子")
+        .unwrap_err()
+        .starts_with("分类「食品饮料」下没有子分类「没有这个子」（现有："));
+    assert_eq!(
+        parse_quick("25 午饭 食品饮料/").unwrap_err(),
+        "分类写成「分类/子分类」两截（例如 食品饮料/午餐）"
+    );
+    assert_eq!(
+        parse_quick("25 @2026-12-01 @2026-12-02 午饭").unwrap_err(),
+        "日期只能写一次"
+    );
+    assert_eq!(
+        parse_quick("25 午饭 @昨天").unwrap_err(),
+        "日期「昨天」认不出来（写成 @2026-12-05 或省略）"
+    );
+}
+
+/// 快速记账那一行：记上了要说清记到哪儿；没写分类要指着「未分类」那个筛法。
+#[test]
+fn quick_entry_records_and_says_where_it_landed() {
+    let (_lock, _tmp) = setup("acc_quick_save");
+    let mut p = AccountingPanel::new();
+    p.set_field("q_input", "25 午饭 食品饮料/午餐");
+    p.action("q_save");
+    assert_eq!(
+        p.list_msg,
+        format!(
+            "已记一笔 #1：{} 午饭 25.00（食品饮料/午餐）",
+            super::today()
+        )
+    );
+    assert!(p.q_input.is_empty());
+    assert_eq!(p.page, 1);
+    assert_eq!(crate::accounting::prefs::load().last_cat, "食品饮料");
+
+    p.set_field("q_input", "8 打车");
+    p.action("q_save");
+    assert!(
+        p.list_msg.ends_with("（没写分类，可用「未分类」筛出来补）"),
+        "{}",
+        p.list_msg
+    );
+
+    p.set_field("q_input", "x 打车");
+    p.action("q_save");
+    assert_eq!(
+        p.list_msg,
+        "没记上：第一个词得是金额（例如 25 或 12.50，加号开头表示收入）"
+    );
+}
+
+// ===== 模板子页 =====
+
+#[test]
+fn the_templates_page_skeleton_matches_the_lua_baseline() {
+    let (_lock, _tmp) = setup("acc_tpl_skeleton");
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    let v = p.view();
+    assert_eq!(v.title, "记账本 - 模板");
+    assert_eq!(
+        row_texts(&v, 1),
+        vec![
+            "← 返回记账".to_string(),
+            "＋ 存模板".to_string(),
+            "记一笔".to_string(),
+            "删除".to_string(),
+        ]
+    );
+    assert!(labels(&v)
+        .iter()
+        .any(|t| t
+            == "还没有模板：点「＋ 存模板」，例如 模板名「午饭」、内容「25 午饭 食品饮料/午餐」"));
+    let (title, submit, _, open) = modal_parts(modal(&v, "tpl_add_modal"));
+    assert_eq!(
+        (title.as_str(), submit.as_str(), open),
+        ("存为模板", "tpl_add", false)
+    );
+    assert_eq!(
+        modal_field_labels(modal(&v, "tpl_add_modal")),
+        vec!["模板名", "内容（同快速记账）"]
+    );
+}
+
+#[test]
+fn saving_a_template_validates_then_persists() {
+    let (_lock, _tmp) = setup("acc_tpl_add");
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    p.set_field("tpl_name", "午饭");
+    p.set_field("tpl_syntax", "25 午饭 食品饮料/午餐");
+    p.action("tpl_add");
+    assert_eq!(p.tpl_msg, "已存模板「午饭」：午饭 25.00");
+    assert!(p.tpl_name.is_empty() && p.tpl_syntax.is_empty());
+    assert_eq!(crate::accounting::prefs::load().templates.len(), 1);
+
+    // 重名
+    p.set_field("tpl_name", "午饭");
+    p.set_field("tpl_syntax", "25 午饭");
+    p.action("tpl_add");
+    assert_eq!(
+        p.tpl_msg,
+        "没存模板：已经有叫「午饭」的模板了（先删掉旧的）"
+    );
+    assert_eq!(p.prefs.templates.len(), 1);
+
+    // 名字空
+    p.set_field("tpl_name", "  ");
+    p.action("tpl_add");
+    assert_eq!(p.tpl_msg, "没存模板：先写个模板名（例如 午饭）");
+
+    // 内容写错
+    p.set_field("tpl_name", "坏模板");
+    p.set_field("tpl_syntax", "");
+    p.action("tpl_add");
+    assert_eq!(
+        p.tpl_msg,
+        "没存模板：先写金额和名称（例如 25 午饭 食品饮料/午餐）"
+    );
+}
+
+#[test]
+fn using_a_template_records_a_row_and_closes_the_page() {
+    let (_lock, _tmp) = setup("acc_tpl_use");
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    p.set_field("tpl_name", "午饭");
+    p.set_field("tpl_syntax", "25 午饭 食品饮料/午餐");
+    p.action("tpl_add");
+
+    p.action("tpl_use");
+    assert_eq!(p.tpl_msg, "先在模板列表里点一行，再按「记一笔」");
+
+    p.set_field("tpl_row", "1");
+    p.action("tpl_use");
+    assert_eq!(
+        p.list_msg,
+        format!("已按模板「午饭」记一笔 #1：{} 午饭 25.00", super::today())
+    );
+    assert!(!p.tpl_open, "记完回主列表");
+    let rows = accounting::get_all_expenses(10);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].item_name, "午饭");
+    assert_eq!(rows[0].amount, 25.0);
+    assert_eq!(rows[0].category.as_deref(), Some("食品饮料"));
+    assert_eq!(rows[0].subcategory.as_deref(), Some("午餐"));
+}
+
+#[test]
+fn deleting_a_template_needs_a_selection_and_persists() {
+    let (_lock, _tmp) = setup("acc_tpl_del");
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    p.set_field("tpl_name", "午饭");
+    p.set_field("tpl_syntax", "25 午饭");
+    p.action("tpl_add");
+
+    p.action("tpl_del_sel");
+    assert_eq!(p.tpl_msg, "先在模板列表里点一行，再按「删除」");
+    assert_eq!(p.prefs.templates.len(), 1);
+
+    p.set_field("tpl_row", "1");
+    p.action("tpl_del_sel");
+    assert_eq!(p.tpl_msg, "已删除模板「午饭」");
+    assert!(crate::accounting::prefs::load().templates.is_empty());
+}
+
+// ===== 预算子页 =====
+
+#[test]
+fn the_budget_page_skeleton_matches_the_lua_baseline() {
+    let (_lock, _tmp) = setup("acc_budget_skeleton");
+    let mut p = AccountingPanel::new();
+    p.action("open_budget");
+    let v = p.view();
+    assert_eq!(v.title, "记账本 - 预算");
+    assert_eq!(row_texts(&v, 1), vec!["← 返回记账".to_string()]);
+    assert!(labels(&v)
+        .iter()
+        .any(|t| t.starts_with("总预算可以留空（= 不设）")));
+    assert!(labels(&v)
+        .iter()
+        .any(|t| t == "点上面一行分类，才会出现填金额的那一栏"));
+    let (headers, rows) = table(&v);
+    assert_eq!(headers, vec!["分类", "预算", "本月已用", "剩余"]);
+    assert!(!rows.is_empty(), "默认分类要摆出来");
+    assert!(rows.iter().all(|r| r[1] == "（未设）"));
+    assert!(table_ids(&v).contains(&"食品饮料".to_string()));
+}
+
+#[test]
+fn saving_the_total_budget_validates_and_persists() {
+    let (_lock, _tmp) = setup("acc_budget_total");
+    let mut p = AccountingPanel::new();
+    p.action("open_budget");
+    p.set_field("bud_total", "3000");
+    p.action("bud_save_total");
+    assert_eq!(p.bud_msg, "总预算已存：3000.00（每月同一份，只算支出）");
+    assert_eq!(crate::accounting::prefs::load().budget.total, 3000.0);
+
+    p.set_field("bud_total", "-5");
+    p.action("bud_save_total");
+    assert_eq!(
+        p.bud_msg,
+        "没存：总预算要写一个不小于 0 的数字（留空 = 不设总预算）"
+    );
+    assert_eq!(p.prefs.budget.total, 3000.0, "被拒的那次不改值");
+
+    p.set_field("bud_total", "");
+    p.action("bud_save_total");
+    assert_eq!(p.bud_msg, "总预算已清空（分类预算不受影响）");
+    assert_eq!(crate::accounting::prefs::load().budget.total, 0.0);
+}
+
+#[test]
+fn setting_a_category_budget_needs_a_row_and_a_positive_number() {
+    let (_lock, _tmp) = setup("acc_budget_cat");
+    let mut p = AccountingPanel::new();
+    p.action("open_budget");
+    p.action("bud_set");
+    assert_eq!(p.bud_msg, "先在分类预算表里点一行，再填金额");
+
+    p.set_field("bud_sel", "食品饮料");
+    assert!(p.bud_amount.is_empty(), "没设过就留空");
+    p.set_field("bud_amount", "0");
+    p.action("bud_set");
+    assert_eq!(p.bud_msg, "没存：分类预算要写一个大于 0 的数字");
+
+    p.set_field("bud_amount", "300");
+    p.action("bud_set");
+    assert_eq!(p.bud_msg, "分类 [食品饮料] 的预算已存：300.00");
+    assert_eq!(
+        crate::accounting::prefs::load().budget.cats.get("食品饮料"),
+        Some(&300.0)
+    );
+
+    // 选回那一行：已设的金额要回填进输入框
+    p.set_field("bud_sel", "食品饮料");
+    assert_eq!(p.bud_amount, "300.00");
+
+    p.action("bud_clear");
+    assert_eq!(p.bud_msg, "分类 [食品饮料] 的预算已清掉");
+    assert!(p.prefs.budget.cats.is_empty());
+    p.action("bud_clear");
+    assert_eq!(p.bud_msg, "分类 [食品饮料] 本来就没有预算");
+}
+
+/// 库读不动时「本月已用」这一列必须写「读不出来」，不许当成 0。
+#[test]
+fn the_budget_page_marks_an_unreadable_usage_column() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_budget_broken");
+    let mut prefs = Prefs::default();
+    prefs.budget.total = 100.0;
+    prefs.budget.cats.insert("食品饮料".to_string(), 300.0);
+    prefs.save().expect("写偏好");
+
+    let mut p = AccountingPanel::new();
+    p.action("open_budget");
+    let v = p.view();
+    assert!(
+        labels(&v)
+            .iter()
+            .any(|t| t.starts_with("本月已用这一列这次没读全：")),
+        "{:?}",
+        labels(&v)
+    );
+    let (_, rows) = table(&v);
+    let row = rows
+        .iter()
+        .find(|r| r[0] == "食品饮料")
+        .expect("这一行要在");
+    assert_eq!(row[1], "300.00");
+    assert_eq!(row[2], "读不出来");
+    assert_eq!(row[3], "读不出来");
+}
+
+/// 子页之间是互斥的：开一个就关另一个。
+#[test]
+fn opening_one_subpage_closes_the_other() {
+    let (_lock, _tmp) = setup("acc_subpage_switch");
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    assert!(p.tpl_open && !p.budget_open);
+    p.action("open_budget");
+    assert!(p.budget_open && !p.tpl_open);
+    p.action("close_budget");
+    assert!(!p.budget_open);
+    assert_eq!(p.view().title, "记账本");
 }
