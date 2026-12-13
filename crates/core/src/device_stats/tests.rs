@@ -495,4 +495,30 @@ fn on_input_uses_the_expiring_cache_on_both_maps() {
         body.contains("self.failed_probe.age_secs(cache_key, now)"),
         "节流还在读旧的第二张表 ⇒ 那张表一样没人清"
     );
+    assert!(
+        body.contains("super::is_first_announcement(&mut self.announced, &e.0)"),
+        "登记那一路又回到每次 info：宽限期一过同一批设备名一天十来条噪声"
+    );
+}
+
+/// 同一台设备离开宽限期又回来，日志只留第一次：一天十来条「登记新设备」全是同一批名字。
+///
+/// 按 **device_key** 记而不按句柄：句柄会被系统回收再发给另一台设备。换一台设备仍然各留
+/// 一条 `info` —— 「这台机器有哪些设备」必须能一次读全，降噪不能把设备清单也降没。
+#[test]
+fn a_reappearing_device_is_announced_once_per_process() {
+    let mut seen = HashSet::new();
+    assert!(is_first_announcement(
+        &mut seen,
+        "HID#VID_046D&PID_C52B&MI_00"
+    ));
+    assert!(
+        !is_first_announcement(&mut seen, "HID#VID_046D&PID_C52B&MI_00"),
+        "同一台设备再登记一次不该再出 info"
+    );
+    assert!(
+        is_first_announcement(&mut seen, "HID#VID_1532&PID_0094"),
+        "第二台设备仍要各留一条"
+    );
+    assert_eq!(seen.len(), 2, "账本按设备键记，不是按登记次数涨");
 }

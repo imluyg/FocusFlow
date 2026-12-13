@@ -21,6 +21,7 @@
 //! - 鼠标移动等非计数事件走快速出口（读标志位后立即返回）
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -335,6 +336,16 @@ fn reg_retry_allowed(seconds_since_last_failure: Option<u64>) -> bool {
 /// 一条句柄登记过了这么久没再见面就作废（见 `HandleCache`）。
 const DEVICE_CACHE_GRACE_SECS: u64 = 600;
 
+/// 同一个设备在**这个进程**里是不是第一次登记成功（决定那行日志是 `info` 还是 `debug`）。
+///
+/// 宽限期是为了防句柄复用认错设备，于是同一台设备离开十分钟再回来就会重新登记一次 ——
+/// 一天十来条 `INFO 登记新设备` 全是同一批名字。日志里需要的是「这台机器有哪些设备」
+/// 一次就够，所以按 **device_key**（不是句柄：句柄会被系统回收再发）记账：
+/// 第一次 `info`，之后到点重登记一律 `debug`。
+fn is_first_announcement(announced: &mut HashSet<String>, device_key: &str) -> bool {
+    announced.insert(device_key.to_string())
+}
+
 /// 一条登记是否已过宽限期。`now` 早于 `seen`（同一进程内不会，但用例给的是手搓的时刻）
 /// 时按 0 秒算，不许下溢 panic。
 fn cache_entry_expired(seen: Instant, now: Instant, grace_secs: u64) -> bool {
@@ -430,6 +441,7 @@ pub(crate) fn record_device_event(
 #[cfg(windows)]
 mod win {
     use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use windows::core::w;
@@ -469,6 +481,8 @@ mod win {
         /// 不记就变成"每个事件重跑一遍注册表查询"，记成永久失败又不给恢复的机会，
         /// 所以这张表同样带宽限期 —— 设备真的不在了就不要再替它记账。
         failed_probe: HandleCache<()>,
+        /// 这个进程里已经用 `info` 播报过的设备（见 [`super::is_first_announcement`]）。
+        announced: HashSet<String>,
     }
 
     thread_local! {
@@ -560,6 +574,7 @@ mod win {
                     paused,
                     devices: HandleCache::new(super::DEVICE_CACHE_GRACE_SECS),
                     failed_probe: HandleCache::new(super::DEVICE_CACHE_GRACE_SECS),
+                    announced: HashSet::new(),
                 })
             });
             tracing::info!("设备统计已启动（Raw Input，鼠标+键盘）");
@@ -668,7 +683,12 @@ mod win {
                     }
                     match register_device(header.hDevice) {
                         Some(e) => {
-                            tracing::info!("设备统计：登记新设备 {}", e.0);
+                            if super::is_first_announcement(&mut self.announced, &e.0) {
+                                tracing::info!("设备统计：登记新设备 {}", e.0);
+                            } else {
+                                // 同一台设备离开宽限期又回来：计数接着记，日志降一档。
+                                tracing::debug!("设备统计：重新登记设备 {}", e.0);
+                            }
                             self.devices.record(cache_key, e.clone(), now);
                             e
                         }
