@@ -441,12 +441,22 @@ impl App {
                 self.install_plugin_package(hwnd);
                 return;
             }
-            let (list_top, row_h, max_rows) = plugin_geom(w, h);
+            let section_h = panels_section_h(self.panel_entries.len());
+            let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
             // 命中读的是与画同一份格子表（[`plugin_slots`]）：表头占一格，
             // 少了这一格，装了内置模块之后每一次点击都会落到上面那一行去。
-            let slots = plugin_slots(&self.plugin_rows);
+            let slots = plugin_slots(&self.plugin_rows, &self.panel_entries);
             let scroll = self.scroll.min(slots.len().saturating_sub(max_rows));
             self.scroll = scroll;
+            // 内置页面那几格在表格上面一段（不在滚动表里）：自己的矩形、自己的命中。
+            let section_top = content_top(V_PLUGINS) + 44.0;
+            for (i, entry) in self.panel_entries.iter().enumerate() {
+                if hit(builtin_page_rect(w, section_top, i), x, y) {
+                    tracing_note(&format!("点击内置页面 {i} at ({x:.0},{y:.0})"));
+                    self.open_panel_view(hwnd, entry.id);
+                    return;
+                }
+            }
             if let Some((idx, vis)) =
                 plugin_list_row_at(&slots, list_top, row_h, max_rows, w, scroll, x, y)
             {

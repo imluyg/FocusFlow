@@ -11,11 +11,27 @@ use crate::*;
 /// ⚠ 第三个读数 `max_rows` 数的是**格子**（表头 + 行），不是行数 —— 两栏分组之后
 /// 一屏能装的行数少了最多两格。三个读者（画 / 悬停 / 点击 / 滚轮上限）都必须按
 /// [`plugin_slots`] 的那张表来数，各数各的就会"亮一行、点另一行"。
-pub(crate) fn plugin_geom(_w: f32, h: f32) -> (f32, f32, usize) {
-    let list_top = content_top(V_PLUGINS) + 44.0;
+pub(crate) fn plugin_geom(_w: f32, h: f32, section_h: f32) -> (f32, f32, usize) {
+    let list_top = content_top(V_PLUGINS) + 44.0 + section_h;
     let row_h = 46.0;
     let max_rows = ((((h - 32.0) - list_top) / row_h).floor() as usize).max(1);
     (list_top, row_h, max_rows)
+}
+
+/// 「内置页面」那一段占多高（0 = 一个都没有，不留空）。
+///
+/// 画与命中都从这里减：`plugin_geom` 的 `list_top` 把它算在里面，三处读者只传同一个数。
+pub(crate) fn panels_section_h(count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        24.0 + count as f32 * 46.0
+    }
+}
+
+/// 内置页面清单里第 `i` 格的矩形：画它、点亮它、点它都读这一份。
+pub(crate) fn builtin_page_rect(w: f32, top: f32, i: usize) -> D2D_RECT_F {
+    rect(32.0, top + 24.0 + i as f32 * 46.0, w - 64.0, 42.0)
 }
 
 /// 插件清单里一行可画 / 可悬停 / 可点的矩形。

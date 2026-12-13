@@ -1205,7 +1205,7 @@ pub(crate) unsafe extern "system" fn wndproc(
                     .snap
                     .lock()
                     .map(|snap| match app.view {
-                        V_PLUGINS => plugin_slots(&app.plugin_rows).len(),
+                        V_PLUGINS => plugin_slots(&app.plugin_rows, &app.panel_entries).len(),
                         V_SETTINGS => settings_items(&snap, &app.search, app.settings_cat).len(),
                         V_APPS => snap.apps.len(),
                         V_DEVICES => snap.devices.len(),
@@ -1216,7 +1216,7 @@ pub(crate) unsafe extern "system" fn wndproc(
                     })
                     .unwrap_or(0);
                 let max_rows = match app.view {
-                    V_PLUGINS => plugin_geom(cw, ch).2,
+                    V_PLUGINS => plugin_geom(cw, ch, panels_section_h(app.panel_entries.len())).2,
                     V_SETTINGS => sg.max_rows,
                     _ => g.max_rows,
                 };

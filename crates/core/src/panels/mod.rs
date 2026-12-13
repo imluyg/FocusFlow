@@ -47,6 +47,15 @@ pub trait Panel {
     }
 }
 
+/// 注册表里一格的全部信息（清单要画它、点击要开它、隐藏 .lua 那一行要认 stem）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelEntry {
+    pub id: &'static str,
+    pub title: &'static str,
+    /// 迁移期：这一页顶掉的那份内置插件 stem（P5 之后恒为 None）。
+    pub lua_stem: Option<&'static str>,
+}
+
 /// 内置页面注册表：启动时建一份，渲染与动作按 `id` 找回去。
 ///
 /// 顺序就是页面选择区的顺序；迁移期只有已经原生的页面在这里，其余页面仍走 Lua 插件。
@@ -68,6 +77,18 @@ impl Registry {
     /// 已注册页面的 id（顺序即展示顺序）。
     pub fn ids(&self) -> Vec<&'static str> {
         self.panels.iter().map(|p| p.id()).collect()
+    }
+
+    /// 清单要的那几格：顺序即展示顺序。
+    pub fn entries(&self) -> Vec<PanelEntry> {
+        self.panels
+            .iter()
+            .map(|p| PanelEntry {
+                id: p.id(),
+                title: p.title(),
+                lua_stem: p.lua_stem(),
+            })
+            .collect()
     }
 
     /// 这个页面画在标题条上的名字；没注册过返回 None。

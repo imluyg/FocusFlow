@@ -377,17 +377,26 @@ pub(crate) enum PluginSlot {
     Row(usize),
 }
 
-/// 把两份清单排成"内置模块 / 扩展插件"两栏的一列格子。
+/// 把插件清单排成「内置模块 / 扩展插件」两栏的一列格子。
 ///
 /// 为什么是一张**格子表**而不是画的时候各画两个循环：这一页有三个读者（画、鼠标命中、
 /// 滚轮上限），三处都要知道"第 vis 格上有没有表头"。表头占一格行高，
 /// 一屏能装的行数因此比原来少两格 —— 三处各算各的话，症状就是"点开关点到隔壁那一行"。
 /// 分组只按 `builtin` 那一位切（= core 的 `source`），不看名字里有没有"内置"。
-pub(crate) fn plugin_slots(rows: &[PluginRow]) -> Vec<PluginSlot> {
+///
+/// `pages` 只用来**藏行**：已经被原生页面顶掉的那一份 `.lua` 不再单独占行
+/// （`PanelEntry::lua_stem` 认领）。内置页面自己画在表格上面那一段（`builtin_page_rect`），
+/// 不进这张表 —— 它们不跟着这张表的滚动走。
+pub(crate) fn plugin_slots(
+    rows: &[PluginRow],
+    pages: &[focusflow_core::panels::PanelEntry],
+) -> Vec<PluginSlot> {
     let mut out: Vec<PluginSlot> = Vec::with_capacity(rows.len() + 2);
+    let claimed: Vec<&'static str> = pages.iter().filter_map(|p| p.lua_stem).collect();
     for (group, title) in [(true, "内置模块"), (false, "扩展插件")] {
         let ids: Vec<usize> = (0..rows.len())
             .filter(|i| rows[*i].builtin == group)
+            .filter(|i| !claimed.contains(&rows[*i].stem.as_str()))
             .collect();
         if ids.is_empty() {
             // 空栏不画表头：只有一栏有东西时，屏上不会出现一句孤零零的「扩展插件 (0)」
@@ -480,6 +489,8 @@ pub(crate) enum Ctl {
     TableRow(u16),
     /// 插件清单里的一行。
     PluginList(u16),
+    /// 「内置页面」清单里的一格（已经原生的页面）。
+    PluginPage(u16),
     /// 插件页里能点的格子（返回、安装、视图控件、详情页按钮）。
     Pv,
     /// 剪贴板管理页：三个模式页签、工具钮、行、搜索框。
@@ -652,6 +663,8 @@ struct App {
     /// 已原生的内置页面。迁移期与 Lua 插件并存：点进去走这里，Lua 那一份只当清单里的元数据
     /// （清单照旧由 `plugin_rows` 从 plugins/ 目录扫出来，P5 删了 .lua 之后再换成内置清单）。
     panels: focusflow_core::panels::Registry,
+    /// 内置页面的清单格（注册表建好就固定，画与命中都按它算）。
+    panel_entries: Vec<focusflow_core::panels::PanelEntry>,
     /// 打开着的内置页面这一帧的视图（`None` = 当前打开的不是内置页面）。
     panel_view: Option<(String, focusflow_core::ui_model::PluginView)>,
     /// 内置页面上一帧出图的时刻（自刷节拍读页面自己声明的 `refresh_ms`）。

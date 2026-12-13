@@ -122,8 +122,15 @@ impl App {
                 if hit(plugin_install_rect(card), x, y) {
                     return Some(Ctl::Pv);
                 }
-                let (list_top, row_h, max_rows) = plugin_geom(w, h);
-                let slots = plugin_slots(&self.plugin_rows);
+                let section_h = panels_section_h(self.panel_entries.len());
+                let section_top = content_top(V_PLUGINS) + 44.0;
+                for (i, _) in self.panel_entries.iter().enumerate() {
+                    if hit(builtin_page_rect(w, section_top, i), x, y) {
+                        return Some(Ctl::PluginPage(i as u16));
+                    }
+                }
+                let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
+                let slots = plugin_slots(&self.plugin_rows, &self.panel_entries);
                 if let Some((i, _)) =
                     plugin_list_row_at(&slots, list_top, row_h, max_rows, w, self.scroll, x, y)
                 {
@@ -276,8 +283,9 @@ impl App {
                         self.pv_scroll.max(0) as usize,
                     ))
                 } else {
-                    let (list_top, row_h, max_rows) = plugin_geom(w, h);
-                    let slots = plugin_slots(&self.plugin_rows);
+                    let section_h = panels_section_h(self.panel_entries.len());
+                    let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
+                    let slots = plugin_slots(&self.plugin_rows, &self.panel_entries);
                     let track = rect(w - 32.0 - 11.0, list_top, 6.0, max_rows as f32 * row_h);
                     Some((
                         ScrollLane::Plugins,
@@ -432,8 +440,9 @@ impl App {
                         }
                     }
                 } else {
-                    let (list_top, row_h, max_rows) = plugin_geom(w, h);
-                    let slots = plugin_slots(&self.plugin_rows);
+                    let section_h = panels_section_h(self.panel_entries.len());
+                    let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
+                    let slots = plugin_slots(&self.plugin_rows, &self.panel_entries);
                     let scroll = self.scroll.min(slots.len().saturating_sub(max_rows));
                     for (slot_i, slot) in slots.iter().enumerate() {
                         if !matches!(slot, PluginSlot::Row(_)) {
@@ -511,7 +520,7 @@ impl App {
         };
         let max_rows = match self.view {
             V_DEVICES => table_geom(left_card(w, h)).max_rows,
-            V_PLUGINS => plugin_geom(w, h).2,
+            V_PLUGINS => plugin_geom(w, h, panels_section_h(self.panel_entries.len())).2,
             V_SETTINGS => settings_geom(w, h).max_rows,
             _ => return,
         };

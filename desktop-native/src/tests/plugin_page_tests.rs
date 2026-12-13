@@ -551,7 +551,7 @@ fn the_panel_lifecycle_chain_has_both_ends_in_production() {
 fn the_two_columns_carry_headers_and_keep_the_row_numbers() {
     let mut rows = vec![row("pomodoro_plugin", true), row("stats_overview", true)];
     rows.push(row("my_tool", false));
-    let slots = plugin_slots(&rows);
+    let slots = plugin_slots(&rows, &[]);
     assert_eq!(
         slots,
         vec![
@@ -565,7 +565,7 @@ fn the_two_columns_carry_headers_and_keep_the_row_numbers() {
     );
 
     // 只有内置那一栏有东西 ⇒ 不画第二句表头
-    let only_builtin = plugin_slots(&rows[..2]);
+    let only_builtin = plugin_slots(&rows[..2], &[]);
     assert_eq!(
         only_builtin
             .iter()
@@ -575,14 +575,14 @@ fn the_two_columns_carry_headers_and_keep_the_row_numbers() {
         "空的那一栏不该有表头: {only_builtin:?}"
     );
     // 只有用户装的 ⇒ 也不画「内置模块」
-    let only_user = plugin_slots(&rows[2..]);
+    let only_user = plugin_slots(&rows[2..], &[]);
     assert_eq!(
         only_user[0],
         PluginSlot::Header("扩展插件"),
         "{only_user:?}"
     );
     assert!(
-        plugin_slots(&[]).is_empty(),
+        plugin_slots(&[], &[]).is_empty(),
         "一份插件都没有 ⇒ 一格都不该画"
     );
 }
@@ -608,17 +608,17 @@ fn every_plugin_page_consumer_reads_the_same_slot_table() {
         "格子表的读者从 5 处（定义 1 + 画 1 + 悬停 1 + 点击 1 + 滚轮 1）掉到 {uses} 处了"
     );
     assert!(
-        code.contains("V_PLUGINS => plugin_slots(&app.plugin_rows).len()"),
+        code.contains("V_PLUGINS => plugin_slots(&app.plugin_rows, &app.panel_entries).len()"),
         "滚轮上限不再按格子数了 ⇒ 到底那一屏还能不能再滚取决于表头被不算一行"
     );
     assert!(
-        code.matches("let slots = plugin_slots(&self.plugin_rows);")
+        code.matches("let slots = plugin_slots(&self.plugin_rows, &self.panel_entries);")
             .count()
             >= 2,
         "两处命中（悬停与点击）不再读同一份表了 ⇒ 亮的是一行、点的是另一行"
     );
     assert!(
-        code.contains("let slots = plugin_slots(rows);"),
+        code.contains("let slots = plugin_slots(rows, pages);"),
         "画这一页时读的不是这份表"
     );
     // 反向腿：旧的那把尺子不许还留在插件页的任何一个消费点上
@@ -929,4 +929,39 @@ fn quitting_does_not_wait_for_the_watcher_thread() {
         !body.contains("disable_hot_reload"),
         "退出时 join 了检测线程 ⇒ 那一轮 sleep 是 2 秒，用户看到的是点了没反应"
     );
+}
+/// 已经原生的页面顶掉同名 .lua：清单里只留一格（在内置页面里），.lua 那一行不再重复。
+#[test]
+fn a_native_page_hides_the_lua_row_it_replaces() {
+    let entries = vec![focusflow_core::panels::PanelEntry {
+        id: "pomodoro",
+        title: "番茄工作法",
+        lua_stem: Some("pomodoro_plugin"),
+    }];
+    let rows = vec![
+        row("pomodoro_plugin", true),
+        row("stats_overview", true),
+        row("my_tool", false),
+    ];
+    let slots = plugin_slots(&rows, &entries);
+    assert_eq!(
+        slots,
+        vec![
+            PluginSlot::Header("内置模块"),
+            PluginSlot::Row(1),
+            PluginSlot::Header("扩展插件"),
+            PluginSlot::Row(2),
+        ],
+        "被顶掉的那一行必须消失，其余行号不许重编"
+    );
+}
+
+/// 内置页面那一段占的高度：没有页面时是 0（不留空），有页面时正好把表格往下推那么多。
+#[test]
+fn the_pages_section_pushes_the_table_down_by_its_own_height() {
+    assert_eq!(panels_section_h(0), 0.0, "一个内置页面都没有时不许留空");
+    let plain = plugin_geom(1200.0, 900.0, 0.0);
+    let shifted = plugin_geom(1200.0, 900.0, panels_section_h(2));
+    assert!((shifted.0 - plain.0 - panels_section_h(2)).abs() < 0.01);
+    assert!(shifted.2 < plain.2, "推下去之后一屏能装的格子要跟着变少");
 }

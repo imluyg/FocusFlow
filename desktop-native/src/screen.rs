@@ -278,6 +278,7 @@ pub(crate) fn draw_screen(
     busy: bool,
     filter: &str,
     plugins: &[PluginRow],
+    panel_entries: &[focusflow_core::panels::PanelEntry],
     plugin_err: Option<&str>,
     // 详情页开着时的那一格（按 stem 找行；找不到就退回清单）
     plugin_detail: Option<&str>,
@@ -502,7 +503,7 @@ pub(crate) fn draw_screen(
                     &detail,
                 );
             }
-            PluginPage::List => draw_plugins(p, w, h, plugins, plugin_err, vs, tip),
+            PluginPage::List => draw_plugins(p, w, h, panel_entries, plugins, plugin_err, vs, tip),
         },
         V_SETTINGS => draw_settings(p, w, h, snap, vs, status, busy, filter),
         V_CLIPBOARD => draw_clipboard_page(p, w, h, clip, vs),

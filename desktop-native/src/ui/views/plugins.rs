@@ -7,25 +7,28 @@ use crate::ui::widgets::{
     line_tick_value, one_line, plot_width, rect, thousands,
 };
 use crate::{
-    cleanup_prompt_geometry, clip_text_lines, content_card, content_top, detail_errors_have_room,
-    detail_uninstall_rect, draw_vscroll, empty_select_note, modal_content_cap, modal_field_box,
-    modal_geom, note_tooltip, plugin_chart_plan, plugin_content_clip, plugin_detail_rect,
-    plugin_geom, plugin_grant_rect, plugin_heading, plugin_install_rect, plugin_row_rect,
-    plugin_scroll_visible, plugin_slots, plugin_view_ops, plugin_view_title_rect,
-    pv_field_value_rect, pv_table_row_rect, select_menu_geom, select_value_rect,
-    uninstall_prompt_geometry, ModalRef, POp, PluginRow, PluginSlot, PvSelect, UninstallPrompt,
-    ViewState, DETAIL_ERRORS_TITLE_Y, DETAIL_ERRORS_TOP, DETAIL_ROW_H, DETAIL_TABLE_HEAD_Y, P,
-    PV_TABLE_HEAD_H, PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
+    builtin_page_rect, cleanup_prompt_geometry, clip_text_lines, content_card, content_top,
+    detail_errors_have_room, detail_uninstall_rect, draw_vscroll, empty_select_note,
+    modal_content_cap, modal_field_box, modal_geom, note_tooltip, panels_section_h,
+    plugin_chart_plan, plugin_content_clip, plugin_detail_rect, plugin_geom, plugin_grant_rect,
+    plugin_heading, plugin_install_rect, plugin_row_rect, plugin_scroll_visible, plugin_slots,
+    plugin_view_ops, plugin_view_title_rect, pv_field_value_rect, pv_table_row_rect,
+    select_menu_geom, select_value_rect, uninstall_prompt_geometry, ModalRef, POp, PluginRow,
+    PluginSlot, PvSelect, UninstallPrompt, ViewState, DETAIL_ERRORS_TITLE_Y, DETAIL_ERRORS_TOP,
+    DETAIL_ROW_H, DETAIL_TABLE_HEAD_Y, P, PV_TABLE_HEAD_H, PV_TEXTAREA_MAX_LINES, R_CARD,
+    R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
 };
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows_numerics::Vector2;
 
+#[allow(clippy::too_many_arguments)] // 与 draw_screen 同一条：一屏的读数就在这儿凑齐，拆开只多一层转手
 pub(crate) fn draw_plugins(
     p: &P<'_>,
     w: f32,
     h: f32,
+    pages: &[focusflow_core::panels::PanelEntry],
     rows: &[PluginRow],
     err: Option<&str>,
     vs: ViewState,
@@ -88,10 +91,39 @@ pub(crate) fn draw_plugins(
         return;
     }
 
-    let (list_top, row_h, max_rows) = plugin_geom(w, h);
+    // 「内置页面」：已经原生的页面（迁移期它们顶掉同名 .lua），排在插件表之前。
+    // 高度从 `panels_section_h` 来，`plugin_geom` 把它算进 `list_top` —— 画与命中同一个数。
+    let section_h = panels_section_h(pages.len());
+    if !pages.is_empty() {
+        let top = content_top(V_PLUGINS) + 44.0;
+        p.text(
+            "内置页面",
+            rect(card.left + 16.0, top, 120.0, 18.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+        for (i, entry) in pages.iter().enumerate() {
+            let r = builtin_page_rect(w, top, i);
+            p.round(r, R_CONTROL, &p.br.header, Some(&p.br.border));
+            p.text(
+                entry.title,
+                rect(r.left + 12.0, r.top + 11.0, r.right - r.left - 96.0, 20.0),
+                &p.fmt.body,
+                &p.br.fg,
+            );
+            p.text(
+                "打开",
+                rect(r.right - 60.0, r.top + 11.0, 48.0, 20.0),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+    }
+
+    let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
     // 一列格子 = 两栏表头 + 各行（[`plugin_slots`]）。滚动与命中都按**格子**走，
     // 而 `vs.sel` / `vs.hover` 记的还是行号 —— 表头不能被选中，也不该顶掉一行的名额。
-    let slots = plugin_slots(rows);
+    let slots = plugin_slots(rows, pages);
     let scroll = vs.scroll.min(slots.len().saturating_sub(max_rows));
     for vis in 0..max_rows {
         let Some(slot) = slots.get(scroll + vis) else {
