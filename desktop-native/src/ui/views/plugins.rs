@@ -235,7 +235,7 @@ pub(crate) fn draw_plugin_view(
     w: f32,
     h: f32,
     name: &str,
-    view: &focusflow_core::plugins::PluginView,
+    view: &focusflow_core::ui_model::PluginView,
     scroll: i32,
     plugin_sel: &HashMap<String, Vec<String>>,
     vs: ViewState,

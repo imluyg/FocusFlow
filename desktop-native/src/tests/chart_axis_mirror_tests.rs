@@ -253,15 +253,15 @@ fn axis_label_boxes_stay_inside_the_plot() {
 /// `a_table_with_more_rows_than_drawn_has_no_invisible_hit_rows` 就是同族的教训）。
 #[test]
 fn a_plugin_chart_takes_its_own_row_and_stays_inert_to_clicks() {
-    let view = focusflow_core::plugins::PluginView {
+    let view = focusflow_core::ui_model::PluginView {
         title: "夹具".to_string(),
         widgets: vec![
-            focusflow_core::plugins::Widget::Chart {
+            focusflow_core::ui_model::Widget::Chart {
                 kind: "line".to_string(),
                 labels: vec!["一".to_string(), "二".to_string()],
                 points: vec![3, 9],
             },
-            focusflow_core::plugins::Widget::Button {
+            focusflow_core::ui_model::Widget::Button {
                 id: "b".to_string(),
                 text: "刷新".to_string(),
                 disabled: false,

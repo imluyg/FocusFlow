@@ -54,9 +54,9 @@ fn map(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
 fn a_table_with_more_rows_than_drawn_has_no_invisible_hit_rows() {
     // 夹具必须**超过**上限，否则这条只剩"ids 与 rows 一样长"，截断那一半没人守。
     let over = PV_TABLE_MAX_ROWS + 3;
-    let view = focusflow_core::plugins::PluginView {
+    let view = focusflow_core::ui_model::PluginView {
         title: "夹具".to_string(),
-        widgets: vec![focusflow_core::plugins::Widget::Table {
+        widgets: vec![focusflow_core::ui_model::Widget::Table {
             headers: vec!["名".to_string()],
             rows: (0..over).map(|i| vec![format!("行{i}")]).collect(),
             ids: (0..over).map(|i| format!("id{i}")).collect(),
@@ -108,9 +108,9 @@ fn a_table_with_more_rows_than_drawn_has_no_invisible_hit_rows() {
 #[test]
 fn long_row_action_labels_cannot_eat_the_data_columns() {
     let long = "这是一个非常长的操作名称".to_string();
-    let view = focusflow_core::plugins::PluginView {
+    let view = focusflow_core::ui_model::PluginView {
         title: "夹具".to_string(),
-        widgets: vec![focusflow_core::plugins::Widget::Table {
+        widgets: vec![focusflow_core::ui_model::Widget::Table {
             headers: vec!["名".to_string(), "值".to_string()],
             rows: vec![vec!["a".to_string(), "1".to_string()]],
             ids: vec!["r0".to_string()],

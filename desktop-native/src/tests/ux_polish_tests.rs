@@ -190,7 +190,7 @@ fn a_truncated_app_ranking_says_how_many_were_left_out() {
 /// 插件视图里"亮着的格子"必须正好是"点得动的格子"。
 #[test]
 fn plugin_targets_are_the_parts_that_claim_clicks() {
-    use focusflow_core::plugins::{PluginView, Widget};
+    use focusflow_core::ui_model::{PluginView, Widget};
     let view = PluginView {
         title: "t".to_string(),
         widgets: vec![

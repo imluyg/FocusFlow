@@ -326,7 +326,7 @@ pub(crate) fn draw_vscroll(
 
 /// 插件视图内容有多高（用于把滚动位置夹在合法范围内）。
 pub(crate) fn plugin_content_height(
-    view: &focusflow_core::plugins::PluginView,
+    view: &focusflow_core::ui_model::PluginView,
     area: D2D_RECT_F,
 ) -> f32 {
     let ops = plugin_view_ops(view, area, 0.0, &HashMap::new());
@@ -482,12 +482,12 @@ pub(crate) fn sel_action_id(
 /// `sel` 是各分组当前的选中行 id（只用来把选中态带到画法上；布局与它无关，
 /// 所以量内容高度时传空表就行）。
 pub(crate) fn plugin_view_ops(
-    view: &focusflow_core::plugins::PluginView,
+    view: &focusflow_core::ui_model::PluginView,
     area: D2D_RECT_F,
     offset: f32,
     plugin_sel: &HashMap<String, Vec<String>>,
 ) -> Vec<POp> {
-    use focusflow_core::plugins::Widget;
+    use focusflow_core::ui_model::Widget;
     let mut ops = Vec::new();
     let x = area.left + 16.0;
     let w = (area.right - area.left) - 32.0;

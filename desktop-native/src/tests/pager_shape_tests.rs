@@ -1,5 +1,5 @@
 use super::*;
-use focusflow_core::plugins::{PluginView, Widget};
+use focusflow_core::ui_model::{PluginView, Widget};
 
 fn pager_ops(page: i64, pages: i64, prev: &str, next: &str) -> Vec<POp> {
     let view = PluginView {

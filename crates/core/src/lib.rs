@@ -28,6 +28,7 @@ pub mod scheduler;
 pub mod screenshots;
 pub mod startup;
 pub mod stats;
+pub mod ui_model;
 pub mod window_state;
 
 pub use config::FocusFlowConfig;

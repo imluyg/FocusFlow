@@ -350,7 +350,7 @@ fn the_uninstall_button_follows_the_install_record() {
 #[test]
 fn the_fourth_tab_picks_the_view_then_the_detail_then_the_list() {
     let rows = vec![row("alpha", false), row("beta", true)];
-    let view = focusflow_core::plugins::PluginView {
+    let view = focusflow_core::ui_model::PluginView {
         title: String::new(),
         widgets: Vec::new(),
     };

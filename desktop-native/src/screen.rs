@@ -237,7 +237,7 @@ pub(crate) fn nav_period_pills(view: usize) -> Vec<(i64, D2D_RECT_F)> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PluginPage<'a> {
     /// 某个插件的视图（VM 交回的控件）
-    View(&'a str, &'a focusflow_core::plugins::PluginView),
+    View(&'a str, &'a focusflow_core::ui_model::PluginView),
     /// 某一格的详情；行取自清单，找不到就退回清单
     Detail(&'a PluginRow),
     List,
@@ -249,7 +249,7 @@ pub(crate) enum PluginPage<'a> {
 /// 就画清单 —— 否则屏上会停在一张再也退不出去的页上（它的「返回」不会出现，
 /// 因为清单里已经没有它）。
 pub(crate) fn plugin_page_of<'a>(
-    view: Option<(&'a str, &'a focusflow_core::plugins::PluginView)>,
+    view: Option<(&'a str, &'a focusflow_core::ui_model::PluginView)>,
     detail: Option<&'a str>,
     rows: &'a [PluginRow],
 ) -> PluginPage<'a> {
@@ -289,7 +289,7 @@ pub(crate) fn draw_screen(
     shot_cleanup: Option<&ShotCleanupPlan>,
     // 「从备份恢复…」的预演结果（Some = 确认框开着）。
     restore_confirm: Option<&RestorePlan>,
-    plugin_view: Option<(&str, &focusflow_core::plugins::PluginView)>,
+    plugin_view: Option<(&str, &focusflow_core::ui_model::PluginView)>,
     pv_scroll: i32,
     pv_select: Option<&PvSelect>,
     pv_modal: Option<&str>,

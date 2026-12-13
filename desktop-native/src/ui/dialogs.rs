@@ -13,12 +13,12 @@ pub(crate) struct ModalRef<'a> {
     pub(crate) cancel: &'a str,
     pub(crate) content: &'a str,
     pub(crate) open: bool,
-    pub(crate) fields: &'a [focusflow_core::plugins::FormField],
+    pub(crate) fields: &'a [focusflow_core::ui_model::FormField],
     pub(crate) buttons: &'a [(String, String)],
 }
 
-pub(crate) fn modal_from_widget(w: &focusflow_core::plugins::Widget) -> Option<ModalRef<'_>> {
-    use focusflow_core::plugins::Widget;
+pub(crate) fn modal_from_widget(w: &focusflow_core::ui_model::Widget) -> Option<ModalRef<'_>> {
+    use focusflow_core::ui_model::Widget;
     match w {
         Widget::ModalForm {
             id,
@@ -48,7 +48,7 @@ pub(crate) fn modal_from_widget(w: &focusflow_core::plugins::Widget) -> Option<M
 
 /// 当前该显示哪个弹窗：本地点开的优先，其次插件自己 `open=true` 的第一个。
 pub(crate) fn find_modal<'a>(
-    view: &'a focusflow_core::plugins::PluginView,
+    view: &'a focusflow_core::ui_model::PluginView,
     local: Option<&str>,
 ) -> Option<ModalRef<'a>> {
     let mut first_open = None;

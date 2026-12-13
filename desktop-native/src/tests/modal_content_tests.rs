@@ -2,7 +2,7 @@ use super::*;
 
 fn modal<'a>(
     content: &'a str,
-    fields: &'a [focusflow_core::plugins::FormField],
+    fields: &'a [focusflow_core::ui_model::FormField],
     buttons: &'a [(String, String)],
 ) -> ModalRef<'a> {
     ModalRef {
@@ -109,8 +109,8 @@ fn custom_buttons_never_run_under_the_action_row() {
 /// 最后一行改成「还有几项没显示」——与正文那条同一套口径。
 #[test]
 fn extra_fields_stop_above_the_action_row_and_say_how_many_are_hidden() {
-    let fields: Vec<focusflow_core::plugins::FormField> = (0..40)
-        .map(|i| focusflow_core::plugins::FormField {
+    let fields: Vec<focusflow_core::ui_model::FormField> = (0..40)
+        .map(|i| focusflow_core::ui_model::FormField {
             kind: "text".into(),
             field: format!("f{i}"),
             label: format!("字段{i}"),
@@ -157,8 +157,8 @@ fn extra_fields_stop_above_the_action_row_and_say_how_many_are_hidden() {
 /// 装得下的时候一个都不许截：这条守住上一条别把正常表单也吞掉。
 #[test]
 fn a_short_form_is_not_capped_and_gets_no_note() {
-    let fields: Vec<focusflow_core::plugins::FormField> = (0..4)
-        .map(|i| focusflow_core::plugins::FormField {
+    let fields: Vec<focusflow_core::ui_model::FormField> = (0..4)
+        .map(|i| focusflow_core::ui_model::FormField {
             kind: "text".into(),
             field: format!("f{i}"),
             label: format!("字段{i}"),
