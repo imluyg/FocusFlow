@@ -513,7 +513,7 @@ impl DbWriter {
         }
         drop(agg);
         state.data_gen.fetch_add(1, Ordering::Relaxed);
-        crate::plugins::host::record_pomodoro_key(key_name);
+        crate::pomodoro::runtime::record_key(key_name);
     }
 
     /// 数据代次（O-2）：记入事件与非空落库都会让这个数往前走。

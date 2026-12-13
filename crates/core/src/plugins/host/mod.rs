@@ -27,7 +27,7 @@ use crate::scheduler;
 mod singletons;
 pub(crate) use singletons::{
     begin_scheduler_load, claim_pomodoro, claim_scheduler, commit_scheduler_load,
-    record_pomodoro_key, release_scheduler_checked, rollback_scheduler_load, SchedulerSnapshot,
+    release_scheduler_checked, rollback_scheduler_load, SchedulerSnapshot,
 };
 use singletons::{ensure_pomodoro_db, pomodoro_timer};
 #[cfg(any(test, feature = "test-utils"))]

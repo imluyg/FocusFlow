@@ -5,7 +5,6 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::pomodoro::{self, PomodoroTimer};
@@ -13,15 +12,9 @@ use crate::scheduler;
 
 // ---- 番茄钟 / 调度器的进程级单例 ----
 //
-// 用 `Mutex<Option<Arc<_>>>` 而不是 `OnceLock`：停用插件时要能拆掉后台线程，
-// 而 OnceLock 占用后永远换不进去，用户重新启用插件时线程不会再起来。
-static POMODORO: Mutex<Option<Arc<PomodoroTimer>>> = Mutex::new(None);
-/// 哪一份番茄钟库已经建过 schema。**按路径记**，不是"本进程建过一次就永远算"。
-///
-/// 数据目录是会换的（每个用例一套临时目录；产品侧的换目录/回滚也一样）。只记一个
-/// boolean 会让换过去之后的那份库永远没人建表 —— 症状是本进程里每次 `save_session`
-/// 都报 "no such table"，而用户只说"这几周一条都没存下"。
-static POMODORO_DB: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
+// 番茄钟本体与建库闩已经搬到 `crate::pomodoro::runtime`（内置页面要直接计时，页面不该
+// 反过来依赖插件宿主）。这里只剩两样：番茄钟的「登记在谁名下」与调度线程那份按持有者
+// 计数的名册。
 
 /// 调度线程额外记一份「哪些插件在用它」。
 ///
@@ -103,24 +96,7 @@ pub(crate) fn commit_scheduler_load(snapshot: SchedulerSnapshot) {
 }
 
 pub(super) fn pomodoro_timer() -> Arc<PomodoroTimer> {
-    let mut slot = POMODORO.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = slot.as_ref() {
-        // 缓存的是"当前会话"，不是"当前那一份库"：数据目录换了之后，新路径上的
-        // 那份库仍然需要自己的 schema（见 `POMODORO_DB` 的注释）。
-        ensure_pomodoro_db();
-        // 上次 spawn 失败时实例照样缓存着；每次取用都再试一次（否则整个进程里
-        // 倒计时永远不动，而面板每 2 秒读一次 `pomodoro_state` 正好当重试点）。
-        if let Err(e) = t.ensure_tick_thread() {
-            tracing::error!("番茄钟计时线程仍起不来，开始/休息会被拒绝: {e}");
-        }
-        return Arc::clone(t);
-    }
-    ensure_pomodoro_db();
-    let t = PomodoroTimer::new();
-    // config.ini 里的 [pomodoro] 三键必须真的起作用（见 apply_config 的注释）
-    t.apply_config(crate::config::instance());
-    *slot = Some(Arc::clone(&t));
-    t
+    pomodoro::runtime::timer()
 }
 
 /// 只保证库建好，不启动计时线程：读历史/汇总的接口用。
@@ -131,19 +107,7 @@ pub(super) fn pomodoro_timer() -> Arc<PomodoroTimer> {
 /// 闩就落下了、schema 永不重试 —— 之后整个进程里每次 `save_session` 都是
 /// "no such table"，而他不重启的话表现是"这好几周的番茄钟一条都没存下"。
 pub(super) fn ensure_pomodoro_db() {
-    let want = pomodoro::db_path();
-    {
-        let latch = POMODORO_DB.lock().unwrap_or_else(|e| e.into_inner());
-        if latch.as_deref() == Some(want.as_path()) {
-            return;
-        }
-    }
-    match pomodoro::init_db() {
-        Ok(()) => {
-            *POMODORO_DB.lock().unwrap_or_else(|e| e.into_inner()) = Some(want);
-        }
-        Err(e) => tracing::error!("番茄钟库初始化失败，下次调用会重试: {e}"),
-    }
+    pomodoro::runtime::ensure_db();
 }
 
 /// 测试专用：清掉番茄钟的单例与建库闩。
@@ -154,8 +118,7 @@ pub(super) fn ensure_pomodoro_db() {
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn reset_pomodoro_for_test() {
-    *POMODORO.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *POMODORO_DB.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    pomodoro::runtime::reset_for_test();
 }
 
 /// 番茄钟的持有者（插件文件名，与 `claim_scheduler` 同一个口径）。
@@ -170,21 +133,10 @@ pub(crate) fn claim_pomodoro(owner: &str) {
     *POMODORO_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner.to_string());
 }
 
-pub(crate) fn record_pomodoro_key(key_name: &str) {
-    let timer = POMODORO
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .cloned();
-    if let Some(timer) = timer {
-        timer.record_key(key_name, 1);
-    }
-}
-
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn set_pomodoro_for_test(timer: Arc<PomodoroTimer>) {
-    *POMODORO.lock().unwrap_or_else(|e| e.into_inner()) = Some(timer);
+    pomodoro::runtime::set_for_test(timer);
 }
 
 /// 出错兜底：只有当这个插件确实是番茄钟的主人时才回收计时线程，交回有没有动手。
@@ -221,10 +173,7 @@ pub fn pomodoro_owner_for_test() -> Option<String> {
 /// 拆掉就是拆掉。多个插件共用、且拆错会无声改变行为的是调度线程，见下面 `SchedulerSlot`。
 pub fn shutdown_pomodoro() {
     *POMODORO_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let timer = POMODORO.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(t) = timer {
-        t.shutdown();
-    }
+    pomodoro::runtime::shutdown();
 }
 
 /// 取用调度线程，并把 `owner`（插件文件名，见 `PluginManager::stem_of`）记为用户之一。

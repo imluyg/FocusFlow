@@ -13,6 +13,7 @@
 use crate::ui_model::PluginView;
 
 pub mod edge;
+pub mod pomodoro;
 
 /// 一个内置页面。
 ///
@@ -44,7 +45,10 @@ impl Registry {
     /// 随程序发布的内置页面。
     pub fn builtin() -> Self {
         Self {
-            panels: vec![Box::new(edge::EdgePanel::new())],
+            panels: vec![
+                Box::new(pomodoro::PomodoroPanel::new()),
+                Box::new(edge::EdgePanel::new()),
+            ],
         }
     }
 

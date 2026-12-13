@@ -229,11 +229,320 @@ fn closing_the_panel_and_unknown_actions_are_no_ops() {
 }
 
 #[test]
-fn the_registry_lists_the_native_edge_page() {
+fn the_registry_lists_the_native_pages() {
     let mut reg = Registry::builtin();
-    assert_eq!(reg.ids(), vec!["edge_history"]);
-    let panel = reg.get("edge_history").expect("注册表里没有 Edge 页");
-    assert_eq!(panel.title(), "Edge 历史记录");
+    assert_eq!(reg.ids(), vec!["pomodoro", "edge_history"]);
+    let pomo = reg.get("pomodoro").expect("注册表里没有番茄钟");
+    assert_eq!(pomo.title(), "番茄工作法");
+    assert_eq!(pomo.refresh_ms(), 1000);
+    let edge = reg.get("edge_history").expect("注册表里没有 Edge 页");
+    assert_eq!(edge.title(), "Edge 历史记录");
+    assert!(reg.get("nope").is_none());
+}
+// ---- 番茄钟页 ----
+
+use super::pomodoro::{
+    build_view as pomo_view, durations_ok_hint, fmt_seconds, parse_minutes, skip_hint,
+    start_break_hint, start_work_hint, stop_hint, toggle_pause_hint, PomoSnapshot, PomodoroPanel,
+};
+use crate::pomodoro::{Session, Stopped};
+
+fn empty_pomo() -> PomoSnapshot {
+    PomoSnapshot {
+        state: 0,
+        remaining: 0,
+        key_count: 0,
+        paused: false,
+        work_min: 25,
+        brk_min: 5,
+        summary: (0, 0, String::new()),
+        sessions: Vec::new(),
+        hist_gap: String::new(),
+        save_error: String::new(),
+    }
+}
+
+fn session(kind: &str, start: &str, actual: i64, keys: i64) -> Session {
+    Session {
+        id: 1,
+        rtype: kind.to_string(),
+        start_time: start.to_string(),
+        end_time: String::new(),
+        planned_seconds: actual,
+        actual_seconds: actual,
+        key_count: keys,
+        created_at: String::new(),
+    }
+}
+
+fn buttons_of(view: &PluginView) -> Vec<(String, String)> {
+    fn walk(widgets: &[Widget], out: &mut Vec<(String, String)>) {
+        for w in widgets {
+            match w {
+                Widget::Button { id, text, .. } => out.push((id.clone(), text.clone())),
+                Widget::Row { children } => walk(children, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&view.widgets, &mut out);
+    out
+}
+
+/// 控件顺序、按钮文案、表头、引导语都照抄 Lua 版。
+#[test]
+fn the_pomodoro_skeleton_matches_the_lua_baseline() {
+    let view = pomo_view(&empty_pomo(), "点击「开始工作」开始一个番茄钟", "", "");
+    assert_eq!(view.title, "番茄工作法");
+    assert_eq!(texts(&view)[0], "计时器");
+    assert!(texts(&view).contains(&"历史记录（最近 20 条）".to_string()));
+    assert_eq!(kv(&view, "状态"), "空闲");
+    assert_eq!(kv(&view, "倒计时"), "00:00");
+    assert_eq!(kv(&view, "今日完成（按开始日）"), "0 个");
+    assert_eq!(kv(&view, "工作时长"), "25 分钟");
+    assert_eq!(kv(&view, "休息时长"), "5 分钟");
+    let ids: Vec<String> = buttons_of(&view).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "start_work",
+            "start_break",
+            "toggle_pause",
+            "stop",
+            "skip",
+            "apply_durations"
+        ]
+    );
+    assert!(labels(&view)
+        .iter()
+        .any(|l| l == "点击「开始工作」开始一个番茄钟"));
+}
+
+#[test]
+fn state_text_has_three_states_and_a_pause_suffix() {
+    let mut snap = empty_pomo();
+    assert_eq!(kv(&pomo_view(&snap, "", "", ""), "状态"), "空闲");
+    snap.state = 1;
+    assert_eq!(kv(&pomo_view(&snap, "", "", ""), "状态"), "工作中");
+    snap.state = 2;
+    assert_eq!(kv(&pomo_view(&snap, "", "", ""), "状态"), "休息中");
+    snap.paused = true;
+    assert_eq!(
+        kv(&pomo_view(&snap, "", "", ""), "状态"),
+        "休息中（已暂停）"
+    );
+}
+
+#[test]
+fn countdown_formats_and_floors_at_zero() {
+    assert_eq!(fmt_seconds(0), "00:00");
+    assert_eq!(fmt_seconds(65), "01:05");
+    assert_eq!(fmt_seconds(1500), "25:00");
+    assert_eq!(fmt_seconds(-9), "00:00", "倒计时不该出现负号");
+}
+
+#[test]
+fn the_start_hints_say_what_actually_happened() {
+    assert_eq!(start_work_hint(false), "已开始一个工作阶段");
+    assert_eq!(
+        start_work_hint(true),
+        "已经在工作阶段里了：要继续按「暂停」，要作废按「跳过」"
+    );
+    assert_eq!(start_break_hint(false), "已开始休息阶段");
+    assert_eq!(start_break_hint(true), "已经在休息阶段里了");
+}
+
+#[test]
+fn the_pause_hint_reads_the_state_not_only_the_return_value() {
+    assert_eq!(
+        toggle_pause_hint(0, false),
+        "没有在计时的番茄钟：先点「开始工作」，暂停才有意义"
+    );
+    assert_eq!(
+        toggle_pause_hint(1, true),
+        "已暂停：倒计时与键鼠计数都停住，再点一次继续"
+    );
+    assert_eq!(toggle_pause_hint(1, false), "已继续计时");
+}
+
+/// 停止的五种结局，一句都不许合并。
+#[test]
+fn the_stop_hint_has_five_distinct_endings() {
+    assert_eq!(
+        stop_hint(false, &Stopped::Nothing),
+        "没有在计时的番茄钟：什么都没有结束，也没有落库"
+    );
+    assert_eq!(
+        stop_hint(true, &Stopped::Nothing),
+        "已停止：这一段一秒都没计到，没有落库，也不计入「今日完成」"
+    );
+    assert_eq!(
+        stop_hint(
+            true,
+            &Stopped::SaveFailed {
+                rtype: "work".into(),
+                seconds: 90
+            }
+        ),
+        "已停止：这一段（01:30）没能写进库（库被占用或打不开），没有算作完成"
+    );
+    assert_eq!(
+        stop_hint(
+            true,
+            &Stopped::Recorded {
+                rtype: "work".into(),
+                seconds: 1500
+            }
+        ),
+        "已停止：这一段 25:00 按完成落库，计入开始那天的「今日完成」"
+    );
+    assert_eq!(
+        stop_hint(
+            true,
+            &Stopped::Recorded {
+                rtype: "break".into(),
+                seconds: 300
+            }
+        ),
+        "已停止：这段休息 05:00 落库了，但「今日完成」只数工作阶段"
+    );
+}
+
+#[test]
+fn the_skip_hint_never_invents_a_voided_segment() {
+    assert_eq!(skip_hint(false, 0), "没有在计时的番茄钟：没有可作废的段落");
+    assert_eq!(
+        skip_hint(true, 0),
+        "已跳过：这一段一秒都没计到，什么也没有作废"
+    );
+    assert_eq!(
+        skip_hint(true, 42),
+        "已跳过：这一段作废，不落库、也不计入「今日完成」"
+    );
+}
+
+/// 「1..180 的有限数字」这一道必须自己把：`1e300` / `inf` / `NaN` 都能被 f64 解析。
+#[test]
+fn durations_only_accept_one_to_one_hundred_eighty() {
+    assert_eq!(parse_minutes("25"), Some(25));
+    assert_eq!(parse_minutes(" 1 "), Some(1));
+    assert_eq!(parse_minutes("180"), Some(180));
+    assert_eq!(parse_minutes("25.7"), Some(25));
+    assert_eq!(parse_minutes("0"), None);
+    assert_eq!(parse_minutes("181"), None);
+    assert_eq!(parse_minutes("-3"), None);
+    assert_eq!(parse_minutes("inf"), None);
+    assert_eq!(parse_minutes("1e300"), None);
+    assert_eq!(parse_minutes("NaN"), None);
+    assert_eq!(parse_minutes(""), None);
+    assert_eq!(
+        durations_ok_hint(30, 6),
+        "时长已设为 工作 30 分钟 / 休息 6 分钟：从下一个阶段开始倒数"
+    );
+}
+
+/// 两处「没读全」都要上屏：空表 + 两个 0 与「今天真没做过」长得一模一样。
+#[test]
+fn both_gap_lines_show_up_only_when_the_read_failed() {
+    let clean = pomo_view(&empty_pomo(), "", "", "");
+    assert!(labels(&clean).iter().all(|l| !l.contains("没读全")));
+
+    let mut snap = empty_pomo();
+    snap.summary = (0, 0, "库被占住".to_string());
+    let with_gap = pomo_view(&snap, "", "", "");
+    assert!(labels(&with_gap)
+        .iter()
+        .any(|l| l == "今日汇总这次没读全：库被占住。上面那两个 0 是没读到，不等于今天没做过"));
+
+    let mut snap = empty_pomo();
+    snap.hist_gap = "读不动".to_string();
+    let with_gap = pomo_view(&snap, "", "", "");
+    assert!(labels(&with_gap)
+        .iter()
+        .any(|l| l == "这份历史没读全：读不动。表里缺的行不代表没有做过"));
+}
+
+#[test]
+fn the_save_error_line_says_the_segment_is_missing() {
+    let mut snap = empty_pomo();
+    snap.save_error = "database is locked".to_string();
+    let view = pomo_view(&snap, "", "", "");
+    assert!(labels(&view).iter().any(|l| l
+        == "最近一次段落没能写进库：database is locked。这一段不在历史里，也没有计入「今日完成」"));
+}
+
+#[test]
+fn the_history_table_maps_kind_and_counts() {
+    let mut snap = empty_pomo();
+    snap.sessions = vec![
+        session("work", "2026-12-14 09:00:00", 1500, 321),
+        session("break", "2026-12-14 09:30:00", 300, 12),
+    ];
+    let view = pomo_view(&snap, "", "", "");
+    let (headers, rows) = view
+        .widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Table { headers, rows, .. } => Some((headers.clone(), rows.clone())),
+            _ => None,
+        })
+        .expect("历史表不见了");
+    assert_eq!(
+        headers,
+        ["类型", "开始时间", "时长", "键鼠数"]
+            .map(|s| s.to_string())
+            .to_vec()
+    );
+    assert_eq!(rows[0][0], "工作");
+    assert_eq!(rows[0][2], "1500s");
+    assert_eq!(rows[0][3], "321");
+    assert_eq!(rows[1][0], "休息");
+    assert_eq!(rows[1][2], "300s");
+}
+
+fn text_inputs(view: &PluginView) -> Vec<(String, String)> {
+    fn walk(widgets: &[Widget], out: &mut Vec<(String, String)>) {
+        for w in widgets {
+            match w {
+                Widget::TextInput { field, value, .. } => out.push((field.clone(), value.clone())),
+                Widget::Row { children } => walk(children, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&view.widgets, &mut out);
+    out
+}
+
+/// 两个时长草稿要回显到输入框里（面板重建后不丢字）：Lua 版的 `value = d_work`。
+#[test]
+fn the_duration_drafts_are_echoed_into_the_inputs() {
+    let view = pomo_view(&empty_pomo(), "", "30", "6");
+    assert_eq!(
+        text_inputs(&view),
+        vec![
+            ("d_work".to_string(), "30".to_string()),
+            ("d_brk".to_string(), "6".to_string())
+        ]
+    );
+    assert_eq!(buttons_of(&view).len(), 6);
+}
+
+/// 面板本体：id / 标题 / 自刷节拍与插件的 `PLUGIN_REFRESH_MS` 一致。
+#[test]
+fn the_pomodoro_panel_declares_its_id_title_and_cadence() {
+    let panel = PomodoroPanel::new();
+    assert_eq!(panel.id(), "pomodoro");
+    assert_eq!(panel.title(), "番茄工作法");
     assert_eq!(panel.refresh_ms(), 1000);
-    assert!(reg.get("pomodoro").is_none());
+}
+
+#[test]
+fn the_pomodoro_page_opened_without_work_shows_the_opening_hint() {
+    let view = pomo_view(&empty_pomo(), "点击「开始工作」开始一个番茄钟", "", "");
+    assert!(labels(&view)
+        .iter()
+        .any(|l| l == "点击「开始工作」开始一个番茄钟"));
 }
