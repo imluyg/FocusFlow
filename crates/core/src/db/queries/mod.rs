@@ -286,6 +286,28 @@ fn period_day_keys(days: Option<i64>, year: Option<i32>) -> Option<[i64; 2]> {
     Some([day_key_of_date(start), day_key_of_date(end)])
 }
 
+/// 顶部周期 → 「本期」与「紧邻的等长上期」两段闭区间（含两个端点）。
+///
+/// 返回 `[(本期起, 本期止), (上期起, 上期止)]`；「今日」（-1）与「总计」（0）没有等长上期，
+/// 交回 `None` —— 今日的对比另有「昨日同时段」口径（在快照里按整点算），不能拿昨天全天冒充。
+///
+/// 两段必须**首尾相接、长度相等、零重叠**：这就是卡片上「较上期」那句话唯一的口径来源。
+/// 计算与 [`stats_totals`] 在本期这一侧共用 `years::window_bounds`（含 `clamp_query_days`），
+/// 否则卡片的分子与分母会在 365 那一档前后差一天，而屏上完全看不出来。
+pub fn period_windows(
+    period: i64,
+    today: chrono::NaiveDate,
+) -> Option<[(chrono::NaiveDate, chrono::NaiveDate); 2]> {
+    if period <= 0 {
+        return None;
+    }
+    let n = clamp_query_days(period);
+    let (start, end) = years::window_bounds(today, n, None);
+    let prior_end = start.checked_sub_days(Days::new(1))?;
+    let prior_start = prior_end.checked_sub_days(Days::new((n - 1) as u64))?;
+    Some([(start, end), (prior_start, prior_end)])
+}
+
 /// 查询统计：返回 (总数, {键名: 次数})。
 ///
 /// ⚠ 这条二元组口子**分不出**"读不出来"与"没有数据"（它把 `unreadable` 丢掉了）：
@@ -439,6 +461,74 @@ pub fn stats_totals_on(target_date: chrono::NaiveDate) -> RankTotals {
     )
 }
 
+/// 任意闭区间 `[from, to]`（含两个端点）的按键**总次数**，与 [`stats_totals`] 共用同一段
+/// 汇总 SQL 与同一套年度库三态闸。
+///
+/// 这条口子**只回答总数**：`rows` 恒为空。卡片上「较上期 ±N%」只需要一个分子/分母，
+/// 而键名榜那一趟 `GROUP BY key_name` 在 365 天窗口上是这一问里最贵的一段 —— 只为对比
+/// 再扫一遍整份 `key_counts` 是纯浪费（`perf_probe` 把每一臂的语句数都量出来）。要榜就走
+/// [`stats_totals`]，别从这里拿 `rows` 当真。
+///
+/// `unreadable` 的语义与榜那几条完全一致：某一年读不出来就点名，`total` 只是下界。
+pub fn stats_total_between(from: chrono::NaiveDate, to: chrono::NaiveDate) -> RankTotals {
+    use chrono::Datelike as _;
+    if to < from {
+        return RankTotals::default();
+    }
+    let years: Vec<i32> = (from.year()..=to.year()).collect();
+    let params = [day_key_of_date(from), day_key_of_date(to)];
+    gather_rank_totals(
+        &years,
+        DOMAIN_KEYS,
+        "date_key >= ?1 AND date_key <= ?2",
+        &params,
+        |conn, cond, params| match daily_total_in_conn(conn, cond, params) {
+            YearRead::Read(total) => YearRead::Read((total, HashMap::new())),
+            YearRead::NoTable => YearRead::NoTable,
+            YearRead::Unreadable(why) => YearRead::Unreadable(why),
+        },
+    )
+}
+
+/// 顶部周期的「上期同窗」总次数：7/15/30/365 各取紧邻的等长窗口（日期尺子见
+/// [`period_windows`]）。今日与总计没有等长上期 ⇒ 交回一份空账（`total = 0`、无缺读），
+/// 调用方据此不画那句对比 —— 空账与“上期真的一次没有”是两件事，前者连问题都不该问。
+pub fn stats_prior_total(period: i64) -> RankTotals {
+    match period_windows(period, Local::now().date_naive()) {
+        Some([_, (from, to)]) => stats_total_between(from, to),
+        None => RankTotals::default(),
+    }
+}
+
+/// 单库：`daily_counts` 在 `cond` 窗口内的总次数。三态照旧分开 —— 「没这张表」是
+/// 「这一年确实没有数据」，而「表在但查询失败」不是 0。
+fn daily_total_in_conn(conn: &Connection, cond: &str, params: &[i64]) -> YearRead<i64> {
+    match connection::table_presence_cached(conn, "daily_counts") {
+        connection::Presence::No => return YearRead::NoTable,
+        connection::Presence::Unreadable(why) => return YearRead::Unreadable(why),
+        connection::Presence::Yes => {}
+    }
+    let where_clause = where_clause_of(cond);
+    match conn.query_row(
+        &format!("SELECT COALESCE(SUM(count), 0) FROM daily_counts{where_clause}"),
+        rusqlite::params_from_iter(params.iter()),
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(v) => YearRead::Read(v),
+        Err(e) => YearRead::Unreadable(format!("汇总这一窗口的次数时读不出来: {e}")),
+    }
+}
+
+/// `cond` → `" WHERE ..."`（空条件就是空串）。总数与键名榜两处共用，免得同一句
+/// WHERE 在两个函数里各拼一份、哪天改了一边另一边静默读全表。
+fn where_clause_of(cond: &str) -> String {
+    if cond.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {cond}")
+    }
+}
+
 /// 单库统计公共实现：`daily_counts` 求总数 + `key_counts` 按键聚合。
 ///
 /// `cond` 为日期条件片段（如 "date_key >= ?1"），空串表示全表；`param` 与 `cond`
@@ -457,27 +547,12 @@ fn query_stats_in_conn(
     params: &[i64],
     group: bool,
 ) -> YearRead<(i64, HashMap<String, i64>)> {
-    match connection::table_presence_cached(conn, "daily_counts") {
-        connection::Presence::No => return YearRead::NoTable,
-        connection::Presence::Unreadable(why) => return YearRead::Unreadable(why),
-        connection::Presence::Yes => {}
-    }
-    let where_clause = if cond.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {cond}")
+    let total = match daily_total_in_conn(conn, cond, params) {
+        YearRead::Read(v) => v,
+        YearRead::NoTable => return YearRead::NoTable,
+        YearRead::Unreadable(why) => return YearRead::Unreadable(why),
     };
-    let summed = conn.query_row(
-        &format!("SELECT COALESCE(SUM(count), 0) FROM daily_counts{where_clause}"),
-        rusqlite::params_from_iter(params.iter()),
-        |r| r.get::<_, i64>(0),
-    );
-    let total: i64 = match summed {
-        Ok(v) => v,
-        Err(e) => {
-            return YearRead::Unreadable(format!("汇总这一窗口的次数时读不出来: {e}"));
-        }
-    };
+    let where_clause = where_clause_of(cond);
     let (agg, group_clause, order) = if group {
         (
             "SUM(count) as cnt",

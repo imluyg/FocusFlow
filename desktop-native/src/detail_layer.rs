@@ -2,6 +2,7 @@
 //!
 //! 弹层两个矩形、周期文案、均值的分母说明、目标点状态、空板那句话、键位种数说明、
 //! 缺读年份最多念几个。画法仍在 `ui/views/detail.rs`。
+use crate::data::Compare;
 use crate::ui::widgets::{thousands, WEEKDAY_CN};
 use crate::*;
 
@@ -152,6 +153,30 @@ pub(crate) fn avg_sub(snap: &Snapshot) -> String {
         format!("按全历史 {days} 天")
     } else {
         format!("按窗口 {days} 天")
+    }
+}
+
+/// 统计卡角落那句「较上期 ±N%」（F-4）。`None` = 这一档本来就没有可比的上期（总计），
+/// 或这一轮两段没读全 —— 两种情况都不许画成一个看起来像 0% 的东西。
+///
+/// 上期真的一次都没有（换了电脑、库刚建）时说「无数据」，**不许印 +100%**：那一段没有
+/// 记录与“真的一次没按”在屏幕上不该得出同一个结论。百分比取整到个位，四舍五入到 0 的
+/// 说「持平」—— 「+0%」比“持平”更像一个坏掉的读数。
+pub(crate) fn compare_text(compare: Option<&Compare>) -> Option<String> {
+    let c = compare?;
+    let label = if c.same_hour {
+        "较昨同期"
+    } else {
+        "较上期"
+    };
+    if c.prior <= 0 {
+        return Some(format!("{label} 无数据"));
+    }
+    let pct = (((c.recent - c.prior) as f64 / c.prior as f64) * 100.0).round() as i64;
+    if pct == 0 {
+        Some(format!("{label} 持平"))
+    } else {
+        Some(format!("{label} {pct:+}%"))
     }
 }
 

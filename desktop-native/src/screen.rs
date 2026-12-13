@@ -366,13 +366,16 @@ pub(crate) fn draw_screen(
                 "次/分 · 近 60 秒".to_string(),
             )
         };
-        let cards: Vec<(String, String, String)> = vec![
+        let cards: Vec<(String, String, String, Option<String>)> = vec![
             (
                 "今日活跃".into(),
                 thousands(snap.today.max(0) as u64),
                 kinds_sub(snap),
+                None,
             ),
-            ("当前速度".into(), speed_value, speed_sub),
+            ("当前速度".into(), speed_value, speed_sub, None),
+            // 只有「总计」卡挂「较上期」：它数的就是当前周期那一段，涨跌说的是同一件事；
+            // 「日均」在有限窗口里与它同乘同除，同样的百分比画两遍只是噪音。
             (
                 "总计".into(),
                 thousands(snap.period_total.max(0) as u64),
@@ -381,21 +384,24 @@ pub(crate) fn draw_screen(
                 } else {
                     "当前周期".into()
                 },
+                compare_text(snap.compare.as_ref()),
             ),
             (
                 "日均".into(),
                 thousands(snap.avg.max(0) as u64),
                 avg_sub(snap),
+                None,
             ),
             (
                 "最高单日".into(),
                 thousands(max_day.1.max(0) as u64),
                 max_day.0.clone(),
+                None,
             ),
         ];
         let gap = 10.0;
         let cw = (w - m * 2.0 - gap * 4.0) / 5.0;
-        for (i, (label, value, sub)) in cards.iter().enumerate() {
+        for (i, (label, value, sub, compare)) in cards.iter().enumerate() {
             let cx = m + i as f32 * (cw + gap);
             let r = rect(cx, STATS_CARD_TOP, cw, STATS_CARD_H);
             p.card(r, R_CARD);
@@ -405,6 +411,21 @@ pub(crate) fn draw_screen(
                 &p.fmt.caption,
                 &p.br.muted,
             );
+            // 「较上期」与标题同一行、右对齐：它是个二级读数，不该跟主数字抢位置；
+            // 预算按标题实测宽度扣掉，两个都带长度上界（本仓那句动态文本的老规矩）。
+            if let Some(c) = compare {
+                let label_w = p.measure(label, &p.fmt.caption).unwrap_or(0.0);
+                let budget = cw - 24.0 - label_w - 8.0;
+                if budget > 0.0 {
+                    let c = p.clip(c, &p.fmt.caption, budget);
+                    p.text(
+                        &c,
+                        rect(cx + 12.0, r.top + 10.0, cw - 24.0, 16.0),
+                        &p.fmt.caption_right,
+                        &p.br.muted,
+                    );
+                }
+            }
             // 主数字与下面那行副标题同一条尺子：都是 `NO_WRAP` 的 DrawText，窗口拖窄时不会
             // 自己省略，而是照画到隔壁那张卡上（本仓那句"动态文本必须自己带长度上界"）。
             // 看板那四格 KPI 一直是这么夹的，这五张卡的主数字从前漏了 —— 数字是这一屏里

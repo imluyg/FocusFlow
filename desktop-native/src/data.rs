@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 
+use chrono::Timelike;
+
 use focusflow_core::db::queries;
 use focusflow_core::stats::{goal_status, GoalStatus, GOAL_LOOKBACK_DAYS};
 
@@ -349,6 +351,22 @@ fn load_settings() -> Vec<SettingRow> {
         .collect()
 }
 
+/// 卡片角落那句「较上期 ±N%」要的两份**同口径**读数。
+///
+/// 两段都是「已经发生、且同一批时间格」的合计：有限周期（7/15/30/365）比紧邻的等长上期；
+/// 「今日」比昨天**同样走完的那几个整点**。为什么今日不拿昨天全天比：早上刚开机时
+/// 「今日 300 / 较昨日全天 −80%」会把"这一天刚开始"念成"退步八成"，屏上没有任何字
+/// 解释那个 −80% 其实只是在说时间还没过完。
+#[derive(Clone, Copy, Debug)]
+pub struct Compare {
+    /// 本期合计。有限周期与卡片主数字同一份账（含未落库增量）；今日档是已完成整点的库值。
+    pub recent: i64,
+    /// 上期合计（历史库值，没有增量可言）。
+    pub prior: i64,
+    /// 上期是「昨日同时段」而不是「紧邻的等长窗口」：卡片那句话要照着念。
+    pub same_hour: bool,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Snapshot {
     /// 当前周期（-1 今日 / 0 全部 / n 近 n 天）。
@@ -366,6 +384,9 @@ pub struct Snapshot {
     pub today_app_unreadable: bool,
     /// 当前周期的键鼠总数。
     pub period_total: i64,
+    /// 「较上期」那行小字的读数；`None` = 这一档没有可比的上期（总计）或这一轮没读全。
+    /// 见 [`Compare`] 与 core 的 `stats_prior_total`。
+    pub compare: Option<Compare>,
     /// 当前周期的日均（有限窗口按窗口含几天算；「总计」按全历史记到过次数的天数算，
     /// 见 [`avg_of`]）。
     pub avg: i64,
@@ -560,6 +581,12 @@ pub(crate) fn avg_of(total: i64, window_days: Option<i64>, active_days: i64) -> 
     total / avg_divisor(window_days, active_days)
 }
 
+/// 「昨日同时段」那一问只数**已经走完的整点**（`0..hour`）：今天这一小时只过了一半，
+/// 把它算进任何一边都会让百分比随时钟自己往下掉。两边的格子必须来自同一把尺子。
+pub(crate) fn completed_hour_slice(hours: &[i64], hour: usize) -> i64 {
+    hours.iter().take(hour.min(hours.len())).sum()
+}
+
 /// 键名分组榜 + 键/鼠两侧总次数：一次算出，「分组」那一屏与标题行那两个数读同一份。
 #[derive(Clone, Debug, Default)]
 pub struct RankBreak {
@@ -706,6 +733,44 @@ pub fn load(period: i64) -> Snapshot {
     let daily = daily_read.series;
     // 小时图同样问"带原因的那份读数"：读不全时要能点名是哪一年没答上来。
     let hourly_read = queries::hourly_window_totals(chart_days, None);
+    // 卡片角落那句「较上期」：有限周期读紧邻的等长上期，今日读昨天同样走完的整点。
+    // ⚠ 总计档没有等长上期（它本身就是全部历史），不硬造一个对比；两臂都只在读全时
+    // 交数 —— 缺一年的百分比看起来照样正常，屏上没有第二处会跟它打架。
+    let mut compare: Option<Compare> = None;
+    let mut compare_gaps: Vec<String> = Vec::new();
+    if period > 0 {
+        let prior = queries::stats_prior_total(period);
+        // 本期读不全时也不画：卡片主数字此时只是下界，再拿它去比另一个下界，
+        // 屏上那个百分比会看起来完全正常（缺读只在那行汇总小字里出现）。
+        if prior.unreadable.is_empty() && stats.unreadable.is_empty() {
+            compare = Some(Compare {
+                recent: stats.total + pending,
+                prior: prior.total,
+                same_hour: false,
+            });
+        } else {
+            compare_gaps = prior.unreadable;
+        }
+    } else if period == -1 {
+        // 今天这一小时才走了一半：两边都只数 0..hour 这些**已经走完**的整点，
+        // 否则早上八点那个百分比会随分钟自己往下掉。
+        let now = chrono::Local::now();
+        let hour = now.hour() as usize;
+        if hourly_read.unreadable.is_empty() && hour > 0 {
+            if let Some(y) = now.date_naive().checked_sub_days(chrono::Days::new(1)) {
+                let prev = queries::hourly_stats_totals(Some(y));
+                if prev.unreadable.is_empty() {
+                    compare = Some(Compare {
+                        recent: completed_hour_slice(&hourly_read.hours, hour),
+                        prior: completed_hour_slice(&prev.hours, hour),
+                        same_hour: true,
+                    });
+                } else {
+                    compare_gaps = prev.unreadable;
+                }
+            }
+        }
+    }
     // 星期分布是每日序列的聚合（core 的 `aggregate_weekday` 就是为复用这一份留的口子），
     // 不再为同一个窗口扫第二遍库；"哪一年没读上"也就继承上面每日趋势那一句。
     let mut weekday = [0i64; 7];
@@ -813,6 +878,7 @@ pub fn load(period: i64) -> Snapshot {
     gaps.extend(daily_read.unreadable);
     gaps.extend(hourly_read.unreadable);
     gaps.extend(all.unreadable);
+    gaps.extend(compare_gaps);
     // 今日那一格读不出来也进同一份账：面板按整串念"读数未全"，悬浮窗另有自己的那一格。
     if let Some(g) = &today_why {
         gaps.push(g.clone());
@@ -825,6 +891,7 @@ pub fn load(period: i64) -> Snapshot {
         today_app_seconds,
         today_app_unreadable,
         period_total: stats.total + pending,
+        compare,
         avg,
         avg_days,
         max_day: all.max_day,
@@ -882,6 +949,27 @@ mod readout_rulers_tests {
         assert_eq!(avg_divisor(Some(0), 0), 1, "两档都不许除出 0");
         assert_eq!(avg_of(900, Some(30), 3), 30, "屏上那句跟着这个数额");
         assert_eq!(avg_of(824, None, 412), 2, "总计档：824 除 412");
+    }
+
+    /// 未落库增量与库值必须配对读：写线程在两次读之间落库完成时不能把同一批算两遍。
+    /// 「较上期」在今日档只数已经走完的整点：今天这一小时只过了一半，算进来就会让
+    /// 屏上那个百分比随分钟自己往下掉 —— 而那句话本身不包含任何“这才几点”的信息。
+    #[test]
+    fn the_today_comparison_counts_only_finished_hours() {
+        let hours = [10, 20, 30, 40];
+        assert_eq!(completed_hour_slice(&hours, 0), 0, "零点刚过没有可比段");
+        assert_eq!(completed_hour_slice(&hours, 1), 10, "只数 0 点这一格");
+        assert_eq!(completed_hour_slice(&hours, 2), 30);
+        assert_eq!(
+            completed_hour_slice(&hours, 9),
+            100,
+            "越界的小时不许 panic，也不许把未来格子算进来"
+        );
+        assert_eq!(
+            completed_hour_slice(&[], 5),
+            0,
+            "没有小时数据时是 0，不是 panic"
+        );
     }
 
     /// 未落库增量与库值必须配对读：写线程在两次读之间落库完成时不能把同一批算两遍。

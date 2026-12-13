@@ -1554,3 +1554,115 @@ fn a_day_window_with_a_past_year_reads_the_end_of_that_year() {
         this_daily.series
     );
 }
+
+/// 「较上期」那两段必须**首尾相接、等长、零重叠**；今日/总计没有等长上期。
+///
+/// 卡片角上那句小字的分子与分母都从这里来：差一天、多一天、或两段叠一天，屏上只会显示
+/// 一个看起来很正常的百分比 —— 没有第二处会跟它打架。
+#[test]
+fn the_prior_window_is_adjacent_equal_length_and_never_overlaps() {
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    for n in [7i64, 15, 30, 365] {
+        let [(cs, ce), (ps, pe)] =
+            period_windows(n, today).unwrap_or_else(|| panic!("{n} 天这一档必须有上期"));
+        assert_eq!(ce, today, "本期要收在今天");
+        assert_eq!(ce.signed_duration_since(cs).num_days() + 1, n, "本期长度");
+        assert_eq!(pe.signed_duration_since(ps).num_days() + 1, n, "上期长度");
+        assert_eq!(
+            pe.checked_add_days(Days::new(1)),
+            Some(cs),
+            "上期末必须紧贴本期第一天的前一天（{ps}..{pe} vs {cs}..{ce}）"
+        );
+    }
+    assert!(period_windows(0, today).is_none(), "总计档没有等长上期");
+    assert!(
+        period_windows(-1, today).is_none(),
+        "今日档走昨日同时段，不在这里"
+    );
+
+    // 跨年也不能少一天：2026-01-01 往前 7 天整段落在 2025 年。
+    let jan1 = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let [(cs, ce), (ps, pe)] = period_windows(7, jan1).unwrap();
+    assert_eq!(
+        (cs, ce),
+        (chrono::NaiveDate::from_ymd_opt(2025, 12, 26).unwrap(), jan1)
+    );
+    assert_eq!(
+        (ps, pe),
+        (
+            chrono::NaiveDate::from_ymd_opt(2025, 12, 19).unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2025, 12, 25).unwrap()
+        )
+    );
+}
+
+/// 任意区间只数它自己那两天：端点含不含从行为上钉死，`rows` 恒空（这条口子只回答总数）。
+#[test]
+fn a_between_total_counts_only_its_two_ends() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("between_ends");
+    invalidate_years_cache();
+    let today = Local::now().date_naive();
+    let this = Local::now().year();
+    let day = |back: u64| today - Days::new(back);
+    seed_daily_keys(
+        this,
+        &[
+            (day(0), 100, 100, &[("A", 100)]),
+            (day(1), 10, 10, &[("A", 10)]),
+            (day(2), 1, 1, &[("A", 1)]),
+        ],
+    );
+
+    let [(cs, ce), (ps, pe)] = period_windows(2, today).unwrap();
+    assert_eq!((cs, ce), (day(1), day(0)), "本期含今天与昨天");
+    assert_eq!((ps, pe), (day(3), day(2)), "上期是再往前同样两天");
+    assert_eq!(stats_total_between(cs, ce).total, 110, "两端都算进来");
+    assert_eq!(
+        stats_total_between(ps, pe).total,
+        1,
+        "上期只剩 day(2) 那一行"
+    );
+    let both = stats_total_between(ps, ce);
+    assert_eq!(both.total, 111);
+    assert!(both.rows.is_empty(), "这一问只交总数，不再扫 key_counts");
+    assert!(both.unreadable.is_empty(), "{:?}", both.unreadable);
+
+    // 反区间是空账：不 panic，也不许把两段倒着拼起来。
+    let backward = stats_total_between(ce, cs);
+    assert_eq!(backward.total, 0);
+    assert!(backward.unreadable.is_empty());
+}
+
+/// 跨年那一问要把两年的库都读到；其中一年坏掉时必须点名，而不是静默少算那一年。
+#[test]
+fn a_between_total_crosses_the_year_library_and_names_a_bad_year() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("between_cross_year");
+    invalidate_years_cache();
+    let a = chrono::NaiveDate::from_ymd_opt(2025, 12, 30).unwrap();
+    let b = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+    seed_daily_keys(2025, &[(a, 5, 5, &[("A", 5)])]);
+    seed_daily_keys(2026, &[(b, 7, 7, &[("B", 7)])]);
+    let got = stats_total_between(a, b);
+    assert_eq!(got.total, 12, "跨年两段都要读到");
+    assert!(got.unreadable.is_empty(), "{:?}", got.unreadable);
+
+    // 先把只读连接缓存放掉：夹具刚写完，WAL 边车还被那份连接握着，删不掉也刷不进去。
+    invalidate_years_cache();
+    connection::clear_ro_cache();
+    strip_db_sidecars(&paths::year_db_path(2025));
+    std::fs::write(paths::year_db_path(2025), b"not a database").unwrap();
+    invalidate_years_cache();
+    connection::clear_ro_cache();
+    let broken = stats_total_between(a, b);
+    assert_eq!(
+        broken.total, 7,
+        "读得动的那一年照给，读不动的当 0 只许是下界"
+    );
+    assert!(
+        broken.unreadable.iter().any(|g| g.contains("2025")),
+        "坏掉的那一年必须点名: {:?}",
+        broken.unreadable
+    );
+}

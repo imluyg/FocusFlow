@@ -1,4 +1,5 @@
 use super::*;
+use crate::data::Compare;
 
 /// 「日均」那张卡下面那半句要跟着它**实际除过去的天数**说话。
 ///
@@ -45,6 +46,56 @@ fn the_average_card_says_which_days_it_divided_by() {
         "分母为 0 要兜成 1，不许写「按全历史 0 天」: {}",
         avg_sub(&zero)
     );
+}
+
+/// 空榜那三句里的窗口必须就是这三屏数的那一段。
+/// 卡片角落那句「较上期」：涨、跌、持平三种都要说得对，上期没有记录时**不许**印 +100%。
+///
+/// 这句话旁边就是卡片主数字，用户不会去核对它的分母；把“上期空”与“真的一次没按”
+/// 印成同一个 +100%，是这一族里最容易糊过去、也最难被发现的一种。
+#[test]
+fn the_compare_line_never_invents_a_percentage_out_of_no_data() {
+    let up = Compare {
+        recent: 112,
+        prior: 100,
+        same_hour: false,
+    };
+    assert_eq!(compare_text(Some(&up)).as_deref(), Some("较上期 +12%"));
+    let down = Compare {
+        recent: 92,
+        prior: 100,
+        same_hour: false,
+    };
+    assert_eq!(compare_text(Some(&down)).as_deref(), Some("较上期 -8%"));
+    let flat = Compare {
+        recent: 100,
+        prior: 100,
+        same_hour: false,
+    };
+    assert!(compare_text(Some(&flat)).unwrap().contains("持平"));
+    // 四舍五入到 0 也按持平说，不许写成 +0%。
+    let almost = Compare {
+        recent: 1004,
+        prior: 1000,
+        same_hour: false,
+    };
+    assert!(compare_text(Some(&almost)).unwrap().contains("持平"));
+
+    let same_hour = Compare {
+        recent: 50,
+        prior: 0,
+        same_hour: true,
+    };
+    let line = compare_text(Some(&same_hour)).unwrap();
+    assert!(
+        line.contains("较昨同期") && line.contains("无数据"),
+        "今日档要念昨日同时段: {line}"
+    );
+    assert!(
+        !line.contains('%'),
+        "上期没有记录时不许编一个百分比: {line}"
+    );
+    assert_eq!(compare_text(None), None, "总计档没有上期，一个字都不该画");
 }
 
 /// 空榜那三句里的窗口必须就是这三屏数的那一段。

@@ -228,6 +228,19 @@ fn tick_arms(period: i64, collector_on: bool) -> Vec<TickArm> {
             let _ = queries::hourly_window_totals(chart_days, None);
         }),
     ));
+    // 「较上期」那一臂（F-4）：有限周期问紧邻的等长上期总数；今日问昨天同时段。
+    // 与生产 `data::load()` 的 compare 分支同序、同分叉（名字清单由本文件末尾那道闸钉）。
+    arms.push((
+        "stats_prior_total / hourly_stats_totals(昨同期)",
+        Box::new(move || {
+            if period > 0 {
+                let _ = queries::stats_prior_total(period);
+            } else if period == -1 {
+                let yesterday = chrono::Local::now().date_naive() - chrono::Days::new(1);
+                let _ = queries::hourly_stats_totals(Some(yesterday));
+            }
+        }),
+    ));
     arms.push((
         "device_totals",
         Box::new(move || {
