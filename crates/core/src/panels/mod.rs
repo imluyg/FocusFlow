@@ -14,6 +14,7 @@ use crate::ui_model::PluginView;
 
 pub mod edge;
 pub mod pomodoro;
+pub mod scheduler;
 
 /// 「面板已关闭」：前端在关闭路径上发给页面，让页面清掉上一次的提示与草稿。
 ///
@@ -69,6 +70,7 @@ impl Registry {
         Self {
             panels: vec![
                 Box::new(pomodoro::PomodoroPanel::new()),
+                Box::new(scheduler::SchedulerPanel::new()),
                 Box::new(edge::EdgePanel::new()),
             ],
         }

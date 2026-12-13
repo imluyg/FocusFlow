@@ -1,10 +1,9 @@
-//! 番茄钟与调度线程的进程级单例（从 `plugins/host/mod.rs` 抽出，逻辑未改）。
+//! 番茄钟与调度线程的「登记在谁名下」那一半（本体已搬到 core：`pomodoro::runtime` /
+//! `scheduler::runtime` —— 内置页面要直接用，页面不该反过来依赖插件宿主）。
 //!
-//! 两样资源都只有一个实例，但释放口径不同：番茄钟是「当前会话」的单持有者资源，谁用谁拆；
-//! 调度线程按持有者计数，最后一个用户走了才真的停（见 `SchedulerSlot` 上的注释）。
+//! 两样资源的释放口径不同：番茄钟是「当前会话」的单持有者资源，谁用谁拆；
+//! 调度线程按持有者计数，最后一个用户走了才真的停（口径搬到了 `scheduler::runtime` 里）。
 
-use std::cell::Cell;
-use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::pomodoro::{self, PomodoroTimer};
@@ -16,83 +15,20 @@ use crate::scheduler;
 // 反过来依赖插件宿主）。这里只剩两样：番茄钟的「登记在谁名下」与调度线程那份按持有者
 // 计数的名册。
 
-/// 调度线程额外记一份「哪些插件在用它」。
-///
-/// 单例只有一个线程，用户却可能装了多个各自调 `scheduler_*` 的插件。若
-/// `scheduler_shutdown` 无条件拆线程，那么**停用任何一个**在 cleanup 里照
-/// `host.rs` 文档写了 `scheduler_shutdown()` 的插件，就会把别的插件（含内置
-/// 「定时任务」）正在依赖的调度线程一起停掉，而且是无声的：任务列表还在，
-/// 到点却再也不启动程序，只有重新打开定时任务面板才会把线程唤回来。
-/// 所以改成按持有者计数，最后一个用户走了才真的停。
-struct SchedulerSlot {
-    runner: Option<Arc<scheduler::Scheduler>>,
-    users: HashSet<String>,
-}
-static SCHEDULER: LazyLock<Mutex<SchedulerSlot>> = LazyLock::new(|| {
-    Mutex::new(SchedulerSlot {
-        runner: None,
-        users: HashSet::new(),
-    })
-});
-
-thread_local! {
-    static SCHEDULER_LOADING: Cell<bool> = const { Cell::new(false) };
-}
-
-pub(crate) struct SchedulerSnapshot {
-    runner: Option<Arc<scheduler::Scheduler>>,
-    users: HashSet<String>,
-}
+/// 调度线程的单例已经搬到 `crate::scheduler::runtime`（内置「定时任务」页要直接用它，
+/// 页面不该反过来依赖插件宿主）。这里只留转调：插件 API 的语义一个字节没改。
+pub(crate) use crate::scheduler::runtime::Snapshot as SchedulerSnapshot;
 
 pub(crate) fn begin_scheduler_load() -> SchedulerSnapshot {
-    let snapshot = {
-        let slot = SCHEDULER.lock().unwrap_or_else(|e| e.into_inner());
-        SchedulerSnapshot {
-            runner: slot.runner.clone(),
-            users: slot.users.clone(),
-        }
-    };
-    SCHEDULER_LOADING.with(|loading| loading.set(true));
-    snapshot
+    scheduler::runtime::begin_load()
 }
 
 pub(crate) fn rollback_scheduler_load(snapshot: SchedulerSnapshot) {
-    let current = {
-        let mut slot = SCHEDULER.lock().unwrap_or_else(|e| e.into_inner());
-        let same = matches!(
-            (&slot.runner, &snapshot.runner),
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b)
-        );
-        let current = slot.runner.take();
-        slot.runner = snapshot.runner;
-        slot.users = snapshot.users;
-        (current, same)
-    };
-    SCHEDULER_LOADING.with(|loading| loading.set(false));
-    let (current, same) = current;
-    if let Some(runner) = current {
-        if !same {
-            runner.stop();
-        }
-    }
+    scheduler::runtime::rollback_load(snapshot);
 }
 
 pub(crate) fn commit_scheduler_load(snapshot: SchedulerSnapshot) {
-    let stop = {
-        let mut slot = SCHEDULER.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.runner.is_none() && !slot.users.is_empty() {
-            slot.runner = snapshot.runner;
-            None
-        } else if slot.users.is_empty() {
-            slot.runner.take()
-        } else {
-            None
-        }
-    };
-    SCHEDULER_LOADING.with(|loading| loading.set(false));
-    if let Some(runner) = stop {
-        runner.stop();
-    }
+    scheduler::runtime::commit_load(snapshot);
 }
 
 pub(super) fn pomodoro_timer() -> Arc<PomodoroTimer> {
@@ -180,12 +116,9 @@ pub fn shutdown_pomodoro() {
 ///
 /// 走 [`crate::plugins::resources`] 的名册登记：归还那一路要按同一份名册叫完，
 /// 所以"谁在用"这一侧也必须出自同一处（只写 `release` 的登记表没有意义）。
+/// 线程本体在 `crate::scheduler::runtime`（与内置页面共用同一份）。
 pub(crate) fn claim_scheduler(owner: &str) {
-    let mut slot = SCHEDULER.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.runner.is_none() {
-        slot.runner = Some(scheduler::Scheduler::start());
-    }
-    slot.users.insert(owner.to_string());
+    scheduler::runtime::acquire(owner);
 }
 
 /// 归还调度线程：只有最后一个用户走了才真的停线程。
@@ -193,30 +126,15 @@ pub fn release_scheduler(owner: &str) {
     release_scheduler_checked(owner);
 }
 
-/// 同一件事，交回"这一趟有没有把线程拆掉"：名册的 `release` 要说得出这句话，
-/// 而"跑过了"与"拆掉了"是两句话（`resources::HostResource::release` 的注释）。
+/// 同一件事，交回"这一趟有没有把线程拆掉"。
 pub(crate) fn release_scheduler_checked(owner: &str) -> bool {
-    let mut slot = SCHEDULER.lock().unwrap_or_else(|e| e.into_inner());
-    slot.users.remove(owner);
-    if slot.users.is_empty() {
-        // 候选 init() 里的 shutdown 只记录意图，不能真拆旧实例正在用的线程；
-        // 加载失败时快照会恢复，加载成功时由 commit_scheduler_load 收尾。
-        if SCHEDULER_LOADING.with(|loading| loading.get()) {
-            return false;
-        }
-        if let Some(s) = slot.runner.take() {
-            s.stop();
-            return true;
-        }
-    }
-    false
+    scheduler::runtime::release(owner)
 }
 
 /// 测试/诊断用：调度线程当前状态（`None` = 线程已回收，`Some(n)` = 在跑且有 n 个用户）。
 #[cfg(any(test, feature = "test-utils"))]
 pub fn scheduler_state_for_test() -> Option<usize> {
-    let slot = SCHEDULER.lock().unwrap_or_else(|e| e.into_inner());
-    slot.runner.as_ref().map(|_| slot.users.len())
+    scheduler::runtime::state_for_test()
 }
 
 /// 测试用：某个 owner（插件文件名 stem）此刻还占着调度线程吗。
@@ -226,9 +144,5 @@ pub fn scheduler_state_for_test() -> Option<usize> {
 /// 是「我这个插件的登记没了没有」，所以按名字问。
 #[cfg(any(test, feature = "test-utils"))]
 pub fn scheduler_has_owner_for_test(owner: &str) -> bool {
-    SCHEDULER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .users
-        .contains(owner)
+    scheduler::runtime::has_owner_for_test(owner)
 }

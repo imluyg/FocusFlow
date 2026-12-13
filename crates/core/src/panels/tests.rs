@@ -231,7 +231,7 @@ fn closing_the_panel_and_unknown_actions_are_no_ops() {
 #[test]
 fn the_registry_lists_the_native_pages() {
     let mut reg = Registry::builtin();
-    assert_eq!(reg.ids(), vec!["pomodoro", "edge_history"]);
+    assert_eq!(reg.ids(), vec!["pomodoro", "scheduler", "edge_history"]);
     let pomo = reg.get("pomodoro").expect("注册表里没有番茄钟");
     assert_eq!(pomo.title(), "番茄工作法");
     assert_eq!(pomo.refresh_ms(), 1000);
@@ -540,11 +540,12 @@ fn the_registry_maps_lua_stems_to_native_pages() {
         reg.id_for_lua_stem("edge_history_plugin"),
         Some("edge_history")
     );
+    assert_eq!(reg.id_for_lua_stem("scheduler_plugin"), Some("scheduler"));
     assert_eq!(reg.id_for_lua_stem("accounting_plugin"), None);
     assert!(reg.has("pomodoro"));
     assert!(!reg.has("nope"));
     assert_eq!(reg.refresh_ms("edge_history"), Some(1000));
-    assert_eq!(reg.titles().len(), 2);
+    assert_eq!(reg.titles().len(), 3);
 }
 
 /// 面板本体：id / 标题 / 自刷节拍与插件的 `PLUGIN_REFRESH_MS` 一致。
@@ -562,4 +563,242 @@ fn the_pomodoro_page_opened_without_work_shows_the_opening_hint() {
     assert!(labels(&view)
         .iter()
         .any(|l| l == "点击「开始工作」开始一个番茄钟"));
+}
+// ---- 定时任务页 ----
+
+use super::scheduler::{
+    add_fail_hint, add_ok_hint, build_view as sched_view, del_fail_hint, del_ok_hint,
+    edit_fail_hint, not_in_list, save_fail_hint, save_ok_hint, toggle_fail_hint, toggle_ok_hint,
+    SchedSnapshot, SchedUi, SchedulerPanel,
+};
+use crate::scheduler::ScheduledTask;
+
+fn task(id: i64, name: &str, enabled: bool) -> ScheduledTask {
+    ScheduledTask {
+        id,
+        name: name.to_string(),
+        target_path: "C:\\Windows\\notepad.exe".to_string(),
+        args: String::new(),
+        schedule_type: "daily".to_string(),
+        schedule_time: "09:00".to_string(),
+        enabled,
+        last_run: None,
+        last_error: None,
+        created_at: String::new(),
+    }
+}
+
+fn ui_default() -> SchedUi<'static> {
+    SchedUi {
+        msg: None,
+        edit_id: -1,
+        edit_msg: "",
+        ed_name: "",
+        ed_target: "",
+        ed_args: "",
+        ed_type: "daily",
+        ed_time: "",
+        ed_enabled: "1",
+    }
+}
+
+fn snap_of(tasks: Vec<ScheduledTask>) -> SchedSnapshot {
+    SchedSnapshot {
+        tasks,
+        gap: String::new(),
+    }
+}
+
+fn modal_of(view: &PluginView) -> &Widget {
+    view.widgets
+        .iter()
+        .find(|w| matches!(w, Widget::ModalForm { .. }))
+        .expect("编辑弹窗不见了")
+}
+
+/// 控件顺序、表头、按钮、弹窗字段、三条固定说明都照抄 Lua 版。
+#[test]
+fn the_scheduler_skeleton_matches_the_lua_baseline() {
+    let view = sched_view(&snap_of(vec![]), &ui_default());
+    assert_eq!(view.title, "定时任务");
+    assert_eq!(texts(&view)[0], "任务列表");
+    let ids: Vec<String> = buttons_of(&view).into_iter().map(|(i, _)| i).collect();
+    assert_eq!(ids, vec!["refresh", "add"]);
+    let (headers, rows) = view
+        .widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Table { headers, rows, .. } => Some((headers.clone(), rows.clone())),
+            _ => None,
+        })
+        .expect("任务表不见了");
+    assert_eq!(
+        headers,
+        ["ID", "名称", "调度", "上次执行", "状态", "操作"]
+            .map(|s| s.to_string())
+            .to_vec()
+    );
+    assert!(rows.is_empty());
+    assert!(matches!(
+        modal_of(&view),
+        Widget::ModalForm { id, submit, submit_text, open: false, .. }
+            if id == "edit_modal" && submit == "save_edit" && submit_text == "保存"
+    ));
+    assert!(texts(&view)
+        .iter()
+        .any(|t| t.starts_with("调度类型：daily=每日")));
+    assert!(texts(&view)
+        .iter()
+        .any(|t| t.starts_with("示例任务固定启动记事本")));
+}
+
+/// 行怎么映射：id / 名称 / 调度说明 / 上次执行（没跑过是「从未」）/ 状态，且带 ids 与三个行内动作。
+#[test]
+fn the_task_rows_map_fields_and_actions() {
+    let mut t = task(7, "备份", true);
+    t.last_run = Some("2026-12-13 09:00".to_string());
+    let mut idle = task(8, "打印", false);
+    idle.last_error = None;
+    let view = sched_view(&snap_of(vec![t, idle]), &ui_default());
+    let (rows, ids, actions) = view
+        .widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Table {
+                rows, ids, actions, ..
+            } => Some((rows.clone(), ids.clone(), actions.clone())),
+            _ => None,
+        })
+        .expect("任务表不见了");
+    assert_eq!(rows[0][0], "7");
+    assert_eq!(rows[0][1], "备份");
+    assert_eq!(rows[0][3], "2026-12-13 09:00");
+    assert_eq!(rows[0][4], "启用");
+    assert_eq!(rows[1][3], "从未", "没跑过要写「从未」，不是空串");
+    assert_eq!(rows[1][4], "禁用");
+    assert_eq!(ids, vec!["7".to_string(), "8".to_string()]);
+    assert_eq!(
+        actions,
+        vec![
+            ("toggle_".to_string(), "启用/禁用".to_string()),
+            ("edit_".to_string(), "编辑".to_string()),
+            ("del_".to_string(), "删除".to_string()),
+        ]
+    );
+}
+
+/// 编辑弹窗：打开状态、标题（失败时带「（没保存）」）、六个字段与两个下拉的选项。
+#[test]
+fn the_edit_modal_carries_the_drafts_and_the_rejection_reason() {
+    let mut ui = ui_default();
+    ui.edit_id = 5;
+    ui.edit_msg = "目标不在白名单";
+    ui.ed_name = "备份";
+    ui.ed_target = "C:\\Tools\\b.exe";
+    ui.ed_type = "once";
+    ui.ed_enabled = "0";
+    let view = sched_view(&snap_of(vec![]), &ui);
+    let Widget::ModalForm {
+        title,
+        open,
+        content,
+        fields,
+        ..
+    } = modal_of(&view)
+    else {
+        panic!("弹窗不见了")
+    };
+    assert!(*open, "编辑时弹窗要开着");
+    assert_eq!(title, "编辑任务 #5（没保存）");
+    assert_eq!(content, "目标不在白名单");
+    let names: Vec<&str> = fields.iter().map(|f| f.field.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "ed_name",
+            "ed_target",
+            "ed_args",
+            "ed_type",
+            "ed_time",
+            "ed_enabled"
+        ]
+    );
+    let ty = fields.iter().find(|f| f.field == "ed_type").unwrap();
+    assert_eq!(ty.kind, "select");
+    assert_eq!(ty.options.len(), 3);
+    let en = fields.iter().find(|f| f.field == "ed_enabled").unwrap();
+    assert_eq!(en.value, "0");
+}
+
+/// 「没读全」与「上次没启动成功」两族提示都只有在真发生时才上屏。
+#[test]
+fn the_gap_and_failure_lines_show_up_only_when_they_exist() {
+    let clean = sched_view(&snap_of(vec![]), &ui_default());
+    assert!(labels(&clean).iter().all(|l| !l.contains("没读全")));
+
+    let mut broken = SchedSnapshot {
+        tasks: vec![],
+        gap: "库被占住".to_string(),
+    };
+    let with_gap = sched_view(&broken, &ui_default());
+    assert!(labels(&with_gap)
+        .iter()
+        .any(|l| l == "这份清单这次没读全：库被占住"));
+
+    let mut bad = task(3, "备份", true);
+    bad.last_error = Some("目标不存在".to_string());
+    broken.tasks = vec![bad];
+    broken.gap = String::new();
+    let with_fail = sched_view(&broken, &ui_default());
+    assert!(labels(&with_fail)
+        .iter()
+        .any(|l| l == "任务 #3 上次没启动成功：目标不存在"));
+}
+
+#[test]
+fn the_last_action_line_shows_the_result() {
+    let mut ui = ui_default();
+    ui.msg = Some("已删除任务 #3");
+    let view = sched_view(&snap_of(vec![]), &ui);
+    assert!(labels(&view).iter().any(|l| l == "已删除任务 #3"));
+}
+
+/// 手册那一族：宿主给了原因就用它，没给才落到兜底句；三种「不在清单里」分得开。
+#[test]
+fn the_action_hints_keep_their_branches() {
+    assert_eq!(not_in_list(4, ""), "任务 #4 不在列表里（先点刷新）");
+    assert_eq!(
+        not_in_list(4, "库读不出来"),
+        "任务 #4 不在列表里（这份清单这次没读全：库读不出来）"
+    );
+    assert_eq!(toggle_ok_hint(4, true), "任务 #4 已启用");
+    assert_eq!(toggle_ok_hint(4, false), "任务 #4 已禁用");
+    assert_eq!(toggle_fail_hint(4, ""), "切换失败：任务 #4 没改成");
+    assert_eq!(toggle_fail_hint(4, "库被占住"), "切换失败：库被占住");
+    assert_eq!(
+        edit_fail_hint(4, ""),
+        "编辑失败：任务 #4 不在列表里（先点刷新）"
+    );
+    assert_eq!(add_ok_hint(9), "已添加任务 #9（每日 09:00 启动记事本）");
+    assert_eq!(
+        add_fail_hint("目标不在白名单"),
+        "示例任务被拒绝：目标不在白名单"
+    );
+    assert_eq!(
+        save_ok_hint(4, "备份", false),
+        "已更新任务 #4：备份（禁用）"
+    );
+    assert_eq!(save_fail_hint(4, ""), "更新失败：任务 #4 没改成");
+    assert_eq!(del_ok_hint(4), "已删除任务 #4");
+    assert_eq!(del_fail_hint(4, ""), "删除失败：任务 #4 不存在");
+}
+
+/// 面板本体：id / 标题 / 自刷节拍 / 迁移期认领的那份 .lua。
+#[test]
+fn the_scheduler_panel_declares_its_id_title_and_cadence() {
+    let panel = SchedulerPanel::new();
+    assert_eq!(panel.id(), "scheduler");
+    assert_eq!(panel.title(), "定时任务");
+    assert_eq!(panel.refresh_ms(), 1000);
+    assert_eq!(panel.lua_stem(), Some("scheduler_plugin"));
 }
