@@ -1370,6 +1370,9 @@ mod plugin_view_title_tests;
 #[cfg(test)]
 #[path = "tests/cat_menu_tests.rs"]
 mod cat_menu_tests;
+#[cfg(test)]
+#[path = "tests/focus_layout_tests.rs"]
+mod focus_layout_tests;
 /// 空下拉：一块空白小卡在屏上与「点坏了」分不开，要写一句话。
 #[cfg(test)]
 #[path = "tests/select_menu_tests.rs"]

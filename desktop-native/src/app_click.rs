@@ -864,7 +864,8 @@ impl App {
         let anchor = rect(
             g.x_name,
             g.list_top + vis as f32 * g.row_h,
-            name_col_width(&g),
+            // 菜单不用整条名字列那么宽（476px 的空白卡片很难看）：220 够放四项。
+            name_col_width(&g).min(220.0),
             g.row_h,
         );
         self.cat_menu = Some(CatMenu {

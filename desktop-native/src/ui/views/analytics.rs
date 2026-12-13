@@ -146,6 +146,19 @@ pub(crate) fn draw_weekday(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
     }
 }
 
+/// 四条占比行的起点：空态那两句提示占着 72..~114，条子必须落在它下面。
+///
+/// 抽出来只为能被用例钉住 —— 这条是第一次拿真窗口截图验收时撞出来的：
+/// 提示文字与「专注」标签叠成一片，编译、单测、门禁都不会红。
+pub(crate) fn category_rows_top(any_classified: bool, note_y: f32, card_top: f32) -> f32 {
+    let y = (note_y + 10.0).max(card_top + 64.0);
+    if any_classified {
+        y
+    } else {
+        y.max(card_top + 122.0)
+    }
+}
+
 pub(crate) fn draw_heat(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Option<usize>) {
     p.card(r, R_CARD);
     p.text(
@@ -1269,7 +1282,7 @@ fn draw_categories(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot) {
 
     // 四行：三类 + 未归类。每行 = 标签 / 横条 / 时长与占比。
     let row_h = 44.0;
-    let mut y = (note_y + 10.0).max(r.top + 64.0);
+    let mut y = category_rows_top(any_classified, note_y, r.top);
     let bar_x = r.left + pad + 52.0;
     let value_w = 120.0;
     let bar_w = (inner_w - 52.0 - value_w).max(60.0);

@@ -31,6 +31,19 @@ fn a_second_instance_posts_a_message_instead_of_touching_the_other_process() {
     );
 }
 
+/// 自动验收用的互斥体后缀：设了才动名字（空串也算没设），不设时与从前逐字相同。
+#[test]
+fn the_acceptance_instance_suffix_only_applies_when_set() {
+    use crate::hotkey_tray::instance_name_with_suffix;
+    let base = "Global\\FocusFlow.Native.P0.S-1-5-21".to_string();
+    assert_eq!(instance_name_with_suffix(base.clone(), None), base);
+    assert_eq!(instance_name_with_suffix(base.clone(), Some("")), base);
+    assert_eq!(
+        instance_name_with_suffix(base.clone(), Some("uiacc")),
+        format!("{base}.uiacc")
+    );
+}
+
 /// 托盘左键是唤窗，不是开菜单；crate 默认两者都会做。
 #[test]
 fn tray_left_click_does_not_open_the_menu() {

@@ -1069,10 +1069,18 @@ pub(crate) unsafe fn bring_to_front(hwnd: HWND) {
 /// `Global\\` 在受限会话/沙箱里可能建不出来（没有 SeCreateGlobalPrivilege），这时回退到
 /// 本会话命名空间 `Local\\`；两处都失败才放弃单实例保护（照常启动并留一条日志）。
 pub(crate) fn already_running() -> Option<HANDLE> {
+    // 自动验收钩子：`FOCUSFLOW_INSTANCE_SUFFIX` 让第二份进程用另一个互斥体名，
+    // 从而能与已安装的正实例同时跑（验收用临时数据目录，不碰正实例的数据）。
+    // 不设这个变量时名字与从前逐字相同；它只影响"抢不抢得到那一位"，不碰任何数据。
+    let tag = std::env::var("FOCUSFLOW_INSTANCE_SUFFIX")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let sid = current_user_sid_string();
     let mut why = String::new();
     for scope in ["Global", "Local"] {
-        let name = instance_mutex_name(scope, sid.as_deref());
+        let name =
+            instance_name_with_suffix(instance_mutex_name(scope, sid.as_deref()), tag.as_deref());
         let wide = HSTRING::from(name.as_str());
         match unsafe { CreateMutexW(None, true, PCWSTR(wide.as_ptr())) } {
             Ok(handle) => {
@@ -1093,6 +1101,14 @@ pub(crate) fn already_running() -> Option<HANDLE> {
 }
 
 /// 互斥体名字：带当前用户 SID；SID 拿不到就退回不带后缀的旧名（行为与旧版一致）。
+pub(crate) fn instance_name_with_suffix(name: String, tag: Option<&str>) -> String {
+    // 空 tag 视为没设：`FOCUSFLOW_INSTANCE_SUFFIX=` 不该把名字变成结尾多一个点。
+    match tag.filter(|t| !t.is_empty()) {
+        Some(tag) => format!("{name}.{tag}"),
+        None => name,
+    }
+}
+
 pub(crate) fn instance_mutex_name(scope: &str, sid: Option<&str>) -> String {
     match sid {
         Some(sid) => format!("{scope}\\FocusFlow.Native.P0.{sid}"),
