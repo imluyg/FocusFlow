@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     capture_config, is_self_sequence, note_self_sequence, now_ms, privacy_verdict, source_allowed,
-    text_verdict, PrivacyFlags, TextVerdict,
+    text_verdict, CaptureConfig, PrivacyFlags, TextVerdict,
 };
 
 /// CF_UNICODETEXT（WinUser.h：13）、CF_DIB（8）、CF_HDROP（15）、CF_BITMAP（2）。
@@ -445,35 +445,90 @@ unsafe extern "system" fn watcher_proc(
     }
 }
 
+/// 监听线程上开剪贴板只试两次、失败间隔 40 ms（合计约 40 ms）。再失败就交给后台重试：
+/// 在消息循环里睡满一秒的代价不是"晚一秒"，而是那一秒里新的 `WM_CLIPBOARDUPDATE`
+/// 只会排队，用户连按几次复制最后只剩最后那一笔（中间几条全丢）。
+const OPEN_TRIES: u32 = 2;
+const OPEN_GAP_MS: u64 = 40;
+
+/// 后台重试在跑。同一时刻只允许一个：剪贴板只有一份，后到的失败没有额外信息。
+static RETRY_QUEUED: AtomicBool = AtomicBool::new(false);
+
 fn capture_once() {
+    match capture_attempt() {
+        super::CaptureAttempt::Busy => queue_retry(),
+        super::CaptureAttempt::Opened | super::CaptureAttempt::Aborted => {}
+    }
+}
+
+/// 一次采集尝试：拿到剪贴板就顺手把这一笔读完（`Opened`），被占着就交回 `Busy`。
+///
+/// 监听线程与后台重试线程共用这一支 —— 两边必须是同一份判定（开关/暂停/自写抑制/
+/// 隐私格式/各类上限），否则"后台补录"会绕开监听线程上那几道闸。
+fn capture_attempt() -> super::CaptureAttempt {
     let cfg = capture_config();
     if !cfg.enabled || super::is_paused() {
-        return;
+        return super::CaptureAttempt::Aborted;
     }
     let owner = super::super::capture::win::clip_owner_hwnd().ok();
-    let mut opened = false;
-    for attempt in 0..6u32 {
+    if !open_clipboard(owner) {
+        return super::CaptureAttempt::Busy;
+    }
+    capture_opened(&cfg);
+    super::CaptureAttempt::Opened
+}
+
+fn open_clipboard(owner: Option<HWND>) -> bool {
+    for attempt in 0..OPEN_TRIES {
         if unsafe { OpenClipboard(owner) }.is_ok() {
-            opened = true;
-            break;
+            return true;
         }
-        if attempt < 5 {
-            std::thread::sleep(Duration::from_millis(40));
+        if attempt + 1 < OPEN_TRIES {
+            std::thread::sleep(Duration::from_millis(OPEN_GAP_MS));
         }
     }
-    if !opened {
-        // 这一笔真的丢了，要说出来；日志按 30 秒节流，别让占用它的程序刷满文件。
-        super::note_capture_issue("剪贴板被别的程序占用，这一笔没收录");
-        let now = now_ms();
-        let prev = LAST_BUSY_LOG_MS.load(std::sync::atomic::Ordering::Acquire);
-        let prev = (prev > 0).then_some(prev);
-        if super::should_log(prev, now, 30_000) {
-            LAST_BUSY_LOG_MS.store(now, std::sync::atomic::Ordering::Release);
-            tracing::info!("剪贴板被别的程序占用（OpenClipboard 重试 6 次都失败），这一笔跳过");
-        }
+    false
+}
+
+/// 起一段后台重试；线程起不来就直接按"这一笔丢了"处理（不许静默）。
+fn queue_retry() {
+    if RETRY_QUEUED.swap(true, Ordering::AcqRel) {
         return;
     }
+    let spawned = std::thread::Builder::new()
+        .name("clipboard-retry".into())
+        .spawn(|| {
+            let (outcome, tries) = super::run_retry_plan(&mut || capture_attempt(), &mut |ms| {
+                std::thread::sleep(Duration::from_millis(ms))
+            });
+            if outcome == super::RetryOutcome::GaveUp {
+                note_busy_after_retries(tries);
+            }
+            RETRY_QUEUED.store(false, Ordering::Release);
+        });
+    if let Err(e) = spawned {
+        RETRY_QUEUED.store(false, Ordering::Release);
+        tracing::error!("剪贴板重试线程起不来：{e}");
+        note_busy_after_retries(0);
+    }
+}
 
+/// 监听线程与后台重试都没拿到锁：这是"这一笔真的丢了"，提示一次；日志按 30 秒节流。
+fn note_busy_after_retries(tries: usize) {
+    super::note_capture_issue("剪贴板被别的程序占用，这一笔没收录");
+    let now = now_ms();
+    let prev = LAST_BUSY_LOG_MS.load(Ordering::Acquire);
+    let prev = (prev > 0).then_some(prev);
+    if super::should_log(prev, now, 30_000) {
+        LAST_BUSY_LOG_MS.store(now, Ordering::Release);
+        tracing::info!(
+            "剪贴板被别的程序占用（监听线程 {OPEN_TRIES} 次 + 后台 {tries} 次都失败），这一笔跳过"
+        );
+    }
+}
+
+/// 剪贴板已经开着：读一份内容并交给入库通道（原来是 `capture_once` 的后半段，判定未改）。
+fn capture_opened(cfg: &CaptureConfig) {
     // 采集起点号必须在读剪贴板**之前**领：清空若发生在解码/落盘期间，这件仍算
     // "清空开始前就在读的那一笔"（起点比清空界小）；反之，清空进行中才开始的采集
     // 起点比界大，会照常入库。代次那一套（只能等删除成功才推进）已经废弃，理由见

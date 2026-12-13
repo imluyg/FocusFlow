@@ -77,6 +77,55 @@ use guard::{
     next_capture_order, record_clear_capture_start, record_clear_sequence, update_capture_notice,
 };
 
+/// 后台重试的节拍：3 次、每次 500 ms（合计 ≤1.5 s）。监听线程**不**睡这一段，
+/// 失败就入队（见 `win::queue_retry`）；节拍放这里是为了让用例能数清楚总预算。
+pub(crate) const CAPTURE_RETRY_DELAYS_MS: [u64; 3] = [500, 500, 500];
+
+/// 一次剪贴板采集尝试的结局（监听线程与后台重试共用同一支 `capture_attempt`）。
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureAttempt {
+    /// 拿到了剪贴板（不管里面有没有要收的内容）：这一笔到此为止。
+    Opened,
+    /// 被别的程序占着：值得后台再试。
+    Busy,
+    /// 采集关掉/暂停/这一笔不该收：安静停下，不提示。
+    Aborted,
+}
+
+/// 后台重试走完之后的结局。
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryOutcome {
+    /// 某次尝试拿到了剪贴板。
+    Opened,
+    /// 整个预算都还被占用：这一笔真的丢了，调用方发一次提示。
+    GaveUp,
+    /// 中途采集被关掉/暂停：安静停下。
+    Aborted,
+}
+
+/// 按固定节拍重试，直到拿到剪贴板、被暂停、或用完预算。
+///
+/// `attempt` 与 `wait` 是参数而不是内联线程：真实调用方传 `capture_attempt` 与
+/// `thread::sleep`，用例传脚本化的结局序列与记账的 `wait` —— 判定（试几次、还要不要
+/// 提示）因此不需要真的去抢全局剪贴板，也不会把用户正在粘的东西搅乱。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn run_retry_plan(
+    attempt: &mut impl FnMut() -> CaptureAttempt,
+    wait: &mut impl FnMut(u64),
+) -> (RetryOutcome, usize) {
+    for (i, delay) in CAPTURE_RETRY_DELAYS_MS.iter().enumerate() {
+        wait(*delay);
+        match attempt() {
+            CaptureAttempt::Opened => return (RetryOutcome::Opened, i + 1),
+            CaptureAttempt::Aborted => return (RetryOutcome::Aborted, i + 1),
+            CaptureAttempt::Busy => {}
+        }
+    }
+    (RetryOutcome::GaveUp, CAPTURE_RETRY_DELAYS_MS.len())
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

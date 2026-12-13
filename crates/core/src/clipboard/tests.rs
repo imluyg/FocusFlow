@@ -1316,3 +1316,64 @@ fn the_window_start_counts_calendar_days_not_24h_blocks() {
     assert_eq!(window_since_day(d(2026, 3, 9), 0), "2026-03-09");
     assert_eq!(window_since_day(d(2026, 3, 9), -5), "2026-03-09");
 }
+
+/// 后台重试的预算与判定：3×500 ms 用完才放弃，中途成功/暂停立刻停。
+///
+/// 这三条钉的是「会不会提示」与「试几次」—— O-3 的产品口径就在这两处：重试成功要补录
+/// （不该弹"丢了"），采集被关掉/暂停要安静停下（不该在关掉功能之后还提示）。
+#[test]
+fn the_clipboard_retry_plan_spends_its_budget_once() {
+    let mut waits = Vec::new();
+    let (outcome, tries) = run_retry_plan(&mut || CaptureAttempt::Busy, &mut |ms| waits.push(ms));
+    assert_eq!(outcome, RetryOutcome::GaveUp);
+    assert_eq!(tries, 3, "三次都失败才放弃");
+    assert_eq!(waits, CAPTURE_RETRY_DELAYS_MS.to_vec());
+    assert!(
+        waits.iter().sum::<u64>() <= 1_500,
+        "后台重试总预算不许超过 1.5 秒（评审的验收口径）"
+    );
+}
+
+#[test]
+fn a_successful_retry_stops_before_the_rest_of_the_budget() {
+    let mut script = [
+        CaptureAttempt::Busy,
+        CaptureAttempt::Opened,
+        CaptureAttempt::Busy,
+    ]
+    .into_iter();
+    let mut waits = 0usize;
+    let (outcome, tries) = run_retry_plan(&mut || script.next().unwrap(), &mut |_| waits += 1);
+    assert_eq!(outcome, RetryOutcome::Opened, "成功之后不该再报丢");
+    assert_eq!(tries, 2);
+    assert_eq!(waits, 2, "第二条就拿到了，第三段预算不该再等");
+}
+
+#[test]
+fn pausing_capture_stops_the_retries_without_a_notice() {
+    let mut script = [CaptureAttempt::Busy, CaptureAttempt::Aborted].into_iter();
+    let (outcome, tries) = run_retry_plan(&mut || script.next().unwrap(), &mut |_| {});
+    assert_eq!(
+        outcome,
+        RetryOutcome::Aborted,
+        "暂停是安静停下，不是「丢了」"
+    );
+    assert_eq!(tries, 2, "暂停之后不再花剩下的预算");
+}
+
+/// 接线守卫：监听线程不许再自己睡满整段重试预算，失败必须入队交给后台。
+#[test]
+fn the_watcher_no_longer_blocks_its_message_loop_on_the_retry_budget() {
+    let src = include_str!("win.rs").replace("\r\n", "\n");
+    let at = src.find("fn capture_once()").expect("监听入口不见了");
+    let body = &src[at..at + src[at..].find("\n}").expect("capture_once 没收敛")];
+    assert!(
+        !body.contains("OpenClipboard"),
+        "监听线程又自己开剪贴板：失败时会在消息循环里睡完整段预算"
+    );
+    assert!(body.contains("queue_retry"), "失败那一支没入队");
+    assert!(
+        src.contains("super::run_retry_plan("),
+        "后台重试没走统一步长（3×500 ms），预算会漂"
+    );
+}
