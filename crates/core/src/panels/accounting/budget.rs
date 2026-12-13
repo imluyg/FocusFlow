@@ -156,7 +156,7 @@ pub(crate) fn budget_view(p: &AccountingPanel) -> PluginView {
 }
 
 /// 要摆的名字：先按分类清单的顺序，再补上「预算还挂着但分类已被删」的（不摆出来就永远清不掉）。
-fn budget_cat_names(p: &AccountingPanel) -> Vec<String> {
+pub(crate) fn budget_cat_names(p: &AccountingPanel) -> Vec<String> {
     let (all, _) = cats_readout();
     let mut names: Vec<String> = Vec::new();
     for c in all {

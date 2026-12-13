@@ -71,6 +71,40 @@ fn modal_field_labels(w: &Widget) -> Vec<String> {
     }
 }
 
+fn kv(v: &PluginView, key: &str) -> String {
+    v.widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::KeyValue(k, val) if k == key => Some(val.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("视图上没有「{key}」这一格"))
+}
+
+fn all_tables(v: &PluginView) -> Vec<(Vec<String>, Vec<Vec<String>>)> {
+    v.widgets
+        .iter()
+        .filter_map(|w| match w {
+            Widget::Table { headers, rows, .. } => Some((headers.clone(), rows.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn add_in(item: &str, rtype: &str, amount: f64, cat: &str, sub: &str) -> i64 {
+    accounting::add_expense_outcome(
+        rtype,
+        item,
+        None,
+        &super::today(),
+        amount,
+        Some(cat),
+        Some(sub),
+        None,
+    )
+    .expect("插一条带分类的")
+}
+
 fn table_ids(v: &PluginView) -> Vec<String> {
     v.widgets
         .iter()
@@ -476,6 +510,208 @@ fn the_panel_declares_its_id_title_and_cadence() {
 #[test]
 fn the_page_size_matches_the_lua_constant() {
     assert_eq!(PAGE_SIZE, 10);
+}
+
+// ===== 统计子页 =====
+
+#[test]
+fn the_stats_page_skeleton_matches_the_lua_baseline() {
+    let (_lock, _tmp) = setup("acc_stats_skeleton");
+    add_in("午饭", "支出", 12.5, "食品饮料", "午餐");
+    let this = chrono::Local::now().format("%Y-%m").to_string();
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    let v = p.view();
+    assert_eq!(v.title, format!("记账本 - 统计（{this}）"));
+    match &v.widgets[0] {
+        Widget::Heading(t) => assert_eq!(t, &format!("统计月份 {this}（本月）")),
+        _ => panic!("第一格应是月份标题"),
+    }
+    assert_eq!(
+        row_texts(&v, 1),
+        vec![
+            "‹ 上一月".to_string(),
+            "下一月 ›".to_string(),
+            "回到本月".to_string(),
+            "← 返回记账".to_string(),
+        ]
+    );
+    assert_eq!(kv(&v, "本月支出"), "12.50");
+    assert_eq!(kv(&v, "本月收入"), "0.00");
+    assert_eq!(kv(&v, "本月结余"), "-12.50");
+    assert_eq!(kv(&v, "记录数"), "1");
+    assert_eq!(
+        kv(&v, "最大一笔"),
+        format!("午饭 12.50（{}）", super::today())
+    );
+
+    let chart = v.widgets.iter().find_map(|w| match w {
+        Widget::Chart {
+            kind,
+            labels,
+            points,
+        } => Some((kind.clone(), labels.clone(), points.clone())),
+        _ => None,
+    });
+    let (kind, labels, points) = chart.expect("该有趋势图");
+    assert_eq!(kind, "bar");
+    assert_eq!(labels.len(), super::stats::STAT_MONTHS as usize);
+    assert_eq!(labels.last().unwrap(), &this[2..]);
+    assert_eq!(points.len(), labels.len());
+
+    let (headers, rows) = table(&v);
+    assert_eq!(headers, vec!["分类", "支出", "占比"]);
+    assert_eq!(rows[0], vec!["食品饮料", "12.50", "100.0%"]);
+    assert!(!modal_parts(modal(&v, "result_modal")).3);
+}
+
+/// 库根本打不开（落点被目录占住）：整份统计只能印原因，一格数都不许给。
+#[test]
+fn the_stats_page_flags_a_broken_library() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_stats_broken");
+    std::fs::create_dir_all(accounting::db_path()).expect("把库的落点占成目录");
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    let v = p.view();
+    assert!(
+        labels(&v)
+            .iter()
+            .any(|t| t.starts_with("这一份统计读不出来：")),
+        "{:?}",
+        labels(&v)
+    );
+    assert!(!v.widgets.iter().any(|w| matches!(w, Widget::KeyValue(..))));
+}
+
+/// 库能开、表还没有：每段各说一句，格子里写「读不出来」，不许印 0。
+#[test]
+fn a_partially_readable_stats_page_names_each_section() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_stats_no_tables");
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    let v = p.view();
+    assert!(
+        labels(&v)
+            .iter()
+            .any(|t| t.starts_with("这份统计没读全：本月合计没读全")),
+        "{:?}",
+        labels(&v)
+    );
+    assert_eq!(kv(&v, "本月支出"), "读不出来");
+    assert_eq!(kv(&v, "最大一笔"), "读不出来");
+    assert!(labels(&v)
+        .iter()
+        .any(|t| t == "趋势这次没读出来（原因见上面），不是这 12 个月没有支出"));
+    assert!(labels(&v)
+        .iter()
+        .any(|t| t == "分类排行这次没读出来（原因见上面），不是这个月没有分类支出"));
+}
+
+#[test]
+fn month_switching_moves_the_heading() {
+    let (_lock, _tmp) = setup("acc_stats_months");
+    let this = chrono::Local::now().format("%Y-%m").to_string();
+    let prev = super::shift_month(&this, -1);
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    p.action("stat_prev");
+    let v = p.view();
+    match &v.widgets[0] {
+        Widget::Heading(t) => assert_eq!(t, &format!("统计月份 {prev}（历史月份）")),
+        _ => panic!("第一格应是月份标题"),
+    }
+    p.action("stat_today");
+    let v = p.view();
+    match &v.widgets[0] {
+        Widget::Heading(t) => assert_eq!(t, &format!("统计月份 {this}（本月）")),
+        _ => panic!("第一格应是月份标题"),
+    }
+}
+
+#[test]
+fn monthly_detail_reports_the_month_and_its_ring() {
+    let (_lock, _tmp) = setup("acc_stats_monthly");
+    add_in("午饭", "支出", 12.5, "食品饮料", "午餐");
+    let this = chrono::Local::now().format("%Y-%m").to_string();
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    p.action("monthly_detail");
+    assert_eq!(p.result_title, format!("月度汇总 {this}"));
+    let text = p.result_text.clone();
+    for line in [
+        format!("【{this} 月度汇总】"),
+        "  总支出：12.50".to_string(),
+        "  总收入：0.00".to_string(),
+        "  净额：-12.50".to_string(),
+        "  记录数：1".to_string(),
+        "  较上月：上月没有支出记录，环比不适用".to_string(),
+        "分类明细（净额，收入为正/支出为负）：".to_string(),
+        "  食品饮料: -12.50".to_string(),
+    ] {
+        assert!(text.contains(&line), "缺这一行：{line}\n---\n{text}");
+    }
+    let v = p.view();
+    let (_, _, content, open) = modal_parts(modal(&v, "result_modal"));
+    assert!(open);
+    assert_eq!(content, text);
+}
+
+#[test]
+fn monthly_detail_without_records_says_instead_of_zero() {
+    let (_lock, _tmp) = setup("acc_stats_monthly_empty");
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    p.action("monthly_detail");
+    assert!(p.result_text.contains("  较上月：本月还没有支出"));
+    assert!(p.result_text.contains("（本月暂无分类明细）"));
+}
+
+#[test]
+fn clicking_a_ranking_row_filters_the_list() {
+    let (_lock, _tmp) = setup("acc_stats_rank_click");
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    p.set_field("ov_cat", "食品饮料");
+    assert!(!p.stats_open);
+    assert_eq!(p.f_cat, "食品饮料");
+    assert_eq!(p.f_sub, "全部");
+    assert_eq!(p.page, 1);
+    assert_eq!(
+        p.list_msg,
+        "已按分类「食品饮料」筛选（在统计子页点的那一行）"
+    );
+    assert_eq!(p.view().title, "记账本");
+}
+
+#[test]
+fn the_stats_page_compares_total_and_category_budgets() {
+    let (_lock, _tmp) = setup("acc_stats_budget");
+    let mut prefs = Prefs::default();
+    prefs.budget.total = 100.0;
+    prefs.budget.cats.insert("食品饮料".to_string(), 300.0);
+    prefs.save().expect("写偏好");
+    add_in("午饭", "支出", 30.0, "食品饮料", "午餐");
+
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    let v = p.view();
+    assert!(
+        labels(&v)
+            .iter()
+            .any(|t| t == "预算 100.00：已用 30.00（30.0%），还剩 70.00"),
+        "{:?}",
+        labels(&v)
+    );
+    let budget_table = all_tables(&v)
+        .into_iter()
+        .find(|(h, _)| h == &vec!["分类", "预算", "已用", "剩余"])
+        .expect("该有分类预算表");
+    assert_eq!(
+        budget_table.1[0],
+        vec!["食品饮料", "300.00", "30.00", "270.00"]
+    );
 }
 
 // ===== 快速记账：一行写法 =====

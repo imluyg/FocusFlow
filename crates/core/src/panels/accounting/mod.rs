@@ -17,6 +17,7 @@ use crate::ui_model::{PluginView, Widget};
 pub(crate) mod budget;
 pub(crate) mod query;
 pub(crate) mod quick;
+pub(crate) mod stats;
 
 /// 列表每页条数（Lua 的 `PAGE_SIZE`）。
 pub(crate) const PAGE_SIZE: i64 = 10;
@@ -86,6 +87,9 @@ pub struct AccountingPanel {
     /// 结果弹窗（月度汇总 / 距今多久）。
     pub(crate) result_text: String,
     pub(crate) result_title: String,
+    // ===== 统计子页 =====
+    pub(crate) stats_open: bool,
+    pub(crate) stat_month: String,
     // ===== 模板子页 =====
     pub(crate) tpl_open: bool,
     pub(crate) tpl_sel: String,
@@ -122,6 +126,8 @@ impl AccountingPanel {
             q_input: String::new(),
             result_text: String::new(),
             result_title: "统计结果".to_string(),
+            stats_open: false,
+            stat_month: stats::this_month(),
             tpl_open: false,
             tpl_sel: String::new(),
             tpl_msg: String::new(),
@@ -166,6 +172,9 @@ impl Panel for AccountingPanel {
         if self.budget_open {
             return budget::budget_view(self);
         }
+        if self.stats_open {
+            return stats::stats_view(self);
+        }
         if self.tpl_open {
             return quick::templates_view(self);
         }
@@ -190,6 +199,10 @@ impl Panel for AccountingPanel {
             budget::on_action(self, id);
             return;
         }
+        if stats::handles(id) {
+            stats::on_action(self, id);
+            return;
+        }
         query::on_action(self, id);
     }
 
@@ -200,6 +213,10 @@ impl Panel for AccountingPanel {
         }
         if budget::field_handled(field) {
             budget::set_field(self, field, value);
+            return;
+        }
+        if stats::field_handled(field) {
+            stats::set_field(self, field, value);
             return;
         }
         query::set_field(self, field, value);
@@ -380,6 +397,8 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.edit_msg.clear();
     p.pending_del = None;
     p.q_input.clear();
+    p.stats_open = false;
+    p.stat_month = stats::this_month();
     p.tpl_open = false;
     p.tpl_sel.clear();
     p.tpl_msg.clear();
