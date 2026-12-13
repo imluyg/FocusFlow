@@ -20,9 +20,11 @@ fn esc_and_the_back_button_share_one_plugin_view_cleanup() {
              （四个都既置 None 又清状态）；另有两处互斥入口各只做一半：打开详情只置 None、\
              打开视图只清状态，所以这一行与下一行同为 5"
     );
+    // 6 = 上面那 5 个关面板入口 + 打开内置页面那一处：迁移期多了一个"进入"的口子，
+    // 它同样要先清上一次的滚动/下拉/弹窗/选中，否则新页面会带着上一页的滚动位进来。
     assert_eq!(
         flat.matches("reset_plugin_view_state()").count(),
-        5,
+        6,
         "清理要么被手抄成几份、要么少了一处：实得 {}",
         flat.matches("reset_plugin_view_state()").count()
     );

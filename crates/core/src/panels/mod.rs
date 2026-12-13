@@ -15,6 +15,11 @@ use crate::ui_model::PluginView;
 pub mod edge;
 pub mod pomodoro;
 
+/// 「面板已关闭」：前端在关闭路径上发给页面，让页面清掉上一次的提示与草稿。
+///
+/// 与插件的 `__panel_closed` 是同一个约定（迁移期两边并存），所以字面量必须一字不差。
+pub const PANEL_CLOSED: &str = "__panel_closed";
+
 /// 一个内置页面。
 ///
 /// 口径与插件的三个入口逐一对应：`view` = `get_view`、`action` = `on_action`、`set_field` = `set_field`。
@@ -32,6 +37,14 @@ pub trait Panel {
     fn action(&mut self, id: &str);
     /// 输入框回写（等价于插件的 `set_field`）。默认什么都不做。
     fn set_field(&mut self, _field: &str, _value: &str) {}
+
+    /// 迁移期：这一页顶掉的是哪一份内置插件的文件 stem（`pomodoro_plugin` 这种）。
+    ///
+    /// 两个用处：清单里把被顶掉的那一行藏起来（否则同一页出现两次），以及「点的是清单那一行、
+    /// 开的是原生页面」这一步要认得出是同一个东西。P5 删掉插件系统后这一问自然消失。
+    fn lua_stem(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// 内置页面注册表：启动时建一份，渲染与动作按 `id` 找回去。
@@ -55,6 +68,32 @@ impl Registry {
     /// 已注册页面的 id（顺序即展示顺序）。
     pub fn ids(&self) -> Vec<&'static str> {
         self.panels.iter().map(|p| p.id()).collect()
+    }
+
+    /// 这个页面的自刷间隔（毫秒）；没注册过返回 None。
+    pub fn refresh_ms(&self, id: &str) -> Option<u32> {
+        self.panels
+            .iter()
+            .find(|p| p.id() == id)
+            .map(|p| p.refresh_ms())
+    }
+
+    /// 这个 id 注册过没有（渲染与动作分发都先问这一句）。
+    pub fn has(&self, id: &str) -> bool {
+        self.panels.iter().any(|p| p.id() == id)
+    }
+
+    /// 按「被顶掉的内置插件 stem」找页面：清单里点一行时用它认领。
+    pub fn id_for_lua_stem(&self, stem: &str) -> Option<&'static str> {
+        self.panels
+            .iter()
+            .find(|p| p.lua_stem() == Some(stem))
+            .map(|p| p.id())
+    }
+
+    /// 已注册页面的 (id, 标题)：页面选择区按这个顺序排。
+    pub fn titles(&self) -> Vec<(&'static str, &'static str)> {
+        self.panels.iter().map(|p| (p.id(), p.title())).collect()
     }
 
     /// 按 id 取页面。

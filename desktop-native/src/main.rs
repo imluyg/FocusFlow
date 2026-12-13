@@ -645,7 +645,17 @@ struct App {
     /// 这一轮进程里有没有把启用的插件真正加载过（加载才会出错，插件页要给原因）。
     plugins_loaded: bool,
     /// 正在看哪个插件的视图（None = 插件清单）。
+    ///
+    /// 已经原生的内置页面在这里存的是**页面 id**（`edge_history` / `pomodoro`），
+    /// 视图从 `panel_view` 取；其余仍是插件名，视图由 Lua 管理器交回。
     plugin_open: Option<String>,
+    /// 已原生的内置页面。迁移期与 Lua 插件并存：点进去走这里，Lua 那一份只当清单里的元数据
+    /// （清单照旧由 `plugin_rows` 从 plugins/ 目录扫出来，P5 删了 .lua 之后再换成内置清单）。
+    panels: focusflow_core::panels::Registry,
+    /// 打开着的内置页面这一帧的视图（`None` = 当前打开的不是内置页面）。
+    panel_view: Option<(String, focusflow_core::ui_model::PluginView)>,
+    /// 内置页面上一帧出图的时刻（自刷节拍读页面自己声明的 `refresh_ms`）。
+    panel_refreshed_at: std::time::Instant,
     /// 正在看哪一格的详情（None = 不在详情页）。
     ///
     /// 存的是 stem 而不是展示名：详情页要拿它去问台账，而展示名是插件自己写的常量，

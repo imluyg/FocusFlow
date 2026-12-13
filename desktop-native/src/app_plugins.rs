@@ -136,7 +136,8 @@ impl App {
                 .and_then(|pm| pm.get_plugin(&name))
                 .and_then(|p| p.view.as_ref())
                 .is_some();
-            if !alive {
+            // 内置页面没有 Lua 那一份，`pm` 里当然查不到它 —— 它只要还注册着就算活着。
+            if !alive && !self.panels.has(&name) {
                 self.plugin_open = None;
                 self.reset_plugin_view_state();
             }
@@ -499,6 +500,57 @@ impl App {
         }
     }
 
+    /// 清单里点了一行：已经原生的页面走原生（不装插件、不建 VM），其余照旧。
+    pub(crate) fn open_plugin_row(&mut self, hwnd: HWND, name: &str, stem: &str) {
+        if let Some(id) = self.panels.id_for_lua_stem(stem) {
+            self.open_panel_view(hwnd, id);
+        } else {
+            self.open_plugin_view(hwnd, name);
+        }
+    }
+
+    /// 打开一个内置页面：出这一帧的视图，再把"开着哪一页"记成页面 id。
+    ///
+    /// 与 `open_plugin_view` 的分工：这里不碰 `pm`（没有 `ensure_loaded`、没有 `refresh_view`），
+    /// 所以一个已经原生的页面根本不进 Lua 的加载路径。
+    pub(crate) fn open_panel_view(&mut self, hwnd: HWND, id: &'static str) {
+        self.plugin_detail_open = None;
+        self.plugin_detail_source = None;
+        self.reset_plugin_view_state();
+        self.panel_view = self.panels.get(id).map(|p| (id.to_string(), p.view()));
+        self.panel_refreshed_at = std::time::Instant::now();
+        self.plugin_open = Some(id.to_string());
+        tracing_note(&format!("打开内置页面：{id} view_open=1"));
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    /// 重算当前打开的内置页面那一帧（自刷节拍与动作之后都走这里）。
+    pub(crate) fn refresh_panel_view(&mut self) {
+        let Some(id) = self
+            .plugin_open
+            .clone()
+            .filter(|name| self.panels.has(name))
+        else {
+            self.panel_view = None;
+            return;
+        };
+        self.panel_view = self.panels.get(&id).map(|p| (id.clone(), p.view()));
+        self.panel_refreshed_at = std::time::Instant::now();
+    }
+
+    /// 当前打开的是内置页面时，它到点该重算了吗。
+    pub(crate) fn panel_view_due(&self) -> bool {
+        let Some(id) = self.plugin_open.as_deref().filter(|n| self.panels.has(n)) else {
+            return false;
+        };
+        let Some(ms) = self.panels.refresh_ms(id) else {
+            return false;
+        };
+        self.panel_refreshed_at.elapsed().as_millis() as u64 >= u64::from(ms)
+    }
+
     pub(crate) fn open_plugin_view(&mut self, hwnd: HWND, name: &str) {
         // 视图与详情互斥（见 `open_plugin_detail` 那一句）。
         self.plugin_detail_open = None;
@@ -652,6 +704,21 @@ impl App {
 
     /// 下拉选中 / 任何字段回写：交给插件，再让插件重算视图。
     pub(crate) fn set_plugin_field(&mut self, hwnd: HWND, plugin: &str, field: &str, value: &str) {
+        if self.panels.has(plugin) {
+            if let Some(panel) = self.panels.get(plugin) {
+                panel.set_field(field, value);
+            }
+            if self.plugin_open.as_deref() == Some(plugin) {
+                self.refresh_panel_view();
+            }
+            tracing_note(&format!(
+                "内置页面字段已回写：{plugin} / {field} = {value:?}"
+            ));
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return;
+        }
         let res = match self.pm.as_mut() {
             Some(pm) => pm.plugin_set_field(plugin, field, value),
             None => Err("没有插件管理器".to_string()),
@@ -744,7 +811,25 @@ impl App {
     }
 
     /// 插件视图里的按钮：把动作 id 交给插件，再把视图重算一遍。
+    ///
+    /// 已经原生的页面在这里改道：动作交给页面自己，视图从 core 重算 —— 不进 Lua。
     pub(crate) fn run_plugin_action(&mut self, hwnd: HWND, name: &str, action: &str) {
+        if self.panels.has(name) {
+            if let Some(panel) = self.panels.get(name) {
+                panel.action(action);
+            }
+            if self.plugin_open.as_deref() == Some(name) {
+                self.refresh_panel_view();
+            }
+            tracing_note(&format!("内置页面动作：{name} / {action}"));
+            self.plugin_sel.clear();
+            self.pv_targets_key = None;
+            self.pv_hover = None;
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return;
+        }
         let res = match self.pm.as_mut() {
             Some(pm) => pm.plugin_action(name, action),
             None => Err("没有插件管理器".to_string()),
@@ -775,6 +860,8 @@ impl App {
     /// 换视图看 / 关掉视图时，把视图里的临时状态清干净：滚动、下拉、弹窗、表格选中行。
     /// 选中态不跨视图留存（与旧版前端一致：关掉面板就不留选中），分组之间也一次全清。
     pub(crate) fn reset_plugin_view_state(&mut self) {
+        // 内置页面那一帧跟着视图一起收：留着的话关掉页面之后 `paint` 还在画旧的那一帧。
+        self.panel_view = None;
         self.pv_scroll = 0;
         self.pv_select = None;
         self.pv_modal = None;

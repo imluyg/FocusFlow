@@ -418,6 +418,9 @@ impl App {
                 plugin_err: None,
                 plugins_loaded: false,
                 plugin_open: None,
+                panels: focusflow_core::panels::Registry::builtin(),
+                panel_view: None,
+                panel_refreshed_at: std::time::Instant::now(),
                 plugin_detail_open: None,
                 plugin_detail_source: None,
                 plugin_detail_installed: false,
@@ -708,12 +711,17 @@ impl App {
                 cpm: collect::cpm(),
                 settings_cat: self.settings_cat,
             };
-            let pv = self.plugin_open.as_ref().and_then(|name| {
-                self.pm
-                    .as_ref()
-                    .and_then(|pm| pm.get_plugin(name))
-                    .and_then(|p| p.view.as_ref().map(|v| (name.as_str(), v)))
-            });
+            // 内置页面在这一头出图（`panel_view` 只在打开的是内置页面时才有值）；
+            // 其余页面仍旧从 Lua 管理器取那一帧。
+            let pv = match self.panel_view.as_ref() {
+                Some((name, view)) => Some((name.as_str(), view)),
+                None => self.plugin_open.as_ref().and_then(|name| {
+                    self.pm
+                        .as_ref()
+                        .and_then(|pm| pm.get_plugin(name))
+                        .and_then(|p| p.view.as_ref().map(|v| (name.as_str(), v)))
+                }),
+            };
             // 刷新之后内容可能变短，旧偏移会把整页推到可见区上面：画出来是一张空卡片，
             // 要再滚一下滚轮才回来。每帧按当前内容夹一次，命中那一侧读的也是这个值。
             let pv_scroll = match pv {

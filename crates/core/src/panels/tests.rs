@@ -531,6 +531,23 @@ fn the_duration_drafts_are_echoed_into_the_inputs() {
 }
 
 /// 面板本体：id / 标题 / 自刷节拍与插件的 `PLUGIN_REFRESH_MS` 一致。
+/// 迁移期的认领表：清单里那一行的 stem 要能找回原生页面（否则点进去还是开 Lua 那一份）。
+#[test]
+fn the_registry_maps_lua_stems_to_native_pages() {
+    let reg = Registry::builtin();
+    assert_eq!(reg.id_for_lua_stem("pomodoro_plugin"), Some("pomodoro"));
+    assert_eq!(
+        reg.id_for_lua_stem("edge_history_plugin"),
+        Some("edge_history")
+    );
+    assert_eq!(reg.id_for_lua_stem("accounting_plugin"), None);
+    assert!(reg.has("pomodoro"));
+    assert!(!reg.has("nope"));
+    assert_eq!(reg.refresh_ms("edge_history"), Some(1000));
+    assert_eq!(reg.titles().len(), 2);
+}
+
+/// 面板本体：id / 标题 / 自刷节拍与插件的 `PLUGIN_REFRESH_MS` 一致。
 #[test]
 fn the_pomodoro_panel_declares_its_id_title_and_cadence() {
     let panel = PomodoroPanel::new();

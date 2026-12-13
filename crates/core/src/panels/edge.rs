@@ -11,7 +11,7 @@ use crate::panels::Panel;
 use crate::ui_model::{PluginView, Widget};
 
 /// 「面板已关闭」由前端在关闭路径上发来（Lua 版同样用它清掉上一次的提示）。
-pub(crate) const PANEL_CLOSED: &str = "__panel_closed";
+pub(crate) use super::PANEL_CLOSED;
 
 /// 这一页的提示语：`None` = 没有提示。
 pub struct EdgePanel {
@@ -169,6 +169,10 @@ impl Panel for EdgePanel {
 
     fn refresh_ms(&self) -> u32 {
         1000
+    }
+
+    fn lua_stem(&self) -> Option<&'static str> {
+        Some("edge_history_plugin")
     }
 
     fn view(&mut self) -> PluginView {

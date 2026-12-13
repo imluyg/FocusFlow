@@ -11,7 +11,7 @@ use crate::pomodoro::{self, PomodoroTimer, Session, Stopped};
 use crate::ui_model::{PluginView, Widget};
 
 /// 「面板已关闭」由前端在关闭路径上发来（Lua 版同样把提示与草稿清空）。
-pub(crate) const PANEL_CLOSED: &str = "__panel_closed";
+pub(crate) use super::PANEL_CLOSED;
 
 /// 历史表一次取几条（Lua 版 `pomodoro_sessions(20)`）。
 const HISTORY_LIMIT: i64 = 20;
@@ -336,6 +336,10 @@ impl Panel for PomodoroPanel {
 
     fn refresh_ms(&self) -> u32 {
         1000
+    }
+
+    fn lua_stem(&self) -> Option<&'static str> {
+        Some("pomodoro_plugin")
     }
 
     fn view(&mut self) -> PluginView {

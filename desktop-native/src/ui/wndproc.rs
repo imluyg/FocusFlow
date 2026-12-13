@@ -753,8 +753,17 @@ pub(crate) unsafe extern "system" fn wndproc(
             // 动作之后刷）。番茄钟的倒计时是插件在 `get_view()` 里算出来的，不重算就停在那儿；
             // 而"打开面板就每秒全量重算"是把记账本那 17 ms 的坑每秒往主线程挖一次。
             // 判断（含慢熔断的降频）全在 core 的 `Cadence`，这一头只管跑与记。
+            // 内置页面按它自己声明的节奏重算（Edge 与番茄钟都是 1 秒；番茄钟的倒计时就在视图里）。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
-                if let Some(name) = app.plugin_open.clone() {
+                if app.panel_view_due() {
+                    app.refresh_panel_view();
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            if let Some(app) = unsafe { app_ptr(hwnd) } {
+                if let Some(name) = app.plugin_open.clone().filter(|n| !app.panels.has(n)) {
                     let due = app
                         .pm
                         .as_mut()
@@ -784,7 +793,13 @@ pub(crate) unsafe extern "system" fn wndproc(
                 let now_open = app.plugin_open.clone();
                 if let Some(was) = app.plugin_panel_was.clone() {
                     if Some(was.clone()) != now_open {
-                        if let Some(pm) = app.pm.as_mut() {
+                        if app.panels.has(&was) {
+                            // 内置页面：让它自己收尾（清提示与草稿），没有 VM 要卸。
+                            let id = was.clone();
+                            if let Some(panel) = app.panels.get(&id) {
+                                panel.action(focusflow_core::panels::PANEL_CLOSED);
+                            }
+                        } else if let Some(pm) = app.pm.as_mut() {
                             // 先给插件一次收尾机会再判卸载：Lua 状态跨面板复用，`always`
                             // 档不卸 VM，不发这一下就会把上次的提示/草稿挂到重开之后。
                             pm.notify_panel_closed(&was);

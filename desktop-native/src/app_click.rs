@@ -470,9 +470,14 @@ impl App {
                     self.grant_plugin(hwnd, idx);
                 } else if hit(plugin_detail_rect(row_rect.right, y0), x, y) {
                     self.open_plugin_detail(hwnd, idx);
-                } else if let Some(name) = self.plugin_rows.get(idx).map(|r| r.name.clone()) {
-                    // 点行本身 = 看这个插件的视图
-                    self.open_plugin_view(hwnd, &name);
+                } else if let Some((name, stem)) = self
+                    .plugin_rows
+                    .get(idx)
+                    .map(|r| (r.name.clone(), r.stem.clone()))
+                {
+                    // 点行本身 = 看这一页。已经原生的页面按 stem 认领，走原生视图；
+                    // 其余仍是 Lua 插件（`open_plugin_view`）。
+                    self.open_plugin_row(hwnd, &name, &stem);
                 }
                 return;
             }
