@@ -15,6 +15,7 @@ use crate::panels::{Panel, PANEL_CLOSED};
 use crate::ui_model::{PluginView, Widget};
 
 pub(crate) mod budget;
+pub(crate) mod profit;
 pub(crate) mod query;
 pub(crate) mod quick;
 pub(crate) mod stats;
@@ -87,6 +88,13 @@ pub struct AccountingPanel {
     /// 结果弹窗（月度汇总 / 距今多久）。
     pub(crate) result_text: String,
     pub(crate) result_title: String,
+    // ===== 盈亏表子页 =====
+    pub(crate) pl_open: bool,
+    pub(crate) pl_from: String,
+    pub(crate) pl_to: String,
+    /// 下钻出去的那个分类（空串 = 全部分类）。
+    pub(crate) pl_scope: String,
+    pub(crate) pl_msg: String,
     // ===== 统计子页 =====
     pub(crate) stats_open: bool,
     pub(crate) stat_month: String,
@@ -126,6 +134,11 @@ impl AccountingPanel {
             q_input: String::new(),
             result_text: String::new(),
             result_title: "统计结果".to_string(),
+            pl_open: false,
+            pl_from: String::new(),
+            pl_to: String::new(),
+            pl_scope: String::new(),
+            pl_msg: String::new(),
             stats_open: false,
             stat_month: stats::this_month(),
             tpl_open: false,
@@ -169,6 +182,9 @@ impl Panel for AccountingPanel {
     fn view(&mut self) -> PluginView {
         // 与 Lua 的 `get_view` 同一条：先 `ensure_defaults()`（第一帧读偏好），再按子页分派。
         query::ensure_defaults(self);
+        if self.pl_open {
+            return profit::profit_view(self);
+        }
         if self.budget_open {
             return budget::budget_view(self);
         }
@@ -203,6 +219,10 @@ impl Panel for AccountingPanel {
             stats::on_action(self, id);
             return;
         }
+        if profit::handles(id) {
+            profit::on_action(self, id);
+            return;
+        }
         query::on_action(self, id);
     }
 
@@ -217,6 +237,10 @@ impl Panel for AccountingPanel {
         }
         if stats::field_handled(field) {
             stats::set_field(self, field, value);
+            return;
+        }
+        if profit::field_handled(field) {
+            profit::set_field(self, field, value);
             return;
         }
         query::set_field(self, field, value);
@@ -397,6 +421,11 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.edit_msg.clear();
     p.pending_del = None;
     p.q_input.clear();
+    p.pl_open = false;
+    p.pl_from.clear();
+    p.pl_to.clear();
+    p.pl_scope.clear();
+    p.pl_msg.clear();
     p.stats_open = false;
     p.stat_month = stats::this_month();
     p.tpl_open = false;

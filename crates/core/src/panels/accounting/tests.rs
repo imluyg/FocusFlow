@@ -512,6 +512,153 @@ fn the_page_size_matches_the_lua_constant() {
     assert_eq!(PAGE_SIZE, 10);
 }
 
+// ===== 盈亏表子页 =====
+
+#[test]
+fn the_profit_page_skeleton_matches_the_lua_baseline() {
+    let (_lock, _tmp) = setup("acc_profit_skeleton");
+    add_in("午饭", "支出", 12.5, "食品饮料", "午餐");
+    add_in("月薪", "收入", 100.0, "工资收入", "月薪");
+    let mut p = AccountingPanel::new();
+    p.action("cat_profit");
+    let v = p.view();
+    assert_eq!(v.title, "记账本 - 盈亏表");
+    match &v.widgets[0] {
+        Widget::Heading(t) => {
+            assert_eq!(t, "分类盈亏（投入 = 支出合计，赚取 = 收入合计）")
+        }
+        _ => panic!("第一格应是标题"),
+    }
+    assert_eq!(
+        row_texts(&v, 1),
+        vec![
+            "本月".to_string(),
+            "上月".to_string(),
+            "近 30 天".to_string(),
+            "今年".to_string(),
+            "全部时间".to_string(),
+        ]
+    );
+    assert_eq!(
+        row_texts(&v, 2),
+        vec!["← 返回统计".to_string(), "← 全部分类".to_string()]
+    );
+    assert!(labels(&v).iter().any(|t| t == "范围：全部时间"));
+    assert_eq!(kv(&v, "总投入"), "12.50");
+    assert_eq!(kv(&v, "总赚取"), "100.00");
+    assert_eq!(kv(&v, "净额"), "+87.50");
+    assert_eq!(kv(&v, "记录数"), "2");
+    let (headers, rows) = table(&v);
+    assert_eq!(headers, vec!["分类", "投入", "赚取", "净额", "笔数"]);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r[0] == "食品饮料")
+            .expect("该有食品饮料这一行"),
+        &vec!["食品饮料", "12.50", "0.00", "-12.50", "1"]
+    );
+    assert!(labels(&v)
+        .iter()
+        .any(|t| t == "点一行看这个分类的细分（同一个日期范围）"));
+}
+
+#[test]
+fn clicking_a_category_drills_into_its_subcategories_and_back() {
+    let (_lock, _tmp) = setup("acc_profit_drill");
+    add_in("午饭", "支出", 12.5, "食品饮料", "午餐");
+    let mut p = AccountingPanel::new();
+    p.action("cat_profit");
+    p.set_field("pl_cat", "食品饮料");
+    let v = p.view();
+    assert_eq!(v.title, "记账本 - 盈亏表（食品饮料）");
+    match &v.widgets[0] {
+        Widget::Heading(t) => assert_eq!(t, "细分盈亏：食品饮料"),
+        _ => panic!("第一格应是标题"),
+    }
+    let (headers, rows) = table(&v);
+    assert_eq!(headers, vec!["子分类", "投入", "赚取", "净额", "笔数"]);
+    assert_eq!(rows[0][0], "午餐");
+    assert!(!labels(&v)
+        .iter()
+        .any(|t| t == "点一行看这个分类的细分（同一个日期范围）"));
+    p.action("pl_back");
+    assert!(p.pl_scope.is_empty());
+    assert_eq!(p.view().title, "记账本 - 盈亏表");
+}
+
+#[test]
+fn profit_ranges_fill_both_ends() {
+    let (_lock, _tmp) = setup("acc_profit_ranges");
+    let this = chrono::Local::now().format("%Y-%m").to_string();
+    let mut p = AccountingPanel::new();
+    p.action("cat_profit");
+    p.action("pl_range");
+    let (from, to) = super::month_bounds(&this);
+    assert_eq!(
+        (p.pl_from.as_str(), p.pl_to.as_str()),
+        (from.as_str(), to.as_str())
+    );
+    p.action("pl_range_30d");
+    assert_eq!(p.pl_from, super::date_add(&super::today(), -29));
+    assert_eq!(p.pl_to, super::today());
+    p.action("pl_range_all");
+    assert!(p.pl_from.is_empty() && p.pl_to.is_empty());
+    assert!(labels(&p.view()).iter().any(|t| t == "范围：全部时间"));
+}
+
+#[test]
+fn an_unreadable_profit_table_gives_no_total_and_no_empty_claim() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_profit_broken");
+    let mut p = AccountingPanel::new();
+    p.action("cat_profit");
+    let v = p.view();
+    assert!(
+        labels(&v).iter().any(|t| t.starts_with("这份数没读全：")),
+        "{:?}",
+        labels(&v)
+    );
+    assert!(labels(&v)
+        .iter()
+        .any(|t| t == "这一次不给合计、也不说「没有记录」：表先不摆，等下一次刷新"));
+    assert!(!v.widgets.iter().any(|w| matches!(w, Widget::KeyValue(..))));
+    assert!(!v.widgets.iter().any(|w| matches!(w, Widget::Table { .. })));
+}
+
+#[test]
+fn an_empty_profit_range_says_so_after_the_zero_totals() {
+    let (_lock, _tmp) = setup("acc_profit_empty");
+    let mut p = AccountingPanel::new();
+    p.action("cat_profit");
+    p.action("pl_range");
+    let v = p.view();
+    assert_eq!(kv(&v, "总投入"), "0.00");
+    assert!(labels(&v)
+        .iter()
+        .any(|t| t == "这个范围里没有记录（换个更大的范围试试）"));
+}
+
+#[test]
+fn profit_date_filters_say_when_they_did_not_apply() {
+    let (_lock, _tmp) = setup("acc_profit_bad_date");
+    let mut p = AccountingPanel::new();
+    p.action("cat_profit");
+    p.set_field("pl_from", "昨天");
+    let v = p.view();
+    assert!(
+        labels(&v)
+            .iter()
+            .any(|t| t.starts_with("日期「从」没生效：")),
+        "{:?}",
+        labels(&v)
+    );
+    // 认不出的那一端按「不限」显示：两端都空就是「全部时间」（与 Lua 的 `pl_range_text` 同一口径）。
+    assert!(
+        labels(&v).iter().any(|t| t == "范围：全部时间"),
+        "{}",
+        labels(&v).join(" / ")
+    );
+}
+
 // ===== 统计子页 =====
 
 #[test]
