@@ -1,0 +1,66 @@
+//! 内置页面的纯逻辑（插件原生化的落地层）。
+//!
+//! 目标形态见 `docs/plugin-native-migration-plan.md`：页面由 core 拼一棵控件树，桌面端只负责画。
+//! 每个页面是一个 [`Panel`]：自己持有状态（相当于原来 Lua 里那份脚本状态），`view()` 出这一帧，
+//! `action()` 派发动作，`set_field()` 收输入框回写。
+//!
+//! 为什么放 core 而不是 desktop：这些页面全是「读库 + 拼字符串」，放这里能直接跑单测
+//! （与 `accounting::tests`、`scheduler` 同一套），比起一个窗口快一个量级。
+//!
+//! 与插件系统的关系：迁移期两边并存 —— 还没迁的页面仍由 Lua 插件出图，迁完的页面从这里出图；
+//! 宿主那层 Lua 运行时在 P5 拆除。
+
+use crate::ui_model::PluginView;
+
+pub mod edge;
+
+/// 一个内置页面。
+///
+/// 口径与插件的三个入口逐一对应：`view` = `get_view`、`action` = `on_action`、`set_field` = `set_field`。
+/// 差别只有一个：状态住在这个结构里，不再住在 Lua 虚拟机里。
+pub trait Panel {
+    /// 稳定 id（动作派发、同页多面板与测试都认它；不是画在标题上的名字）。
+    fn id(&self) -> &'static str;
+    /// 标题：画在卡片标题条上，与原来的 `PluginView::title` 同一处。
+    fn title(&self) -> &'static str;
+    /// 自刷间隔（毫秒，0 = 只在动作/字段变更后重画）。等价于插件的 `PLUGIN_REFRESH_MS`。
+    fn refresh_ms(&self) -> u32;
+    /// 出这一帧的视图。
+    fn view(&mut self) -> PluginView;
+    /// 派发一个动作 id（形如 `edit_42` 的拼接 id 也走这里）。
+    fn action(&mut self, id: &str);
+    /// 输入框回写（等价于插件的 `set_field`）。默认什么都不做。
+    fn set_field(&mut self, _field: &str, _value: &str) {}
+}
+
+/// 内置页面注册表：启动时建一份，渲染与动作按 `id` 找回去。
+///
+/// 顺序就是页面选择区的顺序；迁移期只有已经原生的页面在这里，其余页面仍走 Lua 插件。
+pub struct Registry {
+    panels: Vec<Box<dyn Panel>>,
+}
+
+impl Registry {
+    /// 随程序发布的内置页面。
+    pub fn builtin() -> Self {
+        Self {
+            panels: vec![Box::new(edge::EdgePanel::new())],
+        }
+    }
+
+    /// 已注册页面的 id（顺序即展示顺序）。
+    pub fn ids(&self) -> Vec<&'static str> {
+        self.panels.iter().map(|p| p.id()).collect()
+    }
+
+    /// 按 id 取页面。
+    pub fn get(&mut self, id: &str) -> Option<&mut (dyn Panel + 'static)> {
+        self.panels
+            .iter_mut()
+            .map(|p| p.as_mut())
+            .find(|p| p.id() == id)
+    }
+}
+
+#[cfg(test)]
+mod tests;
