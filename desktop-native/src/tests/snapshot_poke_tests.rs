@@ -157,3 +157,32 @@ fn the_poke_is_wired_after_the_show_and_on_the_key_callback() {
         "collect.rs 里催拍的位置应当只有键回调那一处"
     );
 }
+
+/// 空转复用（O-2）的三条接线腿：排在查库之前、只读模式关掉、成功那一拍更新指纹。
+///
+/// 纯函数 `can_reuse_snapshot` 全绿不代表接线对：把它放到 `data::load` 之后照样能编译、
+/// 纯函数照样绿，而每拍照旧跑那 17 条语句（等于 O-2 没做）；`is_started()` 那道闸漏了，
+/// 只读模式会把别人刚写进库的数据冻在屏上。
+#[test]
+fn the_idle_tick_reuses_the_snapshot_before_querying_and_only_when_collecting() {
+    let src = include_str!("../app_paint.rs").replace("\r\n", "\n");
+    let flat: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+    let reuse = flat
+        .find("can_reuse_snapshot(last_snap_key,key_now)")
+        .expect("复用判断没接上：快照线程每拍照旧全量查库");
+    let load = flat
+        .find("letnext=data::load(period_at_load);")
+        .expect("面板那一拍的查库入口不见了");
+    assert!(
+        reuse < load,
+        "复用判断排在查库之后：每拍照样跑一遍，只是白读了一次"
+    );
+    assert!(
+        flat.contains("ifcollect::is_started()&&data::can_reuse_snapshot("),
+        "只读模式没关掉复用：别人写进库的数据会一直显示旧值"
+    );
+    assert!(
+        flat.contains("last_snap_key=Some(key_now);"),
+        "成功那一拍没更新指纹：下一拍会把刚查到的这一份又当成\"从没查过\""
+    );
+}

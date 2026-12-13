@@ -171,6 +171,9 @@ impl App {
                     // 键鼠空闲钟：阶梯放慢与"回来当场拍"都读它。
                     let mut input = InputWatch::new();
                     let mut logged_tier = 0u64;
+                    // 上一份真查出来的快照对应哪个"世界"（O-2）。三项指纹全等时这一拍
+                    // 直接沿用，不跑那 17 条语句；见下面复用判断那一段。
+                    let mut last_snap_key: Option<data::SnapshotKey> = None;
                     loop {
                         // `HWND` 不是 `Send`（里面是裸指针），所以线程只带 `hwnd_val`，
                         // 每一拍就地包一个句柄出来问可见性。
@@ -270,6 +273,22 @@ impl App {
                         // 落回面板 —— 药丸高亮读的是原子 period、数字读的是快照，屏幕上就是
                         // 「选了近 30 天、数字还是 7 天」，直到下一拍才自愈。载入回来后先对一次
                         // 原子值，变了就整份作废（新周期那份已经由 `refresh_now` 画上了）。
+                        // 空转复用（O-2）：没人按键/落库、周期没换、没跨零点 ⇒ 这一拍的世界
+                        // 与上一份快照完全相同（总计档一拍 17 条语句，空闲时全白跑）。
+                        // 采集没开（只读）时没有写线程代次，这条捷径必须关掉：别人往库里写
+                        // 的数据没有代次可看，复用会把屏上冻在旧值上。
+                        let key_now = data::SnapshotKey::now(
+                            collect::data_generation(),
+                            p.load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                        if collect::is_started()
+                            && data::can_reuse_snapshot(last_snap_key, key_now)
+                        {
+                            // 不查库、也不推卡片：这一拍的世界与前一份快照同一份。
+                            // 仍然推进节流钟，否则下一片的"距上次查询"会把这一拍算进去。
+                            last_query = std::time::Instant::now();
+                            continue;
+                        }
                         let gen_at_load = gen.load(std::sync::atomic::Ordering::Relaxed);
                         let period_at_load = p.load(std::sync::atomic::Ordering::Relaxed);
                         let next = data::load(period_at_load);
@@ -306,6 +325,9 @@ impl App {
                             }
                         }
                         if stored {
+                            // 指纹在**查库之前**取：查库那 6–50 ms 里进来的按键不在这份快照里，
+                            // 必须让下一拍看见代次变化、不能把旧账当成"世界没变"。
+                            last_snap_key = Some(key_now);
                             let _ =
                                 PostMessageW(Some(hwnd), WM_REFRESH, WPARAM(0), LPARAM(0));
                         }

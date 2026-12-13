@@ -289,6 +289,13 @@ struct WriterState {
     alive: AtomicBool,
     /// 成功落库次数（有实际写入才递增）：图表缓存用 "序号未变" 判定库内容没变，跳过重聚合
     flush_seq: AtomicU64,
+    /// 数据代次（O-2）：每记入一条事件、或一次**非空**落库成功就 +1。
+    ///
+    /// 与 `flush_seq` 的区别：那个只数落库、用来判断"库内容变没变"；这个连内存里
+    /// 还没落库的增量也数，快照线程据此判断"这一拍的世界与上一份快照是不是同一份"。
+    /// 空落库**不许** +1：空闲时写线程每 10 秒仍会走一趟空 flush，跟着它刷就等于
+    /// 把 O-2 要省的那十几条语句又原样跑了一遍。
+    data_gen: AtomicU64,
     /// 启动回放后留下的兜底副本路径，等**首批增量真的落库**才删（见 `take_recovery`）。
     /// `None` = 这次启动没有回放任何东西。
     recovery_leftover: Mutex<Option<std::path::PathBuf>>,
@@ -402,6 +409,7 @@ impl DbWriter {
             today_reanchor: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             flush_seq: AtomicU64::new(0),
+            data_gen: AtomicU64::new(0),
             recovery_leftover: Mutex::new(recovered_copy),
         });
 
@@ -504,7 +512,17 @@ impl DbWriter {
             }
         }
         drop(agg);
+        state.data_gen.fetch_add(1, Ordering::Relaxed);
         crate::plugins::host::record_pomodoro_key(key_name);
+    }
+
+    /// 数据代次（O-2）：记入事件与非空落库都会让这个数往前走。
+    ///
+    /// 快照线程拿它判断「这一拍还要不要重新查库」：代次、周期、日期三者都没变时，
+    /// 屏上的数、图与设置行与上一份快照完全相同，重新跑那十几条语句是纯空转。
+    /// 采集没开时调用方根本拿不到写线程（桌面端退回查库），所以 0 不做特殊含义。
+    pub fn data_generation(&self) -> u64 {
+        self.state.data_gen.load(Ordering::Relaxed)
     }
 
     /// 今日计数（内存缓存值）。
@@ -617,6 +635,7 @@ impl DbWriter {
         *agg.devices
             .entry((day_key, device_key.to_string()))
             .or_insert(0) += 1;
+        self.state.data_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 设备 × 键名明细：记录某设备的某个按键/滚轮一次（供设备详情排行）。
@@ -629,6 +648,7 @@ impl DbWriter {
         *agg.device_keys
             .entry((day_key, device_key.to_string(), key_name.to_string()))
             .or_insert(0) += 1;
+        self.state.data_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 是否有未落库的增量（重聚合前判断是否需要先 flush）。
@@ -739,6 +759,9 @@ impl DbWriter {
             .today_reanchor
             .store(!complete, Ordering::Release);
         drop(agg);
+        // 外部写过库（导入/清空）之后今日基准被重锚：屏上那个数必须跟着重查一次，
+        // 而这条路径本身不产生任何键鼠事件 —— 不在这里动代次，快照会停在旧值上。
+        self.state.data_gen.fetch_add(1, Ordering::Relaxed);
         complete
     }
 
@@ -1043,6 +1066,12 @@ fn flush_pending(conn: &mut Option<Connection>, conn_year: &mut i32, state: &Wri
                 failed.push(part);
             }
         }
+    }
+    if wrote_any {
+        // 盘上真的长出了新行 ⇒ 屏上那些图的已落库部分变了，代次必须往前走一步。
+        // 空批在函数开头就 return 了，走不到这里 —— 空闲时每 10 秒一趟空 flush
+        // 不许把快照线程叫醒（那正是 O-2 要省掉的那几十毫秒）。
+        state.data_gen.fetch_add(1, Ordering::Relaxed);
     }
     if failed.is_empty() {
         // 这一批**全部**落成，启动回放留的副本到这里才完成使命（见 take_recovery）。

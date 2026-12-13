@@ -544,6 +544,31 @@ fn record_aggregates_deltas() {
     w.stop_and_wait();
 }
 
+/// 数据代次（O-2）：每条事件 +1；**非空**落库再 +1；空落库一步都不许动。
+///
+/// 空落库那一条是 O-2 的全部意义：空闲时写线程每 10 秒仍会走一趟空 flush，代次若跟着
+/// 它动，快照线程就会每 10 秒重跑那 17 条语句 —— 等于把要省的钱又花了一遍。
+#[test]
+fn the_data_generation_moves_on_events_and_only_non_empty_flushes() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("writer_data_gen");
+    let w = start_writer(Duration::from_secs(3600));
+    let g0 = w.data_generation();
+    w.record("A", queries::now_ts());
+    let g1 = w.data_generation();
+    assert_eq!(g1, g0 + 1, "一次按键要让代次往前走一步");
+    w.flush(true);
+    let g2 = w.data_generation();
+    assert!(g2 > g1, "非空落库要再动一次：屏上的图跟着库内容长");
+    w.flush(true);
+    assert_eq!(
+        w.data_generation(),
+        g2,
+        "空落库不许动代次，否则空闲时每 10 秒白查一遍"
+    );
+    w.stop_and_wait();
+}
+
 /// 活跃时长：与上一事件间隔 ≤ 60 秒累计连续活跃，超间隔或首事件不累计。
 #[test]
 fn record_tracks_active_seconds() {

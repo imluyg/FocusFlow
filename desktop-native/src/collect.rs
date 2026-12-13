@@ -158,6 +158,22 @@ pub fn is_paused() -> bool {
         .unwrap_or(false)
 }
 
+/// 写线程的数据代次（O-2）：每记入一条事件、或一次**非空**落库成功就 +1。
+///
+/// 快照线程拿它判断"这一拍的世界变没变"。采集没开（只读）时回 0 —— 那一档没有
+/// 写线程，调用方必须自己关掉复用（见 `app_paint.rs` 那段注释），否则别人刚写进库的
+/// 数据会一直显示旧值。
+pub fn data_generation() -> u64 {
+    slot()
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .and_then(|r| r.db.writer().map(|w| w.data_generation()))
+        })
+        .unwrap_or(0)
+}
+
 /// 未落库的今日增量（只在采集开着时有意义）。
 pub fn pending_today() -> i64 {
     slot()

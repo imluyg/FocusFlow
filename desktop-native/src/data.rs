@@ -484,6 +484,39 @@ impl Snapshot {
     }
 }
 
+/// 一拍 `load()` 面对的"世界状态"指纹：数据代次 + 周期 + 本地日期。
+///
+/// 三个都必须一致才许复用上一份 `Snapshot`：代次管「有没有新按键/新落库」，周期管
+/// 「用户是不是换了窗口」，日期管「跨没跨零点」—— 跨零点时今日缓存、日历、日均全要
+/// 重算，而这三样都不在写线程的代次里。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotKey {
+    pub data_gen: u64,
+    pub period: i64,
+    /// 本地日期的天数序号（`num_days_from_ce`）：只用来判"是不是同一天"。
+    pub day: i32,
+}
+
+impl SnapshotKey {
+    /// 现在这一刻的指纹。日期取本地时区，与写线程的"今日"缓存同一把尺子。
+    pub(crate) fn now(data_gen: u64, period: i64) -> Self {
+        use chrono::Datelike as _;
+        Self {
+            data_gen,
+            period,
+            day: chrono::Local::now().date_naive().num_days_from_ce(),
+        }
+    }
+}
+
+/// 这一拍能不能直接复用上一份快照：三项指纹**同时**相等才许。
+///
+/// 任何一项拿不到（还没查过）或变了都必须重查：宁可多跑一拍，不许让屏上的数字停在旧值
+/// 上 —— 「数字不更新」不会有任何东西报警，而多一拍查询只是几十毫秒。
+pub(crate) fn can_reuse_snapshot(last: Option<SnapshotKey>, now: SnapshotKey) -> bool {
+    last == Some(now)
+}
+
 /// 周期 → 查询窗口天数：`None` = 全部历史。
 fn window_days(period: i64) -> Option<i64> {
     match period {
@@ -952,6 +985,39 @@ mod readout_rulers_tests {
     }
 
     /// 未落库增量与库值必须配对读：写线程在两次读之间落库完成时不能把同一批算两遍。
+    /// 「较上期」在今日档只数已经走完的整点：今天这一小时只过了一半，算进来就会让
+    /// 复用上一份快照的三个条件必须同时成立：代次、周期、日期，少任何一个都不许省这一拍。
+    ///
+    /// 反向腿比正向腿更重要：漏掉代次 ⇒ 新按键不显示；漏掉周期 ⇒ 切了药丸数字不动；
+    /// 漏掉日期 ⇒ 跨零点后今日/日历/日均停在昨天。复用省下的只是一拍几十毫秒，
+    /// 而上面三种症状都不会有任何东西报警。
+    #[test]
+    fn a_snapshot_is_reused_only_when_the_world_stands_still() {
+        let base = SnapshotKey {
+            data_gen: 7,
+            period: 30,
+            day: 100,
+        };
+        assert!(can_reuse_snapshot(Some(base), base), "三项全等才许复用");
+        for changed in [
+            SnapshotKey {
+                data_gen: 8,
+                ..base
+            },
+            SnapshotKey { period: 7, ..base },
+            SnapshotKey { day: 101, ..base },
+        ] {
+            assert!(
+                !can_reuse_snapshot(Some(base), changed),
+                "任意一格变了都不许复用: {changed:?}"
+            );
+        }
+        assert!(
+            !can_reuse_snapshot(None, base),
+            "还没真查过就没有可复用的快照（否则第一拍什么都不画）"
+        );
+    }
+
     /// 「较上期」在今日档只数已经走完的整点：今天这一小时只过了一半，算进来就会让
     /// 屏上那个百分比随分钟自己往下掉 —— 而那句话本身不包含任何“这才几点”的信息。
     #[test]
