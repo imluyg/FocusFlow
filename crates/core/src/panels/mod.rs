@@ -12,6 +12,7 @@
 
 use crate::ui_model::PluginView;
 
+pub mod accounting;
 pub mod edge;
 pub mod pomodoro;
 pub mod scheduler;

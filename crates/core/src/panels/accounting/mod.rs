@@ -1,0 +1,291 @@
+//! 记账本页面（原 `crates/core/plugins/accounting_plugin.lua`，2,377 行）。
+//!
+//! 五个内置页里最大的一页：主列表（筛选/排序/分页/合计/增删改）+ 五个子页
+//! （统计 / 盈亏 / 预算 / 模板 / 分类管理）。搬法与其他页一致：Lua 只负责「拼控件树 + 拿宿主 API」，
+//! 读数本来就在 `accounting::*`；这里把那层壳换成 Rust 状态机，文案逐字照抄
+//! （等价清单见 `docs/plugin-native-baseline.md` 第 3.4 节，拆分见
+//! `docs/plugin-native-accounting-plan.md`）。
+//!
+//! 状态分两类：瞬时态（弹窗、草稿、子页、结果文本）住在本结构里，关面板只清瞬时态、
+//! 保留筛选与页码（与 Lua 的 `reset_transient_state` 同一口径）；跨会话偏好住
+//! `accounting::prefs`（`data/accounting_prefs.json`，首次启动从插件 `state.json` 迁移）。
+
+use crate::accounting::prefs::{self, Prefs};
+use crate::panels::Panel;
+use crate::ui_model::PluginView;
+
+pub(crate) mod query;
+
+/// 列表每页条数（Lua 的 `PAGE_SIZE`）。
+pub(crate) const PAGE_SIZE: i64 = 10;
+
+/// 「未分类」在筛选栏里是一个常驻选项：SQL 侧那一档是 `COALESCE(NULLIF(category,''), '(未分类)')`。
+pub(crate) const UNCLASSIFIED: &str = "(未分类)";
+
+/// 弹窗草稿：新增与编辑共用（Lua 的 `draft`）。
+#[derive(Debug, Clone)]
+pub(crate) struct Draft {
+    /// 「支出」/「收入」。
+    pub(crate) rtype: String,
+    pub(crate) item: String,
+    pub(crate) store: String,
+    pub(crate) amount: String,
+    pub(crate) category: String,
+    pub(crate) subcategory: String,
+    pub(crate) date: String,
+    pub(crate) note: String,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            rtype: "支出".to_string(),
+            item: String::new(),
+            store: String::new(),
+            amount: String::new(),
+            category: String::new(),
+            subcategory: String::new(),
+            date: String::new(),
+            note: String::new(),
+        }
+    }
+}
+
+/// 「确认删除」待确认的那一批（Lua 的 `pending_del`）。
+pub(crate) struct PendingDel {
+    pub(crate) ids: Vec<i64>,
+    pub(crate) sum: f64,
+    /// 这一批里读不到的条数（可能已被别处删掉），删的时候会照实报出来。
+    pub(crate) missing: usize,
+}
+
+/// 记账本页面。
+pub struct AccountingPanel {
+    pub(crate) prefs: Prefs,
+    /// 第一帧才读盘（Lua 的 `ensure_defaults`）：打开面板之前不碰偏好文件。
+    pub(crate) prefs_loaded: bool,
+    pub(crate) draft: Draft,
+    /// 非 nil 时编辑弹窗打开。
+    pub(crate) editing_id: Option<i64>,
+    pub(crate) f_cat: String,
+    pub(crate) f_sub: String,
+    pub(crate) f_type: String,
+    pub(crate) f_sort: String,
+    pub(crate) f_kw: String,
+    pub(crate) f_from: String,
+    pub(crate) f_to: String,
+    pub(crate) page: i64,
+    /// 上一次动作的结果（成功与被拒都要有一句，见 Lua 顶部那段注释）。
+    pub(crate) list_msg: String,
+    /// 编辑弹窗自己的错误行（失败时弹窗盖在页面上，原因必须写在里面）。
+    pub(crate) edit_msg: String,
+    pub(crate) pending_del: Option<PendingDel>,
+    pub(crate) q_input: String,
+    /// 结果弹窗（月度汇总 / 距今多久）。
+    pub(crate) result_text: String,
+    pub(crate) result_title: String,
+}
+
+impl AccountingPanel {
+    pub fn new() -> Self {
+        Self {
+            prefs: Prefs::default(),
+            prefs_loaded: false,
+            draft: Draft::default(),
+            editing_id: None,
+            f_cat: "全部".to_string(),
+            f_sub: "全部".to_string(),
+            f_type: "全部".to_string(),
+            f_sort: "date_desc".to_string(),
+            f_kw: String::new(),
+            f_from: String::new(),
+            f_to: String::new(),
+            page: 1,
+            list_msg: String::new(),
+            edit_msg: String::new(),
+            pending_del: None,
+            q_input: String::new(),
+            result_text: String::new(),
+            result_title: "统计结果".to_string(),
+        }
+    }
+}
+
+impl Default for AccountingPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Panel for AccountingPanel {
+    fn id(&self) -> &'static str {
+        "accounting"
+    }
+
+    fn title(&self) -> &'static str {
+        "记账本"
+    }
+
+    fn refresh_ms(&self) -> u32 {
+        // 与 `PLUGIN_REFRESH_MS` 同一数：这一页每次重算要问三趟库，是五本里最重的一页。
+        5000
+    }
+
+    fn lua_stem(&self) -> Option<&'static str> {
+        Some(prefs::LEGACY_STEM)
+    }
+
+    fn view(&mut self) -> PluginView {
+        query::build_view(self)
+    }
+
+    fn action(&mut self, id: &str) {
+        query::on_action(self, id);
+    }
+
+    fn set_field(&mut self, field: &str, value: &str) {
+        query::set_field(self, field, value);
+    }
+}
+
+/// 今天（`YYYY-MM-DD`）。
+pub(crate) fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// 日期筛选的规范化：与宿主 `accounting::normalize_date_filter` 同一把尺子
+/// （`2026-9-1` / `2026/09/01` / `20260901` 都收成补零形态）。
+pub(crate) fn norm_date(raw: &str) -> Option<String> {
+    crate::accounting::normalize_date_filter(raw)
+}
+
+/// 金额统一两位小数（Lua 的 `fmt2`）。
+pub(crate) fn fmt2(v: f64) -> String {
+    format!("{v:.2}")
+}
+
+/// 净额：正数带 `+` 号（Lua 的 `fmt_net`）。
+pub(crate) fn fmt_net(v: f64) -> String {
+    if v > 0.0 {
+        format!("+{v:.2}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+/// `YYYY-MM` → 这个月第一天/最后一天；认不出来交两个空串（Lua 的 `month_bounds`）。
+pub(crate) fn month_bounds(ym: &str) -> (String, String) {
+    let Some((y, m)) = parse_month(ym) else {
+        return (String::new(), String::new());
+    };
+    let first = format!("{y:04}-{m:02}-01");
+    let next = if m == 12 {
+        format!("{:04}-01-01", y + 1)
+    } else {
+        format!("{y:04}-{:02}-01", m + 1)
+    };
+    let last = chrono::NaiveDate::parse_from_str(&next, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or(first.clone());
+    (first, last)
+}
+
+/// 月份前/后若干个月，夹到 1970-01…9999-12（Lua 的 `shift_month`）。
+pub(crate) fn shift_month(ym: &str, delta: i32) -> String {
+    let Some((y, m)) = parse_month(ym) else {
+        return ym.to_string();
+    };
+    let total = y * 12 + (m as i32 - 1) + delta;
+    let (mut y, mut m) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
+    if y < 1970 {
+        y = 1970;
+        m = 1;
+    }
+    if y > 9999 {
+        y = 9999;
+        m = 12;
+    }
+    format!("{y:04}-{m:02}")
+}
+
+fn parse_month(ym: &str) -> Option<(i32, u32)> {
+    let (ys, ms) = ym.split_once('-')?;
+    let y: i32 = ys.parse().ok()?;
+    let m: u32 = ms.parse().ok()?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) {
+        return None;
+    }
+    Some((y, m))
+}
+
+/// `YYYY-MM-DD` 加减天数：纯日历算法（不借 86400 秒，避开时区/夏令时）。
+pub(crate) fn date_add(day: &str, delta: i64) -> String {
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.checked_add_signed(chrono::Duration::days(delta)))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| day.to_string())
+}
+
+/// 总预算那一句进度话；预算没设就交空串（调用方据此不摆那一行）。
+pub(crate) fn budget_progress_text(total: f64, used: f64) -> String {
+    if total <= 0.0 {
+        return String::new();
+    }
+    let pct = used / total * 100.0;
+    if used > total {
+        format!(
+            "预算 {}：已用 {}（{pct:.1}%），已超支 {}",
+            fmt2(total),
+            fmt2(used),
+            fmt2(used - total)
+        )
+    } else {
+        format!(
+            "预算 {}：已用 {}（{pct:.1}%），还剩 {}",
+            fmt2(total),
+            fmt2(used),
+            fmt2(total - used)
+        )
+    }
+}
+
+/// 关面板时清掉的瞬时态（Lua 的 `reset_transient_state`）。
+///
+/// 刻意**保留**筛选条件与页码：那是用户选的「看哪一批」，不是一次性状态（要清有「重置」按钮）。
+pub(crate) fn reset_transient(p: &mut AccountingPanel) {
+    p.editing_id = None;
+    p.draft.rtype = p.prefs.last_type.clone();
+    p.draft.item.clear();
+    p.draft.store = p.prefs.last_store.clone();
+    p.draft.amount.clear();
+    p.draft.category = p.prefs.last_cat.clone();
+    p.draft.subcategory = p.prefs.last_sub.clone();
+    p.draft.date.clear();
+    p.draft.note.clear();
+    p.result_text.clear();
+    p.result_title = "统计结果".to_string();
+    p.list_msg.clear();
+    p.edit_msg.clear();
+    p.pending_del = None;
+    p.q_input.clear();
+}
+
+/// 把「上次那一套」写回偏好文件（Lua 的 `save_defaults`）。
+///
+/// 失败只记日志、不挡记账：这是便利功能；而且失败的原因已经由 prefs 侧交回，
+/// 页面上再插一句多半只是噪声（Lua 也是这么处理的）。
+pub(crate) fn save_last(p: &mut AccountingPanel) {
+    p.prefs.last_type = p.draft.rtype.clone();
+    p.prefs.last_cat = p.draft.category.clone();
+    p.prefs.last_sub = p.draft.subcategory.clone();
+    p.prefs.last_store = p.draft.store.clone();
+    if let Err(e) = p.prefs.save() {
+        tracing::warn!("记账：上次分类/渠道没存下来（不影响记账）：{e}");
+    }
+}
+
+#[cfg(test)]
+mod tests;

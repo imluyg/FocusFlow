@@ -13,6 +13,9 @@ use crate::paths;
 mod report;
 mod schema;
 
+/// 记账面板的跨会话偏好（上次分类/渠道、模板、预算）。
+pub mod prefs;
+
 pub use report::*;
 // 初始化保持 accounting::init_db 这个对外路径（host / 集成测试按全路径调用）。
 pub use schema::init_db;
