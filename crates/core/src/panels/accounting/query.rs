@@ -518,10 +518,14 @@ pub(crate) fn build_view(p: &mut AccountingPanel) -> PluginView {
         widgets: Vec::new(),
     });
 
-    PluginView {
-        title: "记账本".to_string(),
-        widgets,
+    // 分类管理不切换整页：它接在主列表后面画、标题换成「记账本 - 分类管理」
+    // （Lua 的 `get_view` 末尾就是这么返回的，widgets 是主列表 + 管理段）。
+    let mut title = "记账本".to_string();
+    if p.manage_open {
+        super::manage::append(p, &mut widgets);
+        title = "记账本 - 分类管理".to_string();
     }
+    PluginView { title, widgets }
 }
 
 // ===== 动作 =====

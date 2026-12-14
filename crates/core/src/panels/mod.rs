@@ -72,6 +72,7 @@ impl Registry {
             panels: vec![
                 Box::new(pomodoro::PomodoroPanel::new()),
                 Box::new(scheduler::SchedulerPanel::new()),
+                Box::new(accounting::AccountingPanel::new()),
                 Box::new(edge::EdgePanel::new()),
             ],
         }

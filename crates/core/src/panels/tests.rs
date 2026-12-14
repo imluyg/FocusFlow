@@ -231,7 +231,10 @@ fn closing_the_panel_and_unknown_actions_are_no_ops() {
 #[test]
 fn the_registry_lists_the_native_pages() {
     let mut reg = Registry::builtin();
-    assert_eq!(reg.ids(), vec!["pomodoro", "scheduler", "edge_history"]);
+    assert_eq!(
+        reg.ids(),
+        vec!["pomodoro", "scheduler", "accounting", "edge_history"]
+    );
     let pomo = reg.get("pomodoro").expect("注册表里没有番茄钟");
     assert_eq!(pomo.title(), "番茄工作法");
     assert_eq!(pomo.refresh_ms(), 1000);
@@ -541,11 +544,11 @@ fn the_registry_maps_lua_stems_to_native_pages() {
         Some("edge_history")
     );
     assert_eq!(reg.id_for_lua_stem("scheduler_plugin"), Some("scheduler"));
-    assert_eq!(reg.id_for_lua_stem("accounting_plugin"), None);
+    assert_eq!(reg.id_for_lua_stem("accounting_plugin"), Some("accounting"));
     assert!(reg.has("pomodoro"));
     assert!(!reg.has("nope"));
     assert_eq!(reg.refresh_ms("edge_history"), Some(1000));
-    assert_eq!(reg.titles().len(), 3);
+    assert_eq!(reg.titles().len(), 4);
 }
 
 /// 面板本体：id / 标题 / 自刷节拍与插件的 `PLUGIN_REFRESH_MS` 一致。

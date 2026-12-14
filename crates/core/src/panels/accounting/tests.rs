@@ -71,6 +71,22 @@ fn modal_field_labels(w: &Widget) -> Vec<String> {
     }
 }
 
+fn button_texts(v: &PluginView) -> Vec<String> {
+    fn walk(ws: &[Widget], out: &mut Vec<String>) {
+        for w in ws {
+            match w {
+                Widget::Button { text, .. } => out.push(text.clone()),
+                Widget::Row { children } => walk(children, out),
+                Widget::ModalForm { widgets, .. } => walk(widgets, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&v.widgets, &mut out);
+    out
+}
+
 fn kv(v: &PluginView, key: &str) -> String {
     v.widgets
         .iter()
@@ -510,6 +526,266 @@ fn the_panel_declares_its_id_title_and_cadence() {
 #[test]
 fn the_page_size_matches_the_lua_constant() {
     assert_eq!(PAGE_SIZE, 10);
+}
+
+// ===== 分类管理 =====
+
+#[test]
+fn the_manage_section_matches_the_lua_baseline() {
+    let (_lock, _tmp) = setup("acc_manage_skeleton");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    let v = p.view();
+    assert_eq!(v.title, "记账本 - 分类管理");
+    fn headings(ws: &[Widget], out: &mut Vec<String>) {
+        for w in ws {
+            match w {
+                Widget::Heading(t) => out.push(t.clone()),
+                Widget::Row { children } => headings(children, out),
+                _ => {}
+            }
+        }
+    }
+    let mut heads: Vec<String> = Vec::new();
+    headings(&v.widgets, &mut heads);
+    assert!(heads
+        .iter()
+        .any(|t| t == "分类管理（点击左侧分类，右侧显示其子分类）"));
+    assert!(heads.iter().any(|t| t == "分类列表"));
+    assert!(heads.iter().any(|t| t == "子分类列表"));
+    let btns = button_texts(&v);
+    for t in [
+        "← 返回记账",
+        "＋ 添加分类",
+        "修改分类",
+        "删除分类",
+        "＋ 添加子分类",
+        "修改子分类",
+        "删除子分类",
+    ] {
+        assert!(btns.iter().any(|b| b == t), "缺按钮 {t}：{btns:?}");
+    }
+    let tables = all_tables(&v);
+    let cat_table = tables
+        .iter()
+        .find(|(h, _)| h == &vec!["分类", "类型"])
+        .expect("该有分类表");
+    assert!(!cat_table.1.is_empty());
+    assert!(cat_table.1.iter().any(|r| r[0] == "食品饮料"));
+    let sub_table = tables
+        .iter()
+        .find(|(h, _)| h == &vec!["子分类"])
+        .expect("该有子分类表");
+    assert!(!sub_table.1.is_empty(), "默认选中的分类有子分类");
+    let (title, _, _, open) = modal_parts(modal(&v, "m_cat_modal"));
+    assert_eq!((title.as_str(), open), ("添加分类", false));
+    assert_eq!(
+        modal_field_labels(modal(&v, "m_cat_modal")),
+        vec!["分类名", "类型"]
+    );
+    assert_eq!(modal_parts(modal(&v, "m_sub_modal")).0, "添加子分类");
+    assert!(!modal_parts(modal(&v, "m_cat_del_modal")).3);
+}
+
+#[test]
+fn adding_a_category_validates_then_selects_it() {
+    let (_lock, _tmp) = setup("acc_manage_add");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.set_field("m_name", "  ");
+    p.action("m_add_cat");
+    assert_eq!(p.result_text, "分类名不能是空的（也别只打空格）");
+
+    p.set_field("m_name", "测试类");
+    p.set_field("m_type", "income");
+    p.action("m_add_cat");
+    assert_eq!(p.result_text, "分类 [测试类] 已添加");
+    assert_eq!(p.m_cat, "测试类", "建完就选中它");
+    let (all, _) = accounting::get_all_categories();
+    assert!(all
+        .iter()
+        .any(|c| c.name == "测试类" && c.ctype == "income"));
+}
+
+#[test]
+fn renaming_a_category_moves_its_records() {
+    let (_lock, _tmp) = setup("acc_manage_rename");
+    add_in("午饭", "支出", 12.5, "食品饮料", "午餐");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.action("m_edit_cat_sel食品饮料");
+    assert!(p.m_edit_open);
+    assert_eq!(p.m_name, "食品饮料");
+    assert_eq!(p.m_type, "expense");
+    p.set_field("m_name", "伙食");
+    p.action("m_save_edit_cat");
+    assert_eq!(p.result_text, "分类已更新为 [伙食]");
+    assert_eq!(p.m_cat, "伙食");
+    let rows = accounting::get_all_expenses(10);
+    assert_eq!(rows[0].category.as_deref(), Some("伙食"));
+}
+
+#[test]
+fn deleting_an_empty_category_does_not_ask() {
+    let (_lock, _tmp) = setup("acc_manage_del_empty");
+    accounting::add_category("空类", "expense", &[]);
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.action("m_del_cat_sel空类");
+    assert_eq!(p.result_text, "分类 [空类] 已删除（这一类下面没有记录）");
+    assert!(p.pending_cat_del.is_none());
+    let (all, _) = accounting::get_all_categories();
+    assert!(!all.iter().any(|c| c.name == "空类"));
+}
+
+#[test]
+fn deleting_a_category_with_records_asks_where_the_records_go() {
+    let (_lock, _tmp) = setup("acc_manage_del_move");
+    add_in("午饭", "支出", 12.5, "食品饮料", "午餐");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.action("m_del_cat_sel食品饮料");
+    let pending = p.pending_cat_del.as_ref().expect("该问一句");
+    assert_eq!(pending.count, 1);
+    assert_eq!(p.m_del_mode, "keep");
+    assert!(p.result_text.is_empty());
+
+    let v = p.view();
+    let (title, content, open) = {
+        let (t, _, c, o) = modal_parts(modal(&v, "m_cat_del_modal"));
+        (t, c, o)
+    };
+    assert_eq!(title, "删除分类 [食品饮料]");
+    assert_eq!(
+        content,
+        "这个分类下有 1 条记录。删分类不会删这些账，但要先决定它们的分类怎么处理。"
+    );
+    assert!(open);
+
+    // 选「改到别的分类」却没选目标：这一支不许关弹窗
+    p.set_field("m_del_mode", "move");
+    p.action("m_del_cat_confirm");
+    assert_eq!(
+        p.result_text,
+        "要「改到别的分类」得先在下拉里选一个目标分类（不能是它自己）"
+    );
+    assert!(p.pending_cat_del.is_some(), "留着弹窗让用户接着选");
+
+    p.set_field("m_del_target", "日用百货");
+    p.action("m_del_cat_confirm");
+    assert_eq!(
+        p.result_text,
+        "分类 [食品饮料] 已删除；1 条记录已改到分类 [日用百货]（子分类已清空）"
+    );
+    let rows = accounting::get_all_expenses(10);
+    assert_eq!(rows[0].category.as_deref(), Some("日用百货"));
+    assert!(rows[0].subcategory.is_none());
+}
+
+#[test]
+fn keeping_the_old_name_keeps_the_records_filterable() {
+    let (_lock, _tmp) = setup("acc_manage_del_keep");
+    add_in("午饭", "支出", 12.5, "食品饮料", "午餐");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.action("m_del_cat_sel食品饮料");
+    p.action("m_del_cat_confirm");
+    assert_eq!(
+        p.result_text,
+        "分类 [食品饮料] 已删除；1 条记录保留旧分类名（分类排行里还能看到，可筛出来改）"
+    );
+    let rows = accounting::get_all_expenses(10);
+    assert_eq!(rows[0].category.as_deref(), Some("食品饮料"));
+}
+
+#[test]
+fn unclassified_clears_the_records_category() {
+    let (_lock, _tmp) = setup("acc_manage_del_unc");
+    add_in("午饭", "支出", 12.5, "食品饮料", "午餐");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.action("m_del_cat_sel食品饮料");
+    p.set_field("m_del_mode", "unclassified");
+    p.action("m_del_cat_confirm");
+    assert_eq!(
+        p.result_text,
+        "分类 [食品饮料] 已删除；1 条记录已改成未分类"
+    );
+    let rows = accounting::get_all_expenses(10);
+    assert!(rows[0].category.is_none() && rows[0].subcategory.is_none());
+}
+
+#[test]
+fn subcategories_can_be_added_renamed_and_deleted() {
+    let (_lock, _tmp) = setup("acc_manage_subs");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.set_field("m_sub_name", "夜宵");
+    p.action("m_add_sub");
+    assert_eq!(p.result_text, "子分类 [夜宵] 已添加到 [食品饮料]");
+    assert!(accounting::get_subcategories("食品饮料").contains(&"夜宵".to_string()));
+
+    p.action("m_edit_sub_sel夜宵");
+    assert!(p.m_sub_edit_open);
+    assert_eq!(p.m_sub_name, "夜宵");
+    p.set_field("m_sub_name", "夜宵2");
+    p.action("m_save_edit_sub");
+    assert_eq!(p.result_text, "子分类已更新为 [夜宵2]");
+    assert!(accounting::get_subcategories("食品饮料").contains(&"夜宵2".to_string()));
+
+    p.action("m_del_sub_sel夜宵2");
+    assert_eq!(p.result_text, "子分类 [夜宵2] 已删除");
+    assert!(!accounting::get_subcategories("食品饮料").contains(&"夜宵2".to_string()));
+}
+
+#[test]
+fn deleting_a_subcategory_without_a_category_says_pick_one() {
+    let (_lock, _tmp) = setup("acc_manage_sub_no_cat");
+    let mut p = AccountingPanel::new();
+    p.action("m_del_sub_sel早饭");
+    assert_eq!(p.result_text, "请先在左侧分类列表点击选中一个分类");
+}
+
+#[test]
+fn an_unreadable_category_type_is_not_printed_as_both() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_manage_type_broken");
+    // 落点被目录占住：`open()` 真的失败 ⇒ 这一格是「读不出来」，不是「没有这条分类」。
+    std::fs::create_dir_all(accounting::db_path()).expect("把库的落点占成目录");
+    let mut p = AccountingPanel::new();
+    p.action("m_edit_cat_sel食品饮料");
+    assert!(p.m_type_unknown, "读不出来要记下来，保存时只改名");
+    assert_eq!(p.m_type, "both");
+    assert!(
+        p.result_text.contains("的类型这一轮读不出来"),
+        "{}",
+        p.result_text
+    );
+    assert!(p.m_edit_open);
+}
+
+#[test]
+fn closing_the_manage_section_returns_to_the_main_list() {
+    let (_lock, _tmp) = setup("acc_manage_close");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    assert_eq!(p.view().title, "记账本 - 分类管理");
+    p.action("close_manage");
+    assert_eq!(p.view().title, "记账本");
+}
+
+#[test]
+fn closing_the_panel_clears_the_manage_state() {
+    let (_lock, _tmp) = setup("acc_manage_transient");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.set_field("m_name", "半截");
+    p.action(PANEL_CLOSED);
+    assert!(!p.manage_open);
+    assert!(p.m_cat.is_empty());
+    assert!(p.m_name.is_empty());
+    assert!(!p.m_edit_open);
+    assert!(!p.m_type_unknown);
 }
 
 // ===== 盈亏表子页 =====

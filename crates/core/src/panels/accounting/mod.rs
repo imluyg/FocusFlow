@@ -15,6 +15,7 @@ use crate::panels::{Panel, PANEL_CLOSED};
 use crate::ui_model::{PluginView, Widget};
 
 pub(crate) mod budget;
+pub(crate) mod manage;
 pub(crate) mod profit;
 pub(crate) mod query;
 pub(crate) mod quick;
@@ -55,6 +56,13 @@ impl Default for Draft {
     }
 }
 
+/// 「删除分类」的待确认（Lua 的 `pending_cat_del`）：这个分类下有几条账要先决定怎么处理。
+#[derive(Clone)]
+pub(crate) struct PendingCatDel {
+    pub(crate) name: String,
+    pub(crate) count: i64,
+}
+
 /// 「确认删除」待确认的那一批（Lua 的 `pending_del`）。
 pub(crate) struct PendingDel {
     pub(crate) ids: Vec<i64>,
@@ -88,6 +96,21 @@ pub struct AccountingPanel {
     /// 结果弹窗（月度汇总 / 距今多久）。
     pub(crate) result_text: String,
     pub(crate) result_title: String,
+    // ===== 分类管理（不切换整页，接在主列表后面画）=====
+    pub(crate) manage_open: bool,
+    pub(crate) m_cat: String,
+    pub(crate) m_name: String,
+    pub(crate) m_type: String,
+    /// 这一轮读不出选中分类的类型：保存只改名、不动类型（见 Lua 同名字段那段注释）。
+    pub(crate) m_type_unknown: bool,
+    pub(crate) m_sub_name: String,
+    pub(crate) m_edit_old: String,
+    pub(crate) m_edit_open: bool,
+    pub(crate) m_sub_edit_old: String,
+    pub(crate) m_sub_edit_open: bool,
+    pub(crate) pending_cat_del: Option<PendingCatDel>,
+    pub(crate) m_del_mode: String,
+    pub(crate) m_del_target: String,
     // ===== 盈亏表子页 =====
     pub(crate) pl_open: bool,
     pub(crate) pl_from: String,
@@ -134,6 +157,19 @@ impl AccountingPanel {
             q_input: String::new(),
             result_text: String::new(),
             result_title: "统计结果".to_string(),
+            manage_open: false,
+            m_cat: String::new(),
+            m_name: String::new(),
+            m_type: "both".to_string(),
+            m_type_unknown: false,
+            m_sub_name: String::new(),
+            m_edit_old: String::new(),
+            m_edit_open: false,
+            m_sub_edit_old: String::new(),
+            m_sub_edit_open: false,
+            pending_cat_del: None,
+            m_del_mode: "keep".to_string(),
+            m_del_target: String::new(),
             pl_open: false,
             pl_from: String::new(),
             pl_to: String::new(),
@@ -223,6 +259,10 @@ impl Panel for AccountingPanel {
             profit::on_action(self, id);
             return;
         }
+        if manage::handles(id) {
+            manage::on_action(self, id);
+            return;
+        }
         query::on_action(self, id);
     }
 
@@ -241,6 +281,10 @@ impl Panel for AccountingPanel {
         }
         if profit::field_handled(field) {
             profit::set_field(self, field, value);
+            return;
+        }
+        if manage::field_handled(field) {
+            manage::set_field(self, field, value);
             return;
         }
         query::set_field(self, field, value);
@@ -421,6 +465,15 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.edit_msg.clear();
     p.pending_del = None;
     p.q_input.clear();
+    p.manage_open = false;
+    p.m_cat.clear();
+    p.m_name.clear();
+    p.m_sub_name.clear();
+    p.m_edit_old.clear();
+    p.m_edit_open = false;
+    p.m_type_unknown = false;
+    p.m_sub_edit_old.clear();
+    p.m_sub_edit_open = false;
     p.pl_open = false;
     p.pl_from.clear();
     p.pl_to.clear();
@@ -433,6 +486,56 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.tpl_msg.clear();
     p.tpl_name.clear();
     p.tpl_syntax.clear();
+}
+
+/// 分类/子分类被改名或删除之后，筛选条件与草稿里存的还是老名字：校正回来。
+///
+/// 规矩（Lua 的 `reset_stale_filters`）：**清单没读全就一个字都不改** —— 一次瞬时读不动
+/// 就把用户手选的筛选清零，比留着那个「也许已经不存在的名字」更难解释；
+/// 界面上另有一行说明这次没读全。
+pub(crate) fn reset_stale_filters(p: &mut AccountingPanel) {
+    let (all, why) = cats_readout();
+    if !why.is_empty() {
+        return;
+    }
+    let mut sub_of: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for c in &all {
+        let (list, sub_why) = subs_readout(c);
+        if !sub_why.is_empty() {
+            return;
+        }
+        sub_of.insert(c.clone(), list);
+    }
+    let valid = |name: &str| all.iter().any(|c| c == name);
+    if p.f_cat != "全部" && p.f_cat != UNCLASSIFIED && !valid(&p.f_cat) {
+        p.f_cat = "全部".to_string();
+        p.f_sub = "全部".to_string();
+        p.page = 1;
+    } else if p.f_cat != UNCLASSIFIED
+        && p.f_sub != "全部"
+        && !sub_of
+            .get(&p.f_cat)
+            .is_some_and(|list| list.contains(&p.f_sub))
+    {
+        p.f_sub = "全部".to_string();
+        p.page = 1;
+    }
+    // 盈亏子页下钻的那个分类被删了：退回「全部分类」，别拿一张空表冒充「这个分类没有账」。
+    if !p.pl_scope.is_empty() && p.pl_scope != UNCLASSIFIED && !valid(&p.pl_scope) {
+        p.pl_scope.clear();
+    }
+    if !p.draft.category.is_empty() && !valid(&p.draft.category) {
+        p.draft.category.clear();
+        p.draft.subcategory.clear();
+    }
+    if !p.m_cat.is_empty() && !valid(&p.m_cat) {
+        p.m_cat.clear();
+    }
+    if !p.prefs.last_cat.is_empty() && !valid(&p.prefs.last_cat) {
+        p.prefs.last_cat.clear();
+        p.prefs.last_sub.clear();
+    }
 }
 
 /// 把「上次那一套」写回偏好文件（Lua 的 `save_defaults`）。
