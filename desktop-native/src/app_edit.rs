@@ -332,25 +332,8 @@ impl App {
                         }
                     }
                     EditTarget::PluginField(plugin, field) => {
-                        // 把这一格交回插件（set_field），再让插件重算视图
-                        let res = match self.pm.as_mut() {
-                            Some(pm) => pm.plugin_set_field(&plugin, &field, &text),
-                            None => Err("没有插件管理器".to_string()),
-                        };
-                        match res {
-                            Ok(()) => {
-                                if let Some(pm) = self.pm.as_mut() {
-                                    let _ = pm.refresh_view(&plugin);
-                                }
-                                tracing_note(&format!(
-                                    "插件字段已回写：{plugin} / {field} = {text:?}"
-                                ));
-                            }
-                            Err(err) => {
-                                self.status = Some(format!("插件字段回写失败：{err}"));
-                                tracing_note(self.status.as_deref().unwrap_or(""));
-                            }
-                        }
+                        // 把这一格交回页面（set_field），再让页面重算视图
+                        self.set_plugin_field(hwnd, &plugin, &field, &text);
                     }
                     EditTarget::SnippetName(id) => {
                         match focusflow_core::clipboard::rename_snippet(id, &text) {

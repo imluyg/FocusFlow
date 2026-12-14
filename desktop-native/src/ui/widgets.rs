@@ -271,16 +271,6 @@ pub(crate) fn table_truncated_note(total_rows: usize) -> String {
     )
 }
 
-/// 插件错误串里常带 `\nstack traceback:…`：只留第一行并截断，否则会把下一行顶穿。
-pub(crate) fn one_line(s: &str, max: usize) -> String {
-    let first = s.lines().next().unwrap_or("").trim();
-    let mut out: String = first.chars().take(max).collect();
-    if first.chars().count() > max {
-        out.push('…');
-    }
-    out
-}
-
 /// 中间省略：留头留尾，中间换成一个 `…`。
 ///
 /// 为什么不砍尾巴：这一行里最要紧的两样是"在说什么事"（句首）与"哪个目录/哪个文件"

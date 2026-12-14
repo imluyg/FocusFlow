@@ -4,57 +4,6 @@ fn args(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-/// 按键分发的接线形状：生产端得有调用方，而且**不许**站在每键热路径上。
-///
-/// 逐键进 Lua 是这次刻意躲开的代价（插件钩子死循环炸过一次启动），所以这条钉的是位置：
-/// 分发只在 GUI 那一拍的取件里；`listener.rs` 的按键路径一行都不许沾它；写线程那一侧
-/// 只许有一个"出锁交件"的点。摘掉任一处，这条要红 —— 病状是"功能没坏、数不涨了"。
-#[test]
-fn the_key_dispatch_sits_on_the_batch_side_not_the_per_key_path() {
-    let prod: String = crate::src_scan_util::prod_src()
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(
-        prod.matches("pm.plugin_key_event(").count(),
-        1,
-        "攒批分发的调用点不是一份（两份就会重复投）"
-    );
-    // 钉**调用形态**：光找 pump_plugin_key_batches 会先撞上那句 `fn pump_...` 的定义，
-    // 摘掉心跳里的调用照样绿（本场自己踩到的一次假绿，探针验出来的）。
-    assert_eq!(
-        prod.matches("app.pump_plugin_key_batches();").count(),
-        1,
-        "心跳里那一拍取件的调用不见了：件口没人收，键鼠栏照旧是 0"
-    );
-    assert!(
-        prod.contains("take_key_batches()"),
-        "GUI 线程取件那一跳不见了：件口没人收，键鼠栏照旧是 0"
-    );
-    assert!(
-        prod.contains("load_plugins_at_startup()"),
-        "启动即加载退回了进插件页才建管理器"
-    );
-    let listener = include_str!("../../../crates/core/src/listener/mod.rs").replace("\r\n", "\n");
-    let lcut = listener.find("#[cfg(test)]").unwrap_or(listener.len());
-    assert!(
-        !listener[..lcut].contains("plugin_key_event"),
-        "每键热路径上又出现了一次 Lua 分发"
-    );
-    let writer = include_str!("../../../crates/core/src/db/writer/mod.rs").replace("\r\n", "\n");
-    let wcut = writer.find("#[cfg(test)]").unwrap_or(writer.len());
-    assert_eq!(
-        writer[..wcut].matches("queue_key_batch(").count(),
-        1,
-        "出锁交件的调用点该只有一份"
-    );
-    assert!(
-        writer[..wcut].contains("merged_key_deltas()"),
-        "按键增量没按键名合并就交了出去"
-    );
-}
-
 /// 静默启动的两条入口必须各自成立，且**参数赢**：带 `--hidden` 的那一次不管配置写什么都静默
 /// （开机自启要的就是这个），配置那条是持久版。
 #[test]

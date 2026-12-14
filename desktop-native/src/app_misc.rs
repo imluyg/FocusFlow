@@ -106,10 +106,9 @@ impl App {
         changed |= self.heat_hover.take().is_some();
         changed |= self.chart_hover.take().is_some();
         let hover = match ctl {
-            Some(Ctl::SetRow(i))
-            | Some(Ctl::TableRow(i))
-            | Some(Ctl::PluginList(i))
-            | Some(Ctl::ClipRow(i)) => Some(i as usize),
+            Some(Ctl::SetRow(i)) | Some(Ctl::TableRow(i)) | Some(Ctl::ClipRow(i)) => {
+                Some(i as usize)
+            }
             _ => None,
         };
         if hover != self.hover {
@@ -117,10 +116,7 @@ impl App {
             changed = true;
         }
         // 插件视图上的悬停：弹窗/下拉/卸载确认开着时不亮（它们把整页压住了）。
-        let pv_hover = if self.pv_select.is_some()
-            || self.pv_modal.is_some()
-            || self.plugin_uninstall.is_some()
-        {
+        let pv_hover = if self.pv_select.is_some() || self.pv_modal.is_some() {
             None
         } else {
             match ctl {

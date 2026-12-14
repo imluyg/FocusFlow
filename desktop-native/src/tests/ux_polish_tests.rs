@@ -30,17 +30,12 @@ fn standalone_controls_are_at_least_24_dip_tall() {
     {
         assert!(PV_TABLE_ROW_H >= 24.0, "插件表格行太矮");
     }
-    for (name, r) in [
-        ("授权", plugin_grant_rect(1000.0, 0.0)),
-        ("详情", plugin_detail_rect(1000.0, 0.0)),
-        ("热键清空", hotkey_btn_rect(rect(700.0, 260.0, 150.0, 26.0))),
-    ] {
-        assert!(
-            r.bottom - r.top >= 24.0,
-            "{name} 只有 {} 高",
-            r.bottom - r.top
-        );
-    }
+    let r = hotkey_btn_rect(rect(700.0, 260.0, 150.0, 26.0));
+    assert!(
+        r.bottom - r.top >= 24.0,
+        "热键清空那颗只有 {} 高",
+        r.bottom - r.top
+    );
     // 行内按钮：高度只许占满那一行，不许压到邻行。
     let card = rect(0.0, 0.0, 900.0, 600.0);
     let g = table_geom(card);
@@ -273,7 +268,6 @@ fn keyboard_and_copy_are_wired_to_the_message_loop() {
         "app.handle_nav_key(hwnd, w.0)",
         "app.focus_search(hwnd)",
         "copy_text_to_clipboard(hwnd, &text)",
-        "note_tooltip(tip, vs, name_cell, &row.name, clipped != row.name)",
         "draw_tooltip(p, w, h, *cell, text)",
     ] {
         assert!(prod.contains(needle), "缺 {needle}");

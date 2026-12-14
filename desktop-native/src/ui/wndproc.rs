@@ -598,17 +598,7 @@ pub(crate) unsafe extern "system" fn wndproc(
                     ));
                 }
             }
-            // 攒批的按键增量交给插件：写线程只出件，进 Lua 留在 GUI 线程这一侧（`Lua` 不是 Send）。
-            // 件口多数时候是空的 —— 一拍一次互斥体取空向量，不换回每键一次 VM 的代价。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
-                app.pump_plugin_key_batches();
-                // 到期的定时器与事件也在这一拍跑：core 那侧的排程表是进程级的，
-                // 少了这一行就是"排得进去、永远没人跑"，而插件页什么都看不出来。
-                app.pump_plugin_timers();
-                // 热重载的通道也在这一拍取空：检测线程只发请求，进 Lua 的那一跳必须在 GUI 线程。
-                // 少了这两行，那条线程整晚在扫目录而没人处理它的话，屏上照旧是"改了要重启"。
-                let on_plugin_page = app.view == V_PLUGINS;
-                app.pump_plugin_reloads(on_plugin_page);
                 // 剪贴板监听线程交来的复制件在这一拍入附属库（写库留在 UI 线程）。
                 app.pump_clipboard(hwnd);
                 // 长时间没人看、键鼠也空了：把工作集交回系统。一秒问一次 ——
@@ -762,57 +752,18 @@ pub(crate) unsafe extern "system" fn wndproc(
                     }
                 }
             }
-            if let Some(app) = unsafe { app_ptr(hwnd) } {
-                if let Some(name) = app.plugin_open.clone().filter(|n| !app.panels.has(n)) {
-                    let due = app
-                        .pm
-                        .as_mut()
-                        .map(|pm| pm.view_due(&name, std::time::Instant::now()))
-                        .unwrap_or(false);
-                    if due {
-                        if let Some(pm) = app.pm.as_mut() {
-                            let started = std::time::Instant::now();
-                            let _ = pm.refresh_view(&name);
-                            // 耗时要在跑完这一侧交回：那是慢熔断唯一的样本来源
-                            pm.note_view_refreshed(
-                                &name,
-                                std::time::Instant::now(),
-                                started.elapsed(),
-                            );
-                        }
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
-                    }
-                }
-            }
-            // 关掉或换页的那一转变：把**上一**那一页按 `panel` 档位卸掉（方案 3.14）。
-            // 只卸上一页，是为了切换面板时不会把刚打开的那一页一起关掉；
-            // `always` 的那一档由 core 判，这里不参与。
+            // 关掉或换页的那一转变：让**上一**页自己收尾（清提示与草稿）。
+            // 只认上一页，是为了切换页面时不会把刚打开的那一页一起收掉。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
                 let now_open = app.plugin_open.clone();
-                if let Some(was) = app.plugin_panel_was.clone() {
-                    if Some(was.clone()) != now_open {
-                        if app.panels.has(&was) {
-                            // 内置页面：让它自己收尾（清提示与草稿），没有 VM 要卸。
-                            let id = was.clone();
-                            if let Some(panel) = app.panels.get(&id) {
-                                panel.action(focusflow_core::panels::PANEL_CLOSED);
-                            }
-                        } else if let Some(pm) = app.pm.as_mut() {
-                            // 先给插件一次收尾机会再判卸载：Lua 状态跨面板复用，`always`
-                            // 档不卸 VM，不发这一下就会把上次的提示/草稿挂到重开之后。
-                            pm.notify_panel_closed(&was);
-                            if pm.release_panel_of(&was) {
-                                tracing_note(&format!("面板关掉，卸掉只服务那一页的插件：{was}"));
-                                unsafe {
-                                    let _ = InvalidateRect(Some(hwnd), None, false);
-                                }
-                            }
+                if let Some(was) = app.panel_was.clone() {
+                    if Some(was.clone()) != now_open && app.panels.has(&was) {
+                        if let Some(panel) = app.panels.get(&was) {
+                            panel.action(focusflow_core::panels::PANEL_CLOSED);
                         }
                     }
                 }
-                app.plugin_panel_was = now_open;
+                app.panel_was = now_open;
             }
             // 「当前速度」跟这 100ms 一拍走：数值变了才重画（否则等于 10Hz 全窗重绘）。
             let cpm_now = if collect::is_listening() && !collect::is_paused() {
@@ -1113,10 +1064,6 @@ pub(crate) unsafe extern "system" fn wndproc(
                 tracing_note(&format!("OP_DONE 前 scroll={}", app.scroll));
                 // 备份/压缩/清理都可能改了库，重读一遍快照。
                 app.refresh_now();
-                if app.view == V_PLUGINS {
-                    // 安装/卸载也是走这条回执的：插件目录变了，这一页要当场重扫。
-                    app.reload_plugins();
-                }
                 tracing_note(&format!("OP_DONE 后 scroll={}", app.scroll));
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1165,12 +1112,8 @@ pub(crate) unsafe extern "system" fn wndproc(
                     }
                     return LRESULT(0);
                 }
-                // 插件视图：滚的是视图内容，不是插件清单
+                // 某一页开着时：滚的是视图内容，不是清单
                 if app.view == V_PLUGINS {
-                    // 详情页没有可滚的内容：吞掉滚轮，别让它滚到身后那张清单上。
-                    if app.plugin_detail_open.is_some() {
-                        return LRESULT(0);
-                    }
                     if app.plugin_open.is_some() {
                         let (cw, ch) = app.client_dip(hwnd);
                         let view = app.open_view().map(|(_, v)| v);
@@ -1195,6 +1138,8 @@ pub(crate) unsafe extern "system" fn wndproc(
                         }
                         return LRESULT(0);
                     }
+                    // 清单页没有可滚的内容（只有四颗药丸）。
+                    return LRESULT(0);
                 }
                 let (cw, ch) = app.client_dip(hwnd);
                 let g = table_geom(left_card(cw, ch));
@@ -1203,7 +1148,6 @@ pub(crate) unsafe extern "system" fn wndproc(
                     .snap
                     .lock()
                     .map(|snap| match app.view {
-                        V_PLUGINS => plugin_slots(&app.plugin_rows, &app.panel_entries).len(),
                         V_SETTINGS => settings_items(&snap, &app.search, app.settings_cat).len(),
                         V_APPS => snap.apps.len(),
                         V_DEVICES => snap.devices.len(),
@@ -1214,7 +1158,6 @@ pub(crate) unsafe extern "system" fn wndproc(
                     })
                     .unwrap_or(0);
                 let max_rows = match app.view {
-                    V_PLUGINS => plugin_geom(cw, ch, panels_section_h(app.panel_entries.len())).2,
                     V_SETTINGS => sg.max_rows,
                     _ => g.max_rows,
                 };
@@ -1313,20 +1256,7 @@ pub(crate) unsafe extern "system" fn wndproc(
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
-                    } else if app.plugin_uninstall.is_some() {
-                        // 确认框开着时 Esc = 取消（不删任何东西）。
-                        app.plugin_uninstall = None;
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
                     } else if app.pv_select.take().is_some() {
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
-                    } else if app.plugin_detail_open.is_some() {
-                        // 与「返回」那颗钮同一个结局：下一页是清单，不是托盘。
-                        app.plugin_detail_open = None;
-                        app.plugin_detail_source = None;
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }

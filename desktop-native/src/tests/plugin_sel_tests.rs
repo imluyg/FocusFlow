@@ -15,16 +15,14 @@ fn esc_and_the_back_button_share_one_plugin_view_cleanup() {
         .collect();
     assert_eq!(
         flat.matches("plugin_open=None;").count(),
-        5,
-        "关面板的入口数目变了：返回 + Esc + 视图没了时点击 + 重扫发现插件没了\
-             （四个都既置 None 又清状态）；另有两处互斥入口各只做一半：打开详情只置 None、\
-             打开视图只清状态，所以这一行与下一行同为 5"
+        3,
+        "关页面的入口数目变了：返回 + Esc + 视图取不出来时点击（三处都既置 None 又清状态）"
     );
-    // 6 = 上面那 5 个关面板入口 + 打开内置页面那一处：迁移期多了一个"进入"的口子，
-    // 它同样要先清上一次的滚动/下拉/弹窗/选中，否则新页面会带着上一页的滚动位进来。
+    // 4 = 上面那 3 个关页面的入口 + 打开某一页那一处（进入时同样要先清上一次的
+    // 滚动/下拉/弹窗/选中，否则新页面会带着上一页的滚动位进来）。
     assert_eq!(
         flat.matches("reset_plugin_view_state()").count(),
-        6,
+        4,
         "清理要么被手抄成几份、要么少了一处：实得 {}",
         flat.matches("reset_plugin_view_state()").count()
     );

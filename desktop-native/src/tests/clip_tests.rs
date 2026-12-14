@@ -306,24 +306,6 @@ fn four_more_fixed_width_cells_clip_their_own_text() {
             ("letcell=rect(device_name_x(&g),y+3.0,device_name_width(&g),18.0);letclipped=p.clip(&d.name,&p.fmt.table_name,device_name_width(&g));", 1),
             // 页脚那句：同一个 r.right-r.left-g.pad*2.0
             ("p.clip(&table_footer_text(snap,lane,tab),&p.fmt.caption,r.right-r.left-g.pad*2.0),rect(r.left+g.pad,foot_y,r.right-r.left-g.pad*2.0,16.0)", 1),
-            // 插件名那一格是定宽 240，后面 10 px 就是"版本 · 作者"
-            ("letname_cell=rect(r.left+8.0,y+5.0,240.0,18.0);letclipped=p.clip(&row.name,&p.fmt.body,240.0);", 1),
-            // ⚠ 压平空白也会压掉**字符串字面量里面**的空格，所以这一针里的 `v{}·{}`
-            // 与源码里的 `v{} · {}` 是同一个东西 —— 别照着源码补空格。
-            ("p.clip(&format!(\"v{}·{}\",row.version,row.author),&p.fmt.caption,260.0),rect(r.left+250.0,y+7.0,260.0,16.0)", 1),
-            // 插件第二行：那句话的分支收进了 `PluginRow::second_line`，画只剩一处，
-            // 夹取与画它的矩形仍取同一个 desc_w。
-            ("p.clip(&line,&p.fmt.caption,desc_w),rect(r.left+8.0,y+23.0,desc_w,16.0)", 1),
-            ("&p.fmt.caption,desc_w)", 1),
-            // 插件声明那一格（常驻 / API / 权限数 / 自刷 / 版本要求 / 占用）：
-            // 夹取与画它的矩形取同一个 decl_w，而 decl_w 又是从那一格的右边界算下来的
-            ("p.clip(&decl,&p.fmt.caption,decl_w),rect(r.left+520.0,y+7.0,decl_w,16.0)", 1),
-            // 插件页顶上那句：正文由 `plugin_heading` 拼（含常驻个数与每格上限），
-            // 夹取与画它的矩形仍取同一个 520。
-            ("p.clip(&plugin_heading(rows,cap_mb,&dirs),&p.fmt.caption,heading_w),rect(card.left+58.0,card.top+15.0,heading_w,18.0)", 1),
-            // 详情页的「来源」那一句：来源路径 + 校验和是外部字符串，自带同一格宽度。
-            ("p.clip(source,&p.fmt.caption,inner_w),rect(x,card.top+88.0,inner_w,16.0)", 1),
-            ("p.clip(&format!(\"插件目录读不出来：{e}\"),&p.fmt.caption,card.right-card.left-32.0)", 1),
             // 值框：夹取与画它的矩形共用 val_w（那一格还要给右边的按钮让位）
             ("p.clip(shown,&p.fmt.text13,val_w),rect(vb.left+8.0,vb.top,val_w,vb.bottom-vb.top)", 1),
             // 设备详情弹窗：名字与副行同一个 detail_w

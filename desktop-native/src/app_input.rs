@@ -97,20 +97,6 @@ impl App {
             V_PLUGINS => {
                 let card = content_card(w, h, content_top(V_PLUGINS));
                 let back = rect(card.left + 16.0, card.top + 12.0, 64.0, 24.0);
-                if let Some(stem) = self.plugin_detail_open.as_deref() {
-                    if matches!(
-                        plugin_page_of(None, Some(stem), &self.plugin_rows),
-                        PluginPage::Detail(_)
-                    ) {
-                        if self.plugin_detail_installed && hit(detail_uninstall_rect(card), x, y) {
-                            return Some(Ctl::Pv);
-                        }
-                        if hit(back, x, y) {
-                            return Some(Ctl::Pv);
-                        }
-                        return None;
-                    }
-                }
                 if self.plugin_open.is_some() {
                     if hit(back, x, y) {
                         return Some(Ctl::Pv);
@@ -119,22 +105,11 @@ impl App {
                     let targets = self.pv_targets_update(w, h)?;
                     return pv_target_on(targets, clip, x, y).map(|_| Ctl::Pv);
                 }
-                if hit(plugin_install_rect(card), x, y) {
-                    return Some(Ctl::Pv);
-                }
-                let section_h = panels_section_h(self.panel_entries.len());
                 let section_top = content_top(V_PLUGINS) + 44.0;
                 for (i, _) in self.panel_entries.iter().enumerate() {
                     if hit(builtin_page_rect(w, section_top, i), x, y) {
                         return Some(Ctl::PluginPage(i as u16));
                     }
-                }
-                let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
-                let slots = plugin_slots(&self.plugin_rows, &self.panel_entries);
-                if let Some((i, _)) =
-                    plugin_list_row_at(&slots, list_top, row_h, max_rows, w, self.scroll, x, y)
-                {
-                    return Some(Ctl::PluginList(i as u16));
                 }
             }
             V_SETTINGS => {
@@ -264,32 +239,18 @@ impl App {
                 Some((ScrollLane::Table, track, total, g.max_rows, self.scroll))
             }
             V_PLUGINS => {
-                if self.plugin_open.is_some() {
-                    let view = self.open_view()?.1;
-                    let area = plugin_scroll_area(w, h);
-                    let visible = plugin_scroll_visible(h);
-                    let content = plugin_content_height(&view, area);
-                    let track = rect(w - 32.0 - 11.0, area.top, 6.0, visible);
-                    Some((
-                        ScrollLane::PluginView,
-                        track,
-                        content.ceil().max(0.0) as usize,
-                        visible as usize,
-                        self.pv_scroll.max(0) as usize,
-                    ))
-                } else {
-                    let section_h = panels_section_h(self.panel_entries.len());
-                    let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
-                    let slots = plugin_slots(&self.plugin_rows, &self.panel_entries);
-                    let track = rect(w - 32.0 - 11.0, list_top, 6.0, max_rows as f32 * row_h);
-                    Some((
-                        ScrollLane::Plugins,
-                        track,
-                        slots.len(),
-                        max_rows,
-                        self.scroll,
-                    ))
-                }
+                let view = self.open_view()?.1;
+                let area = plugin_scroll_area(w, h);
+                let visible = plugin_scroll_visible(h);
+                let content = plugin_content_height(&view, area);
+                let track = rect(w - 32.0 - 11.0, area.top, 6.0, visible);
+                Some((
+                    ScrollLane::PluginView,
+                    track,
+                    content.ceil().max(0.0) as usize,
+                    visible as usize,
+                    self.pv_scroll.max(0) as usize,
+                ))
             }
             V_SETTINGS => {
                 let g = settings_geom(w, h);
@@ -430,24 +391,6 @@ impl App {
                             }
                         }
                     }
-                } else {
-                    let section_h = panels_section_h(self.panel_entries.len());
-                    let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
-                    let slots = plugin_slots(&self.plugin_rows, &self.panel_entries);
-                    let scroll = self.scroll.min(slots.len().saturating_sub(max_rows));
-                    for (slot_i, slot) in slots.iter().enumerate() {
-                        if !matches!(slot, PluginSlot::Row(_)) {
-                            continue;
-                        }
-                        if slot_i < scroll || slot_i >= scroll + max_rows {
-                            continue;
-                        }
-                        let vis = slot_i - scroll;
-                        page(
-                            plugin_row_rect(w, list_top + vis as f32 * row_h, row_h),
-                            Some(slot_i),
-                        );
-                    }
                 }
             }
             V_SETTINGS => {
@@ -511,7 +454,6 @@ impl App {
         };
         let max_rows = match self.view {
             V_DEVICES => table_geom(left_card(w, h)).max_rows,
-            V_PLUGINS => plugin_geom(w, h, panels_section_h(self.panel_entries.len())).2,
             V_SETTINGS => settings_geom(w, h).max_rows,
             _ => return,
         };
@@ -568,7 +510,6 @@ impl App {
             || self.cleanup_confirm
             || self.shot_cleanup.is_some()
             || self.restore_confirm.is_some()
-            || self.plugin_uninstall.is_some()
             || self.pv_modal.is_some()
             || self.pv_select.is_some()
             || self.edit_target.is_some()
@@ -639,9 +580,6 @@ impl App {
             }
         } else {
             self.hide_search_edit();
-        }
-        if i == V_PLUGINS {
-            self.reload_plugins();
         }
         if i == V_CLIPBOARD {
             tracing_note("clip_page_open");

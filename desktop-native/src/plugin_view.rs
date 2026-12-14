@@ -256,7 +256,6 @@ pub(crate) fn kbd_next(
 pub(crate) enum ScrollLane {
     Table,
     Settings,
-    Plugins,
     PluginView,
 }
 

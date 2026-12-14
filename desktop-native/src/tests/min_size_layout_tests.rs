@@ -50,11 +50,3 @@ fn the_chart_card_never_exceeds_the_content_band() {
         "热力板绕开 chart_card：四张图的卡片高度会再次分家"
     );
 }
-
-/// 插件详情的错误历史在 480/520 下没有位置，改为并在顶部说明里报条数。
-#[test]
-fn the_plugin_detail_hides_the_error_list_when_there_is_no_room() {
-    assert!(!detail_errors_have_room(rect(0.0, 208.0, 800.0, 296.0)));
-    assert!(!detail_errors_have_room(rect(0.0, 208.0, 800.0, 261.0)));
-    assert!(detail_errors_have_room(rect(0.0, 208.0, 800.0, 336.0)));
-}

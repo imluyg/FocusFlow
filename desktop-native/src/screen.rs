@@ -230,40 +230,6 @@ pub(crate) fn nav_period_pills(view: usize) -> Vec<(i64, D2D_RECT_F)> {
     }
 }
 
-/// 第 4 个页签上该画哪一张。
-///
-/// 三张共用一个页签（清单 / 视图 / 详情），而"画哪一张"与"点哪儿有用"必须读同一份判断：
-/// 各写一套的症状是屏上画着详情、点击却按清单走（本仓在"画在 A、命中在 B"上踩过好几次）。
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum PluginPage<'a> {
-    /// 某个插件的视图（VM 交回的控件）
-    View(&'a str, &'a focusflow_core::ui_model::PluginView),
-    /// 某一格的详情；行取自清单，找不到就退回清单
-    Detail(&'a PluginRow),
-    List,
-}
-
-/// 视图 > 详情 > 清单。
-///
-/// 详情那一格按 **stem** 找回行：那一行若已经从清单里消失（文件被删/改名），
-/// 就画清单 —— 否则屏上会停在一张再也退不出去的页上（它的「返回」不会出现，
-/// 因为清单里已经没有它）。
-pub(crate) fn plugin_page_of<'a>(
-    view: Option<(&'a str, &'a focusflow_core::ui_model::PluginView)>,
-    detail: Option<&'a str>,
-    rows: &'a [PluginRow],
-) -> PluginPage<'a> {
-    if let Some((name, view)) = view {
-        return PluginPage::View(name, view);
-    }
-    if let Some(stem) = detail {
-        if let Some(row) = rows.iter().find(|r| r.stem == stem) {
-            return PluginPage::Detail(row);
-        }
-    }
-    PluginPage::List
-}
-
 #[allow(clippy::too_many_arguments)] // 主区各视图共用这一个入口：拆开传会在每个调用点重排一遍同样的参数
 pub(crate) fn draw_screen(
     p: &P<'_>,
@@ -277,14 +243,7 @@ pub(crate) fn draw_screen(
     status: Option<&str>,
     busy: bool,
     filter: &str,
-    plugins: &[PluginRow],
     panel_entries: &[focusflow_core::panels::PanelEntry],
-    plugin_err: Option<&str>,
-    // 详情页开着时的那一格（按 stem 找行；找不到就退回清单）
-    plugin_detail: Option<&str>,
-    plugin_detail_source: Option<&str>,
-    plugin_detail_installed: bool,
-    uninstall: Option<&UninstallPrompt>,
     cleanup_confirm: bool,
     // 「清理 90 天前截图…」的预演结果（`Some` = 确认框开着，里面带着将删张数与字节）。
     shot_cleanup: Option<&ShotCleanupPlan>,
@@ -486,24 +445,12 @@ pub(crate) fn draw_screen(
         V_BOARD => draw_board_page(p, w, h, snap, vs),
         V_KEYS..=V_DEVICES => draw_dashboard(p, w, h, snap, vs, tip),
         V_ANALYTICS => draw_analytics(p, w, h, snap, vs),
-        // 视图 > 详情 > 清单，判断只有一份（[`plugin_page_of`]）。
-        V_PLUGINS => match plugin_page_of(plugin_view, plugin_detail, plugins) {
-            PluginPage::View(name, view) => {
+        // 内置页面：开着某一页就画那一页，否则画清单（四颗药丸）。
+        V_PLUGINS => match plugin_view {
+            Some((name, view)) => {
                 draw_plugin_view(p, w, h, name, view, pv_scroll, plugin_sel, vs, tip);
             }
-            PluginPage::Detail(row) => {
-                let detail = focusflow_core::plugins::plugin_health::detail_for(&row.stem);
-                draw_plugin_detail(
-                    p,
-                    w,
-                    h,
-                    row,
-                    plugin_detail_source,
-                    plugin_detail_installed,
-                    &detail,
-                );
-            }
-            PluginPage::List => draw_plugins(p, w, h, panel_entries, plugins, plugin_err, vs, tip),
+            None => draw_plugins(p, w, h, panel_entries),
         },
         V_SETTINGS => draw_settings(p, w, h, snap, vs, status, busy, filter),
         V_CLIPBOARD => draw_clipboard_page(p, w, h, clip, vs),
@@ -520,10 +467,6 @@ pub(crate) fn draw_screen(
         }
     }
 
-    // 卸载确认框也压在正文上：它开着时点击只认那三颗按钮。
-    if let Some(prompt) = uninstall {
-        draw_uninstall_prompt(p, w, h, prompt);
-    }
     if cleanup_confirm {
         draw_cleanup_prompt(p, w, h);
     }
@@ -584,7 +527,7 @@ pub(crate) const VIEWS: [&str; 8] = [
     "设备排行",
     "活跃分析",
     "剪贴板",
-    "插件管理",
+    "内置页面",
     "设置",
 ];
 

@@ -66,7 +66,7 @@ fn the_tab_order_starts_with_the_board_and_ends_with_settings() {
         "\"设备排行\"",
         "\"活跃分析\"",
         "\"剪贴板\"",
-        "\"插件管理\"",
+        "\"内置页面\"",
         "\"设置\"",
     ];
     let mut at = 0;

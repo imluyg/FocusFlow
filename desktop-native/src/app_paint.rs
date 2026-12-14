@@ -378,7 +378,6 @@ impl App {
                 clipboard_hk,
                 clip_rx,
                 clip_watcher,
-                clip_event_last: None,
                 clip_ingest_last: None,
                 mica,
                 glass: false,
@@ -413,25 +412,17 @@ impl App {
                 clip_search_focused: false,
                 clip_data_gen: clipboard_popup::data_generation(),
                 ops: Arc::new(Mutex::new(Vec::new())),
-                pm: None,
-                plugin_rows: Vec::new(),
-                plugin_err: None,
-                plugins_loaded: false,
                 plugin_open: None,
                 panel_entries: focusflow_core::panels::Registry::builtin().entries(),
                 panels: focusflow_core::panels::Registry::builtin(),
+                panel_was: None,
                 panel_view: None,
                 panel_refreshed_at: std::time::Instant::now(),
-                plugin_detail_open: None,
-                plugin_detail_source: None,
-                plugin_detail_installed: false,
-                plugin_uninstall: None,
                 cleanup_confirm: false,
                 shot_cleanup: None,
                 cat_menu: None,
                 cats_clear_armed: false,
                 restore_confirm: None,
-                plugin_panel_was: None,
                 pv_scroll: 0,
                 pv_select: None,
                 pv_modal: None,
@@ -664,7 +655,6 @@ impl App {
                 && !self.cleanup_confirm
                 && self.shot_cleanup.is_none()
                 && self.restore_confirm.is_none()
-                && self.plugin_uninstall.is_none()
                 && self.pv_modal.is_none()
                 && self.pv_select.is_none();
             let vs = ViewState {
@@ -712,22 +702,13 @@ impl App {
                 cpm: collect::cpm(),
                 settings_cat: self.settings_cat,
             };
-            // 内置页面在这一头出图（`panel_view` 只在打开的是内置页面时才有值）；
-            // 其余页面仍旧从 Lua 管理器取那一帧。
-            let pv = match self.panel_view.as_ref() {
+            // 内置页面在这一头出图（`panel_view` 只在打开的是某一页时才有值）。
+            let pv = self.panel_view.as_ref().map(|(id, view)| {
                 // 标题条上用的是页面的**标题**，不是注册表里的 id（pomodoro 那种内部键）；
                 // 交 id 进去会画成「pomodoro · 番茄工作法」。
-                Some((id, view)) => {
-                    let name = self.panels.title_of(id).unwrap_or(id.as_str());
-                    Some((name, view))
-                }
-                None => self.plugin_open.as_ref().and_then(|name| {
-                    self.pm
-                        .as_ref()
-                        .and_then(|pm| pm.get_plugin(name))
-                        .and_then(|p| p.view.as_ref().map(|v| (name.as_str(), v)))
-                }),
-            };
+                let name = self.panels.title_of(id).unwrap_or(id.as_str());
+                (name, view)
+            });
             // 刷新之后内容可能变短，旧偏移会把整页推到可见区上面：画出来是一张空卡片，
             // 要再滚一下滚轮才回来。每帧按当前内容夹一次，命中那一侧读的也是这个值。
             let pv_scroll = match pv {
@@ -751,13 +732,7 @@ impl App {
                 self.status.as_deref(),
                 self.busy,
                 &self.search,
-                &self.plugin_rows,
                 &self.panel_entries,
-                self.plugin_err.as_deref(),
-                self.plugin_detail_open.as_deref(),
-                self.plugin_detail_source.as_deref(),
-                self.plugin_detail_installed,
-                self.plugin_uninstall.as_ref(),
                 self.cleanup_confirm,
                 self.shot_cleanup.as_ref(),
                 self.restore_confirm.as_ref(),

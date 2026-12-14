@@ -1,262 +1,71 @@
-//! 插件页「列表」档的绘制（O1.1 从 `main.rs` 拆出，纯搬家不改逻辑）。
+//! 内置页面的绘制（原「插件页」那一格，O1.1 从 `main.rs` 拆出）。
 //!
-//! 页面的几何、格子表（`plugin_slots`）与命中测试仍留在 `main.rs`：这里只按清单把一屏画出来。
+//! 两档：清单（四颗药丸）与某一页的视图（`ui_model::View` 的渲染）。
 use crate::ui::theme::with_alpha;
 use crate::ui::widgets::{
     chart_label_at, chart_label_index, chart_label_rect, line_grid_y, line_point_x, line_point_y,
-    line_tick_value, one_line, plot_width, rect, thousands,
+    line_tick_value, plot_width, rect, thousands,
 };
 use crate::{
     builtin_page_rect, cleanup_prompt_geometry, clip_text_lines, content_card, content_top,
-    detail_errors_have_room, detail_uninstall_rect, draw_vscroll, empty_select_note,
-    modal_content_cap, modal_field_box, modal_geom, note_tooltip, panels_section_h,
-    plugin_chart_plan, plugin_content_clip, plugin_detail_rect, plugin_geom, plugin_grant_rect,
-    plugin_heading, plugin_install_rect, plugin_row_rect, plugin_scroll_visible, plugin_slots,
-    plugin_view_ops, plugin_view_title_rect, pv_field_value_rect, pv_table_row_rect,
-    select_menu_geom, select_value_rect, uninstall_prompt_geometry, ModalRef, POp, PluginRow,
-    PluginSlot, PvSelect, UninstallPrompt, ViewState, DETAIL_ERRORS_TITLE_Y, DETAIL_ERRORS_TOP,
-    DETAIL_ROW_H, DETAIL_TABLE_HEAD_Y, P, PV_TABLE_HEAD_H, PV_TEXTAREA_MAX_LINES, R_CARD,
-    R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
+    draw_vscroll, empty_select_note, modal_content_cap, modal_field_box, modal_geom, note_tooltip,
+    plugin_chart_plan, plugin_content_clip, plugin_scroll_visible, plugin_view_ops,
+    plugin_view_title_rect, pv_field_value_rect, pv_table_row_rect, select_menu_geom,
+    select_value_rect, ModalRef, POp, PvSelect, ViewState, P, PV_TABLE_HEAD_H,
+    PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
 };
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows_numerics::Vector2;
 
-#[allow(clippy::too_many_arguments)] // 与 draw_screen 同一条：一屏的读数就在这儿凑齐，拆开只多一层转手
+/// 「内置页面」那一页：四颗药丸排成一列，点开各自的原生页面。
+///
+/// 插件运行时拆掉（P5）之后这里只剩这一件事：清单、安装、授权、详情、卸载都没有了，
+/// 页面本身在 core 的 `panels::Registry` 里注册，这一页只负责把它们列出来。
 pub(crate) fn draw_plugins(
     p: &P<'_>,
     w: f32,
     h: f32,
     pages: &[focusflow_core::panels::PanelEntry],
-    rows: &[PluginRow],
-    err: Option<&str>,
-    vs: ViewState,
-    tip: &mut Option<(String, D2D_RECT_F)>,
 ) {
     let card = content_card(w, h, content_top(V_PLUGINS));
     p.card(card, R_CARD);
     p.text(
-        "插件",
-        rect(card.left + 16.0, card.top + 12.0, 80.0, 22.0),
+        "内置页面",
+        rect(card.left + 16.0, card.top + 12.0, 120.0, 22.0),
         &p.fmt.body,
         &p.br.fg,
     );
-    // 这一行说的必须是清单真正来自的那几处：抄一份"内置 + 数据目录"的字面量，
-    // 用户开着回滚开关时就会照屏上那个目录放插件、放下去不加载。
-    let dirs = focusflow_core::paths::plugin_scan_dirs(
-        focusflow_core::config::instance().get_bool("plugins", "legacy_layout", false),
-    )
-    .iter()
-    .map(|d| d.display().to_string())
-    .collect::<Vec<_>>()
-    .join(" / ");
-    let cap_mb =
-        focusflow_core::plugins::manager::memory_limit_mb(focusflow_core::config::instance())
-            as u64;
-    // 这一格的宽度：左边让给「插件」那两个字，右边让给安装按钮（148 + 12 的缝）。
-    // 目录路径的尾巴才是"到底在哪儿"，所以 `p.clip` 夹中间、两头都留。
-    let heading_w = card.right - card.left - 32.0 - 58.0 - 160.0;
     p.text(
         &p.clip(
-            &plugin_heading(rows, cap_mb, &dirs),
+            "这四个页面是程序本身的一部分；插件运行时已移除，不再需要安装或授权。",
             &p.fmt.caption,
-            heading_w,
+            card.right - card.left - 32.0,
         ),
-        rect(card.left + 58.0, card.top + 15.0, heading_w, 18.0),
+        rect(
+            card.left + 16.0,
+            card.top + 38.0,
+            card.right - card.left - 32.0,
+            18.0,
+        ),
         &p.fmt.caption,
         &p.br.muted,
     );
-    // 安装入口的按钮位置固定在这一页右上角：与命中读同一份几何。
-    let install = plugin_install_rect(card);
-    p.round(install, R_CONTROL, &p.br.header, Some(&p.br.border));
-    p.text("安装插件包…", install, &p.fmt.center_small, &p.br.fg);
-
-    if let Some(e) = err {
+    let top = content_top(V_PLUGINS) + 44.0;
+    for (i, entry) in pages.iter().enumerate() {
+        let r = builtin_page_rect(w, top, i);
+        p.round(r, R_CONTROL, &p.br.header, Some(&p.br.border));
         p.text(
-            &p.clip(
-                &format!("插件目录读不出来：{e}"),
-                &p.fmt.caption,
-                card.right - card.left - 32.0,
-            ),
-            rect(
-                card.left + 16.0,
-                card.top + 36.0,
-                card.right - card.left - 32.0,
-                18.0,
-            ),
+            entry.title,
+            rect(r.left + 12.0, r.top + 11.0, r.right - r.left - 96.0, 20.0),
+            &p.fmt.body,
+            &p.br.fg,
+        );
+        p.text(
+            "打开",
+            rect(r.right - 60.0, r.top + 11.0, 48.0, 20.0),
             &p.fmt.caption,
-            &p.br.danger,
-        );
-        return;
-    }
-
-    // 「内置页面」：已经原生的页面（迁移期它们顶掉同名 .lua），排在插件表之前。
-    // 高度从 `panels_section_h` 来，`plugin_geom` 把它算进 `list_top` —— 画与命中同一个数。
-    let section_h = panels_section_h(pages.len());
-    if !pages.is_empty() {
-        let top = content_top(V_PLUGINS) + 44.0;
-        p.text(
-            "内置页面",
-            rect(card.left + 16.0, top, 120.0, 18.0),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-        for (i, entry) in pages.iter().enumerate() {
-            let r = builtin_page_rect(w, top, i);
-            p.round(r, R_CONTROL, &p.br.header, Some(&p.br.border));
-            p.text(
-                entry.title,
-                rect(r.left + 12.0, r.top + 11.0, r.right - r.left - 96.0, 20.0),
-                &p.fmt.body,
-                &p.br.fg,
-            );
-            p.text(
-                "打开",
-                rect(r.right - 60.0, r.top + 11.0, 48.0, 20.0),
-                &p.fmt.caption,
-                &p.br.muted,
-            );
-        }
-    }
-
-    let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
-    // 一列格子 = 两栏表头 + 各行（[`plugin_slots`]）。滚动与命中都按**格子**走，
-    // 而 `vs.sel` / `vs.hover` 记的还是行号 —— 表头不能被选中，也不该顶掉一行的名额。
-    let slots = plugin_slots(rows, pages);
-    let scroll = vs.scroll.min(slots.len().saturating_sub(max_rows));
-    for vis in 0..max_rows {
-        let Some(slot) = slots.get(scroll + vis) else {
-            break;
-        };
-        let y = list_top + vis as f32 * row_h;
-        let idx = match slot {
-            PluginSlot::Header(title) => {
-                p.text(
-                    title,
-                    rect(
-                        card.left + 16.0,
-                        y + 4.0,
-                        card.right - card.left - 32.0,
-                        18.0,
-                    ),
-                    &p.fmt.caption,
-                    &p.br.muted,
-                );
-                continue;
-            }
-            PluginSlot::Row(i) => *i,
-        };
-        let row = &rows[idx];
-        let r = plugin_row_rect(w, y, row_h);
-        if vs.sel == Some(idx) {
-            p.round(r, R_CONTROL, &p.br.accent_soft, None);
-        } else if vs.hover == Some(idx) {
-            p.fill(r, &p.br.row_hover);
-        }
-        let name_cell = rect(r.left + 8.0, y + 5.0, 240.0, 18.0);
-        let clipped = p.clip(&row.name, &p.fmt.body, 240.0);
-        note_tooltip(tip, vs, name_cell, &row.name, clipped != row.name);
-        p.text(&clipped, name_cell, &p.fmt.body, &p.br.fg);
-        p.text(
-            &p.clip(
-                &format!("v{} · {}", row.version, row.author),
-                &p.fmt.caption,
-                260.0,
-            ),
-            rect(r.left + 250.0, y + 7.0, 260.0, 16.0),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-        // 声明那一格：宽度与画它的矩形取同一个表达式（这一页的字体全是 NO_WRAP，
-        // 而 `DrawText` 不按矩形裁切 —— 不夹就是画到窗口外）。右边留的是**最左那颗
-        // 按钮**（详情）的左沿，不是开关的左沿：留成 92 时这一段会画到按钮底下。
-        let decl_w = r.right - (r.left + 520.0) - 216.0;
-        let decl = row.declaration();
-        if !decl.is_empty() && decl_w > 20.0 {
-            p.text(
-                &p.clip(&decl, &p.fmt.caption, decl_w),
-                rect(r.left + 520.0, y + 7.0, decl_w, 16.0),
-                &p.fmt.caption,
-                &p.br.muted,
-            );
-        }
-        // 启用开关（只画；命中在 on_click 里用同一份几何）
-        let vb = rect(r.right - 76.0, y + 9.0, 60.0, 24.0);
-        p.round(
-            vb,
-            R_CONTROL,
-            if row.enabled {
-                &p.br.success
-            } else {
-                &p.br.grid
-            },
-            None,
-        );
-        p.text(
-            if row.enabled { "开" } else { "关" },
-            vb,
-            &p.fmt.center_small,
-            if row.enabled {
-                &p.br.white
-            } else {
-                &p.br.muted
-            },
-        );
-        // 「授权」那颗只在真需要点的那两档出现（没授权过 / 权限变了）：给内置模块或
-        // 已经授权过的插件画一颗点了没用的按钮，是这一页最容易让人怀疑"是不是坏了"的东西。
-        if row.needs_grant {
-            let gb = plugin_grant_rect(r.right, y);
-            p.round(gb, R_CONTROL, &p.br.danger, None);
-            p.text("授权", gb, &p.fmt.center_small, &p.br.white);
-        }
-        // 「详情」每一行都有：四类钩子的耗时与错误历史只在那一页看得到，而它不加载插件
-        // （读的是台账与清单），所以给停用/加载失败的格子也留一条入口。
-        let db = plugin_detail_rect(r.right, y);
-        p.round(db, R_CONTROL, &p.br.header, Some(&p.br.border));
-        p.text("详情", db, &p.fmt.center_small, &p.br.fg);
-        // 第二行：坏消息说坏消息，否则说它是什么。
-        // 分支收在 [`PluginRow::second_line`] 里（这一格与画它的矩形取同一个宽度表达式）——
-        // `one_line` 那个 72 是"多少个字符"，不是"这一格装得下多少"：72 个汉字约 900 px，
-        // 比格子宽一倍，所以夹取必须按 desc_w 算。
-        // 第二行与声明那一格共用同一条右界（最左那颗按钮的左沿）：只留开关那 92 的话，
-        // 一句长原因会画到「详情」「授权」两颗按钮底下 —— 这一条在加详情那颗时就该并进来。
-        let desc_w = r.right - r.left - 216.0;
-        let (line, bad) = row.second_line();
-        p.text(
-            &p.clip(&line, &p.fmt.caption, desc_w),
-            rect(r.left + 8.0, y + 23.0, desc_w, 16.0),
-            &p.fmt.caption,
-            if bad { &p.br.danger } else { &p.br.muted },
-        );
-    }
-
-    draw_vscroll(
-        p,
-        rect(w - 32.0 - 11.0, list_top, 6.0, max_rows as f32 * row_h),
-        slots.len(),
-        max_rows,
-        scroll,
-    );
-
-    if rows.is_empty() {
-        p.text(
-            // 说的是**用户能写的那一格**：内置那一处随包发布、也不该由用户改。
-            // 具体路径页顶那一行已经印着（与清单同一把尺子 `plugin_scan_dirs`），
-            // 这一句只指方向，别在这里抄第二份路径。
-            &p.clip(
-                // 两条入口都说出来：右上角那颗按钮是"装进来的包"，`.lua` 是"手放的脚本"。
-                &format!(
-                    "还没有插件：点右上角安装插件包，或把一个 .lua 放进 {}",
-                    focusflow_core::paths::plugins_user_dir().display()
-                ),
-                &p.fmt.center_small,
-                card.right - card.left,
-            ),
-            // 表格起点之上那一段现在归「内置页面」用（panels_section_h），空清单那句
-            // 得跟着表格一起下移 —— 写死在 card.top + 120 会正好压在第二个药丸上。
-            rect(card.left, list_top + 8.0, card.right - card.left, 20.0),
-            &p.fmt.center_small,
             &p.br.muted,
         );
     }
@@ -663,271 +472,6 @@ pub(crate) fn draw_plugin_modal(p: &P<'_>, w: f32, h: f32, m: &ModalRef<'_>) {
     );
 }
 
-/// 插件详情页：权限 / 占用 / 四类钩子耗时 / 错误历史（方案 21 步）。
-///
-/// 三条约定：
-/// · 一个数都不在这里算 —— `detail` 是 core 的 `plugin_health::detail_for` 排好的那一份，
-///   同一份账在行上与这一页才不会念成两个数；
-/// · 每一格按**像素**再夹一次：core 那一把管"多少个字符"，这一把管"这一格画得下多少"
-///   （本页字体全是 `NO_WRAP`，`DrawText` 不按矩形裁切）；
-/// · 这一页**不加载插件**：它读的是台账与清单，所以停用、加载失败的格子也进得来。
-pub(crate) fn draw_plugin_detail(
-    p: &P<'_>,
-    w: f32,
-    h: f32,
-    row: &PluginRow,
-    source: Option<&str>,
-    installed: bool,
-    detail: &focusflow_core::plugins::plugin_health::PluginDetail,
-) {
-    let card = content_card(w, h, content_top(V_PLUGINS));
-    p.card(card, R_CARD);
-
-    let back = rect(card.left + 16.0, card.top + 12.0, 64.0, 24.0);
-    p.round(back, R_CONTROL, &p.br.header, Some(&p.br.border));
-    p.text("← 返回", back, &p.fmt.center_small, &p.br.fg);
-    // 有安装记录 = 盘上有一份包可卸；手工放进目录的单文件插件不画这颗
-    // （`uninstall` 也只收拾安装进来的那一类）。
-    if installed {
-        let ub = detail_uninstall_rect(card);
-        p.round(ub, R_CONTROL, &p.br.danger, None);
-        p.text("卸载…", ub, &p.fmt.center_small, &p.br.white);
-    }
-    p.text(
-        "插件详情",
-        rect(back.right + 12.0, card.top + 14.0, 120.0, 20.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-
-    let x = card.left + 16.0;
-    let inner_w = card.right - card.left - 32.0;
-
-    // 名字/版本/作者都是插件自己写的，长度不受控，所以按像素夹。
-    let title = p.clip(
-        &format!("{} · v{} · {}", row.name, row.version, row.author),
-        &p.fmt.body,
-        inner_w,
-    );
-    p.text(
-        &title,
-        rect(x, card.top + 44.0, inner_w, 20.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-
-    // 第二行：身份、声明、占用、授权结论 —— 全部读 core 交回的那份清单。
-    let mut meta: Vec<String> = vec![
-        format!("API {}", row.api),
-        if row.builtin {
-            "内置模块".to_string()
-        } else {
-            "扩展插件".to_string()
-        },
-        if row.resident {
-            "常驻".to_string()
-        } else {
-            "随面板".to_string()
-        },
-    ];
-    if !row.enabled {
-        meta.push("已停用".to_string());
-    }
-    if row.permissions > 0 {
-        meta.push(if row.permission_names.is_empty() {
-            format!("权限 {} 项", row.permissions)
-        } else {
-            format!(
-                "权限 {} 项：{}",
-                row.permissions,
-                row.permission_names.join("、")
-            )
-        });
-    }
-    if let Some(n) = row.store_bytes {
-        meta.push(if n < 1024 {
-            format!("占用 {n} B")
-        } else {
-            format!("占用 {} KB", n.div_ceil(1024))
-        });
-    }
-    // 内置那一档的 `grant_note` 是「内置模块，免授权」：身份那一格已经说了「内置模块」，
-    // 照抄会念成「内置模块 · 常驻 · 内置模块，免授权」。这里只留它多出来的那半句。
-    meta.push(if row.builtin {
-        "免授权".to_string()
-    } else {
-        row.grant_note.clone()
-    });
-    let meta = p.clip(&meta.join(" · "), &p.fmt.caption, inner_w);
-    p.text(
-        &meta,
-        rect(x, card.top + 68.0, inner_w, 16.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-
-    // 来源那一句（P2 第 19 步）：包从哪来、装进来的那一串字节的校验和前几位。
-    // 三档（有记录 / 手放的 / 记录坏了）由 core 的 `source_line` 说，页面只画。
-    if let Some(source) = source {
-        p.text(
-            &p.clip(source, &p.fmt.caption, inner_w),
-            rect(x, card.top + 88.0, inner_w, 16.0),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-    }
-
-    // 行上那一格不只有"加载失败"：按键/视图/事件某一路被熔断停掉也写在这里，
-    // 所以前缀不能写成「加载失败」。它不经过台账（加载失败时 VM 都没起来），
-    // 单独占最前面一条；不写的话这一页只念台账，作者看到的就是"没有错误记录"。
-    let mut lines: Vec<String> = Vec::new();
-    if let Some(e) = &row.error {
-        lines.push(format!("最近报错 · {}", one_line(e, 108)));
-    }
-    lines.extend(detail.errors.iter().cloned());
-
-    // 失败/停用/降频的计数；正文在下面那一栏。矮窗口里错误历史放不下，
-    // 把条数并进这一句——总比整段消失、让人以为什么都没发生强。
-    let mut note_text = detail.note.clone();
-    if !detail_errors_have_room(card) {
-        if lines.is_empty() {
-            note_text.push_str(" · 没有错误记录");
-        } else {
-            note_text.push_str(&format!(" · 错误历史 {} 条（窗口太矮未展开）", lines.len()));
-        }
-    }
-    let note = p.clip(&note_text, &p.fmt.caption, inner_w);
-    p.text(
-        &note,
-        rect(x, card.top + 110.0, inner_w, 16.0),
-        &p.fmt.caption,
-        if detail.has_trouble {
-            &p.br.danger
-        } else {
-            &p.br.muted
-        },
-    );
-
-    // --- 四类钩子那张表 ---
-    p.text(
-        "四类钩子",
-        rect(x, card.top + 128.0, 200.0, 18.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-    let window_note = p.clip(&detail.window_note, &p.fmt.caption, inner_w - 90.0);
-    p.text(
-        &window_note,
-        rect(x + 90.0, card.top + 130.0, inner_w - 90.0, 16.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-
-    // 六列的宽度：表头与每一行读同一个数组，两处各写一套就会让数字错列。
-    let head_y = card.top + DETAIL_TABLE_HEAD_Y;
-    let mut col_w: Vec<f32> = vec![120.0, 90.0, 90.0, 90.0, 100.0];
-    let taken: f32 = col_w.iter().sum();
-    col_w.push((inner_w - taken).max(60.0));
-    let mut cx = x;
-    for (i, label) in ["钩子", "次数", "最近", "p95", "超预算", "预算"]
-        .into_iter()
-        .enumerate()
-    {
-        p.text(
-            &p.clip(label, &p.fmt.caption, col_w[i]),
-            rect(cx, head_y, col_w[i], 16.0),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-        cx += col_w[i];
-    }
-    for (i, hr) in detail.hooks.iter().enumerate() {
-        // 四行恒在（[`PluginDetail::hooks`] 一一对应四档）：少画一档，屏上读成"没跑过"。
-        let y = head_y + 20.0 + i as f32 * DETAIL_ROW_H;
-        let cells = [
-            &hr.label, &hr.calls, &hr.last, &hr.p95, &hr.over, &hr.budget,
-        ];
-        let mut cx = x;
-        for (j, cell) in cells.into_iter().enumerate() {
-            let brush = if j == 4 && hr.over_flag {
-                &p.br.danger
-            } else if j == 0 {
-                &p.br.fg
-            } else {
-                &p.br.muted
-            };
-            p.text(
-                &p.clip(cell, &p.fmt.caption, col_w[j]),
-                rect(cx, y, col_w[j], 16.0),
-                &p.fmt.caption,
-                brush,
-            );
-            cx += col_w[j];
-        }
-    }
-
-    // 矮窗口里错误历史连标题都放不下：上面那句已经带了条数，这里不再画。
-    if !detail_errors_have_room(card) {
-        return;
-    }
-
-    // --- 错误历史：新的在最上面 ---
-    p.text(
-        "错误历史（新的在最上面）",
-        rect(x, card.top + DETAIL_ERRORS_TITLE_Y, inner_w, 18.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-    if lines.is_empty() {
-        p.text(
-            "没有错误记录",
-            rect(x, card.top + DETAIL_ERRORS_TOP, inner_w, 16.0),
-            &p.fmt.caption,
-            &p.br.muted,
-        );
-    } else {
-        let room = ((card.bottom - 8.0 - (card.top + DETAIL_ERRORS_TOP)) / 18.0)
-            .floor()
-            .max(0.0) as usize;
-        // 装不下时留最后一格说"还有几条"：悄悄少画等于让用户以为只有这几条。
-        let shown = if lines.len() > room {
-            room.saturating_sub(1)
-        } else {
-            lines.len()
-        };
-        for (i, line) in lines.iter().take(shown).enumerate() {
-            p.text(
-                &p.clip(line, &p.fmt.caption, inner_w),
-                rect(
-                    x,
-                    card.top + DETAIL_ERRORS_TOP + i as f32 * 18.0,
-                    inner_w,
-                    16.0,
-                ),
-                &p.fmt.caption,
-                &p.br.danger,
-            );
-        }
-        if lines.len() > shown {
-            let more = format!(
-                "还有 {} 条没画出来（窗口高一些就能看全）",
-                lines.len() - shown
-            );
-            p.text(
-                &p.clip(&more, &p.fmt.caption, inner_w),
-                rect(
-                    x,
-                    card.top + DETAIL_ERRORS_TOP + shown as f32 * 18.0,
-                    inner_w,
-                    16.0,
-                ),
-                &p.fmt.caption,
-                &p.br.muted,
-            );
-        }
-    }
-}
-
 /// 画一张插件图表。线、柱、网格、纵轴数字全部复用内置页那一套几何函数。
 pub(crate) fn draw_plugin_chart(
     p: &P<'_>,
@@ -1030,53 +574,6 @@ pub(crate) fn draw_plugin_chart(
             },
             &p.br.muted,
         );
-    }
-}
-
-/// 卸载确认框：遮罩 + 一张小卡 + 三颗按钮。
-///
-/// 三档结局写在按钮上（保留 / 删除 / 取消）—— 卸载时"问一句"是本方案第 17 步的硬要求，
-/// 而把"删设置"做成默认那一颗是这一族里最常见的误删来源。
-pub(crate) fn draw_uninstall_prompt(p: &P<'_>, w: f32, h: f32, prompt: &UninstallPrompt) {
-    p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
-    let (dialog, buttons) = uninstall_prompt_geometry(w, h);
-    p.overlay_card(dialog, R_MODAL);
-
-    let x = dialog.left + 20.0;
-    let text_w = dialog.right - x - 20.0;
-    p.text(
-        &p.clip(&format!("卸载「{}」？", prompt.name), &p.fmt.body, text_w),
-        rect(x, dialog.top + 16.0, text_w, 22.0),
-        &p.fmt.body,
-        &p.br.fg,
-    );
-    p.text(
-        // 这两句要**整句画得下**：框内宽 420 px，`NO_WRAP` + 不按矩形裁切，
-        // 夹中间会留下一个没闭合的括号（这一版第一张屏证就是这样）。
-        &p.clip(
-            "插件包会被删除；设置可以留下，也可以一并删掉。",
-            &p.fmt.caption,
-            text_w,
-        ),
-        rect(x, dialog.top + 46.0, text_w, 18.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-    p.text(
-        &p.clip("「一并删除」不可恢复；默认是留下。", &p.fmt.caption, text_w),
-        rect(x, dialog.top + 68.0, text_w, 18.0),
-        &p.fmt.caption,
-        &p.br.muted,
-    );
-
-    let labels = ["卸载，保留设置", "卸载并删除设置", "取消"];
-    for (i, label) in labels.iter().enumerate() {
-        let (bg, fg) = match i {
-            1 => (&p.br.danger, &p.br.white),
-            _ => (&p.br.header, &p.br.fg),
-        };
-        p.round(buttons[i], R_CONTROL, bg, Some(&p.br.border));
-        p.text(label, buttons[i], &p.fmt.center_small, fg);
     }
 }
 

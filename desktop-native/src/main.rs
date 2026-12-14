@@ -78,7 +78,6 @@ use ui::widgets::*;
 use ui::wndproc::{pin_proc, wndproc};
 
 use focusflow_core::db::queries;
-use focusflow_core::plugins::manager::PluginManager;
 use focusflow_core::window_state::MainWindowState;
 // 导出的三条规则各只有一份：CSV 字段转义（core 那份带 Excel 公式注入的前缀防护）、HTML
 // 转义、紧凑时长（悬浮窗那一列的形状）。原生侧以前各抄了一份，其中 CSV 那份**漏了**
@@ -238,204 +237,6 @@ static MAIN_MAXIMIZE_ON_SHOW: std::sync::atomic::AtomicBool =
 
 // ===== 应用状态 =====
 
-/// 插件页的一行。
-#[derive(Clone, Debug)]
-pub(crate) struct PluginRow {
-    pub(crate) name: String,
-    pub(crate) desc: String,
-    pub(crate) version: String,
-    pub(crate) author: String,
-    /// 文件名（不含扩展名）：启用状态的持久化标识。
-    pub(crate) stem: String,
-    pub(crate) enabled: bool,
-    pub(crate) loaded: bool,
-    pub(crate) error: Option<String>,
-    /// 出自内置那一处目录 = 画在「内置模块」那一栏。身份读的是 core 交回的
-    /// `DiscoveredPlugin.source`（位置说了算，不看脚本自己写的常量）。
-    pub(crate) builtin: bool,
-    /// 常驻标签（内置由位置强制，用户装的认自己声明的 `PLUGIN_LIFECYCLE`）。
-    pub(crate) resident: bool,
-    /// 声明那一格的原料：`PLUGIN_API` / `PLUGIN_PERMISSIONS` / `PLUGIN_REFRESH_MS` /
-    /// `PLUGIN_MIN_APP`，以及这一份 `state.json` 的占用与最近一次写不进去的原因。
-    pub(crate) api: u32,
-    pub(crate) permissions: usize,
-    /// 声明的那几项权限的名字（要点授权的插件必须让用户**看得见要点什么**，
-    /// 只报"权限 2 项"等于让人闭着眼睛点同意）。
-    pub(crate) permission_names: Vec<String>,
-    /// 授权那一头的结论，core 算好的那一份（页面不许自己再判一次）。
-    pub(crate) grant_note: String,
-    /// 需不需要用户点一颗「授权」：只有「没授权过」与「权限变了」这两档给按钮。
-    pub(crate) needs_grant: bool,
-    /// 这一格的面板被慢熔断降频了（方案 3.9 那一列「该插件较慢」）。
-    ///
-    /// 读的是 core 那份账本，页面不自己数耗时：两处各数一遍就会出现"页面上没标、
-    /// 而它其实已经每秒只刷一次"这种说不清的落差。
-    pub(crate) slow: bool,
-    /// 这一格**为什么没活着**（`panel` 那一档在等面板、常驻额度排到了队尾）。
-    pub(crate) note: Option<String>,
-    pub(crate) refresh_ms: u64,
-    pub(crate) min_app: String,
-    pub(crate) store_bytes: Option<usize>,
-    pub(crate) store_error: Option<String>,
-    /// 这一格的耗时与历史那一句话（core 的台账算好的那一份）。
-    ///
-    /// `None` = 什么都没跑过，页面上**不画这一格**；画一句"还没有记录"进每一行，
-    /// 就是把"没轮到它跑"与"跑过且没问题"折成同一句的那种噪声。
-    pub(crate) health: Option<String>,
-}
-
-impl PluginRow {
-    /// 第二格右边那一串「它自己声明了什么」。
-    ///
-    /// 只列**与缺省不同**的那些（`API 1`、`面板`、`0ms`、空权限都不出声），
-    /// 于是随包那五个一字未改的脚本这一格是空的 —— 屏上不会多出五排没人看得懂的小字。
-    /// 每一项都读 core 交回的那份清单，不是在这里再算一遍。
-    pub(crate) fn declaration(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if self.resident {
-            parts.push("常驻".to_string());
-        }
-        if self.api != 1 {
-            parts.push(format!("API {}", self.api));
-        }
-        if self.permissions > 0 {
-            parts.push(format!("权限 {} 项", self.permissions));
-        }
-        if self.refresh_ms > 0 {
-            parts.push(format!("{}ms 自刷", self.refresh_ms));
-        }
-        if !self.min_app.is_empty() {
-            parts.push(format!("需 {}", self.min_app));
-        }
-        if let Some(n) = self.store_bytes {
-            if n > 0 {
-                // 1 KB 以下就说字节，别显示"0 KB"（那是"没有"的读法）
-                parts.push(if n < 1024 {
-                    format!("占用 {n} B")
-                } else {
-                    format!("占用 {} KB", n.div_ceil(1024))
-                });
-            }
-        }
-        // 慢熔断那一档要说出来：作者看"为什么我的面板变慢了"，用户看"这一格被降频过"
-        if self.slow {
-            parts.push("该插件较慢".to_string());
-        }
-        // 台账那一句话排在最后：前面那几格说的是"这一项是什么配置"，而这一句说的是
-        // "它跑起来怎么样、上一次为什么没跑成"。没可说的（`None`）就不画，不占位。
-        if let Some(h) = &self.health {
-            parts.push(h.clone());
-        }
-        parts.join(" · ")
-    }
-
-    /// 第二格那句话，外加"这是不是一句坏消息"（决定画danger还是muted）。
-    ///
-    /// 四种结局各有各的话，顺序不能反：加载失败 > 存储写不进去 > 启用了却没加载上 > 简介。
-    /// `store_error` 这一句从前只在日志里，屏上一片安静 —— 用户以为插件存成功了，
-    /// 重启才发现那一份没落盘（去抖那一头失败时唯一的通知就是这一格）。
-    pub(crate) fn second_line(&self) -> (String, bool) {
-        if let Some(e) = &self.error {
-            (format!("加载失败：{}", one_line(e, 72)), true)
-        } else if let Some(w) = &self.store_error {
-            (format!("存储写不进去：{}", one_line(w, 72)), true)
-        } else if self.needs_grant {
-            // 授权这一格排在"已启用尚未加载"之前：那是用户下一步能做的事，
-            // 而它必须带着**要点同意的到底是哪几项**（方案 3.7 那句"页面提示需要授权"，
-            // 只说「需要授权」等于让人闭着眼睛点）。
-            let names = if self.permission_names.is_empty() {
-                self.grant_note.clone()
-            } else {
-                format!("{}：{}", self.grant_note, self.permission_names.join("、"))
-            };
-            (format!("{}（{names}）", self.desc), true)
-        } else if let Some(n) = &self.note {
-            // 「故意没加载」排在泛泛那句"已启用，尚未加载"**之前**：note 是更精确的那一句
-            // （`panel` 那一档在等面板、常驻额度排到了队尾），两句同时出现等于页面上自相矛盾。
-            (format!("{}（{n}）", self.desc), false)
-        } else if self.enabled && !self.loaded {
-            (format!("{}（已启用，尚未加载）", self.desc), false)
-        } else {
-            (self.desc.clone(), false)
-        }
-    }
-}
-
-/// 卸载确认框要记住的东西：`name` 给人看，`stem` 用来真删。
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct UninstallPrompt {
-    stem: String,
-    name: String,
-}
-
-/// 插件页那一列从上到下的一格。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PluginSlot {
-    /// 分栏表头（`扩展插件` 那一栏在没有条目时不画表头，见 [`plugin_slots`]）
-    Header(&'static str),
-    /// 第 N 行（下标指进 `&[PluginRow]`，命中与开关都按它算）
-    Row(usize),
-}
-
-/// 把插件清单排成「内置模块 / 扩展插件」两栏的一列格子。
-///
-/// 为什么是一张**格子表**而不是画的时候各画两个循环：这一页有三个读者（画、鼠标命中、
-/// 滚轮上限），三处都要知道"第 vis 格上有没有表头"。表头占一格行高，
-/// 一屏能装的行数因此比原来少两格 —— 三处各算各的话，症状就是"点开关点到隔壁那一行"。
-/// 分组只按 `builtin` 那一位切（= core 的 `source`），不看名字里有没有"内置"。
-///
-/// `pages` 只用来**藏行**：已经被原生页面顶掉的那一份 `.lua` 不再单独占行
-/// （`PanelEntry::lua_stem` 认领）。内置页面自己画在表格上面那一段（`builtin_page_rect`），
-/// 不进这张表 —— 它们不跟着这张表的滚动走。
-pub(crate) fn plugin_slots(
-    rows: &[PluginRow],
-    pages: &[focusflow_core::panels::PanelEntry],
-) -> Vec<PluginSlot> {
-    let mut out: Vec<PluginSlot> = Vec::with_capacity(rows.len() + 2);
-    let claimed: Vec<&'static str> = pages.iter().filter_map(|p| p.lua_stem).collect();
-    for (group, title) in [(true, "内置模块"), (false, "扩展插件")] {
-        let ids: Vec<usize> = (0..rows.len())
-            .filter(|i| rows[*i].builtin == group)
-            .filter(|i| !claimed.contains(&rows[*i].stem.as_str()))
-            .collect();
-        if ids.is_empty() {
-            // 空栏不画表头：只有一栏有东西时，屏上不会出现一句孤零零的「扩展插件 (0)」
-            continue;
-        }
-        out.push(PluginSlot::Header(title));
-        for i in ids {
-            out.push(PluginSlot::Row(i));
-        }
-    }
-    out
-}
-
-/// 热重载这一轮换上来几格之后，这一拍还要做什么：`(要不要重扫这一页, 那句公告)`。
-///
-/// 两个症状各管一头，所以两头都得有断言：
-/// - 不在这一页却每 2 秒全量重扫 ⇒ 白读两遍目录、再为每一格问一次存储占用；
-/// - 就在这页却不重扫 ⇒ 屏上停在改之前那一行，而作者看到的症状恰恰是「我改了没生效」。
-///
-/// 公告那头管的是"有没有人看见"：换了名字就要留一行（这是唯一能事后对账的痕迹），
-/// 而一次也没换过时不许留 —— 每拍写一行日志等于把日志刷成一秒十条的空话。
-fn reload_followup(on_plugin_page: bool, changed: &[String]) -> (bool, Option<String>) {
-    if changed.is_empty() {
-        return (false, None);
-    }
-    let joined = changed.join("、");
-    let note = if on_plugin_page {
-        format!("插件热重载：{joined}（这一页跟着重扫了清单）")
-    } else {
-        format!("插件热重载：{joined}（不在这一页，清单留给下次进来重扫）")
-    };
-    // ASCII 尾巴是给验收脚本看的：这一句的主体是中文，脚本里嵌中文匹配会踩编码坑
-    // （本仓那条「含 · 的整串在 shell 里比不中」的同族），数得上的部分留成纯 ASCII。
-    (
-        on_plugin_page,
-        Some(format!("{note} hotreload={}", changed.len())),
-    )
-}
-
 /// 行内编辑这一格是在改什么：设备改名、设置页的值，还是插件视图里的输入框。
 #[derive(Clone, Debug)]
 enum EditTarget {
@@ -487,9 +288,7 @@ pub(crate) enum Ctl {
     SetRow(u16),
     /// 排行榜/应用/设备里可点的那一行 —— 只有设备屏有下游动作。
     TableRow(u16),
-    /// 插件清单里的一行。
-    PluginList(u16),
-    /// 「内置页面」清单里的一格（已经原生的页面）。
+    /// 「内置页面」清单里的一格。
     PluginPage(u16),
     /// 插件页里能点的格子（返回、安装、视图控件、详情页按钮）。
     Pv,
@@ -567,14 +366,6 @@ struct App {
     clipboard_hk: Option<HotKey>,
     /// 剪贴板监听线程交件的收件口与句柄；None = 库打不开或线程没起来。
     clip_rx: Option<std::sync::mpsc::Receiver<focusflow_core::clipboard::Captured>>,
-    /// 上一次投给插件的剪贴板事件（内容哈希 + 时刻）。
-    ///
-    /// 系统剪贴板服务/历史面板会把同一段文本重复发布成好几次变化，监听线程因此会
-    /// 连续交来好几件同一内容的 `Captured`（库里靠 dedupe 只动一行）。插件事件要是照单
-    /// 全投，一次复制会变成两三次回调 —— 实测一拍里同一个 marker 收到 3 次。
-    /// 这里按内容哈希压一个 1 秒窗：同内容不重复投，过后再复制同一段仍然算新事件。
-    /// 只存哈希，不存明文。
-    clip_event_last: Option<(String, std::time::Instant)>,
     /// 入库前压掉重复发布用的「上一次交进 core 的内容键 + 时刻」。
     clip_ingest_last: Option<(String, std::time::Instant)>,
     /// 只为持有监听线程：`Drop` 时 `PostMessage(WM_CLOSE)` 并 join，进程退出前把隐藏窗口收掉。
@@ -647,42 +438,18 @@ struct App {
     clip_data_gen: u64,
     /// 后台操作把结果行塞这里，再投 `WM_OP_DONE` 让界面来取。
     ops: Arc<Mutex<Vec<String>>>,
-    /// 插件管理器（Lua 不是 Send，只能待在 UI 线程）。
-    pm: Option<PluginManager>,
-    /// 插件列表（从 plugins/ 目录扫出来的）。
-    plugin_rows: Vec<PluginRow>,
-    /// 扫描插件目录失败的原因。
-    plugin_err: Option<String>,
-    /// 这一轮进程里有没有把启用的插件真正加载过（加载才会出错，插件页要给原因）。
-    plugins_loaded: bool,
-    /// 正在看哪个插件的视图（None = 插件清单）。
-    ///
-    /// 已经原生的内置页面在这里存的是**页面 id**（`edge_history` / `pomodoro`），
-    /// 视图从 `panel_view` 取；其余仍是插件名，视图由 Lua 管理器交回。
+    /// 正在看哪一页内置页面（None = 停在四颗药丸那张清单上）。
     plugin_open: Option<String>,
-    /// 已原生的内置页面。迁移期与 Lua 插件并存：点进去走这里，Lua 那一份只当清单里的元数据
-    /// （清单照旧由 `plugin_rows` 从 plugins/ 目录扫出来，P5 删了 .lua 之后再换成内置清单）。
+    /// 内置页面注册表（P2 起由 core 的 `panels` 提供，页面逻辑全在那一侧）。
     panels: focusflow_core::panels::Registry,
     /// 内置页面的清单格（注册表建好就固定，画与命中都按它算）。
     panel_entries: Vec<focusflow_core::panels::PanelEntry>,
-    /// 打开着的内置页面这一帧的视图（`None` = 当前打开的不是内置页面）。
+    /// 上一拍开着的那一页（用来认出"关掉/换页"这一个转变，见 wndproc 那一拍）。
+    panel_was: Option<String>,
+    /// 打开着的页面这一帧的视图（`None` = 停在清单上）。
     panel_view: Option<(String, focusflow_core::ui_model::PluginView)>,
     /// 内置页面上一帧出图的时刻（自刷节拍读页面自己声明的 `refresh_ms`）。
     panel_refreshed_at: std::time::Instant,
-    /// 正在看哪一格的详情（None = 不在详情页）。
-    ///
-    /// 存的是 stem 而不是展示名：详情页要拿它去问台账，而展示名是插件自己写的常量，
-    /// 两处对不上时（作者改名）会问到"另一格"的账上。与 `plugin_open` 互斥：
-    /// 视图页画 VM 交回的控件，详情页画台账，同一时刻只该有一个。
-    plugin_detail_open: Option<String>,
-    /// 详情页顶上「来源」那一句（打开详情时读一次安装记录；None = 不在详情页）。
-    ///
-    /// 存在这里而不是画的时候读盘：那一页每 100ms 被重画一次，读盘要在打开那一下。
-    plugin_detail_source: Option<String>,
-    /// 这一格是不是通过安装进来的包（有安装记录才有包文件可卸）。
-    plugin_detail_installed: bool,
-    /// 卸载确认框（None = 没开）。
-    plugin_uninstall: Option<UninstallPrompt>,
     /// 「清理 30 天前」的二次确认（不可撤销那一档的唯一入口）。
     cleanup_confirm: bool,
     /// 「清理 90 天前截图…」的预演结果；`Some` = 确认框开着。
@@ -694,12 +461,7 @@ struct App {
     /// 「从备份恢复…」的预演结果；`Some` = 确认框开着。确认之后只写 `restore.pending`
     /// 标记（真正的替换在下次启动早期做 —— 那时写线程还没起来，库没人开）。
     restore_confirm: Option<app_actions::RestorePlan>,
-    /// 上一拍开着的那一页（用来认出"关掉/换页"这一个转变）。
-    ///
-    /// 为什么不在三处关闭动作里各写一遍卸载：那三处迟早会漂移（本仓为"同一个手势的多个出口
-    /// 各写一份清理"改过好几次），而漏掉一处的代价是一份 VM 与一格常驻额度永远不回来。
-    plugin_panel_was: Option<String>,
-    /// 插件视图的纵向滚动（像素）。
+    /// 视图的纵向滚动（像素）。
     pv_scroll: i32,
     /// 插件视图里打开的下拉（None = 没开）。
     pv_select: Option<PvSelect>,
@@ -1356,10 +1118,6 @@ mod main_window_state_tests;
 #[cfg(test)]
 #[path = "tests/log_rotation_tests.rs"]
 mod log_rotation_tests;
-
-#[cfg(test)]
-#[path = "tests/plugin_page_tests.rs"]
-mod plugin_page_tests;
 
 /// 弹窗正文的行数计划与留高必须同源：绘制那一侧不许再自己数一遍行、画到底。
 #[cfg(test)]

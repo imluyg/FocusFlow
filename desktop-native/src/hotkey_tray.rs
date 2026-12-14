@@ -808,11 +808,11 @@ pub(crate) fn arrange_data_move(
     ))
 }
 
-/// 测试钩子 `FOCUSFLOW_PLUGIN_SEL="<插件名>|<行 id 或 first>|<sel 按钮 id 可空>"`：
-/// 按记录 id 选中插件表格里的一行，再按一颗 `sel` 按钮 —— 调的就是点击那条路径上的
+/// 测试钩子 `FOCUSFLOW_PLUGIN_SEL="<页面 id 或标题>|<行 id 或 first>|<sel 按钮 id 可空>"`：
+/// 按记录 id 选中页面表格里的一行，再按一颗 `sel` 按钮 —— 调的就是点击那条路径上的
 /// 同两个方法（`select_plugin_row` / `press_sel_button`）。
-/// 为什么按 id 不按坐标：注入的点击要算像素，而表格行的位置随插件视图与滚动变化；
-/// 这里要验的是"Lua 表里的 ids/group/onselect 有没有真的走到"，坐标那一段仍归眼验。
+/// 为什么按 id 不按坐标：注入的点击要算像素，而表格行的位置随视图与滚动变化；
+/// 这里要验的是"页面交回的 ids/group/onselect 有没有真的走到"，坐标那一段仍归眼验。
 pub(crate) fn run_plugin_sel_test(hwnd: HWND) {
     let Ok(spec) = std::env::var("FOCUSFLOW_PLUGIN_SEL") else {
         return;
@@ -828,18 +828,21 @@ pub(crate) fn run_plugin_sel_test(hwnd: HWND) {
     let Some(app) = (unsafe { app_ptr(hwnd) }) else {
         return;
     };
-    // 插件是切到「插件管理」那一页才加载的；钩子直接来就得自己先把那一步补上，
-    // 否则 `get_plugin` 拿到的是空清单。
-    app.reload_plugins();
-    if app.plugin_open.as_deref() != Some(plugin.as_str()) {
-        app.open_plugin_view(hwnd, &plugin);
+    // 规格里给的是页面 id / 迁移期的 .lua stem / 标题，三种都认。
+    let id = app.panels.id_for_lua_stem(&plugin).or_else(|| {
+        app.panel_entries
+            .iter()
+            .find(|e| e.id == plugin || e.title == plugin)
+            .map(|e| e.id)
+    });
+    let Some(id) = id else {
+        tracing_note(&format!("sel-test no-page {plugin}"));
+        return;
+    };
+    if app.plugin_open.as_deref() != Some(id) {
+        app.open_panel_view(hwnd, id);
     }
-    let Some(view) = app
-        .pm
-        .as_ref()
-        .and_then(|pm| pm.get_plugin(&plugin))
-        .and_then(|p| p.view.clone())
-    else {
+    let Some(view) = app.open_view().map(|(_, v)| v) else {
         tracing_note(&format!("sel-test no-view {plugin}"));
         return;
     };

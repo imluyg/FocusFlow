@@ -266,8 +266,6 @@ pub(crate) fn main() -> windows::core::Result<()> {
         // `HWND_TOPMOST`，理由是"自动化截图时会被浏览器盖住"——那是测试的麻烦，
         // 代价却是用户切到别的窗口时这块界面永远压在上面（他 2026-10-30 点的）。
         // 验收套件的截图走 `PrintWindow`、点击走 `PostMessage`，不依赖窗口在最上层。
-        // 攒批的按键增量得有收件方：插件在启动这一趟就加载，不再等第一次进插件页。
-        (*app).load_plugins_at_startup();
         let _ = SetTimer(Some(hwnd), TIMER_EVENTS, 100, None);
         let _ = UpdateWindow(hwnd);
     }

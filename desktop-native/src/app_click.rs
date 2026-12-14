@@ -163,34 +163,17 @@ impl App {
         }
         if self.view == V_PLUGINS {
             tracing_note(&format!("点击插件页 at ({x:.0},{y:.0})"));
-            // 卸载确认框开着：只认那三颗按钮（点遮罩不关，免得手一抖点到"删除设置"）。
-            if let Some(prompt) = self.plugin_uninstall.clone() {
-                let (_, buttons) = uninstall_prompt_geometry(w, h);
-                if hit(buttons[0], x, y) {
-                    self.finish_uninstall(hwnd, &prompt, false);
-                } else if hit(buttons[1], x, y) {
-                    self.finish_uninstall(hwnd, &prompt, true);
-                } else if hit(buttons[2], x, y) {
-                    self.plugin_uninstall = None;
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
-                }
-                return;
-            }
-            // 插件视图打开时：弹窗/下拉 → 返回 → 视图里的控件。
+            // 某一页开着时：弹窗/下拉 → 返回 → 视图里的控件。
             if let Some(name) = self.plugin_open.clone() {
                 let card = content_card(w, h, content_top(V_PLUGINS));
                 let pv = self.open_view();
                 let Some((n, view)) = pv else {
-                    // 插件已经不在了（文件被删、热重载把它卸了）或视图取不出来。屏上这一拍
-                    // 画的是**清单**，而点击还按"视图开着"处理就会被这里全吞掉：点哪里都没
-                    // 反应，只有 Esc 能出来。先把状态收掉并说一句，下一次点击就落回清单。
+                    // 视图取不出来。屏上这一拍画的是**清单**，而点击还按"视图开着"处理就会
+                    // 被这里全吞掉：点哪里都没反应，只有 Esc 能出来。先把状态收掉并说一句，
+                    // 下一次点击就落回清单。
                     self.plugin_open = None;
                     self.reset_plugin_view_state();
-                    self.status = Some(format!(
-                        "插件 {name} 的视图已经没了（文件被删或取不出来），已回到清单"
-                    ));
+                    self.status = Some(format!("页面 {name} 的视图取不出来，已回到清单"));
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -393,58 +376,6 @@ impl App {
                 }
                 return;
             }
-            // 详情页开着：只认「返回」，别的点法一律吞掉 —— 否则一次点击会落到身后那张
-            // 清单上（屏上画的是详情，点下去却打开了某个插件的视图）。
-            if let Some(stem) = self.plugin_detail_open.clone() {
-                // 与画那一支读同一份判断：这一格还在清单里，详情页才成立。
-                if matches!(
-                    plugin_page_of(None, Some(stem.as_str()), &self.plugin_rows),
-                    PluginPage::Detail(_)
-                ) {
-                    let card = content_card(w, h, content_top(V_PLUGINS));
-                    // 有安装记录的那一格右上角才有「卸载…」：与画它的条件同一个布尔值。
-                    if self.plugin_detail_installed && hit(detail_uninstall_rect(card), x, y) {
-                        if let Some(name) = self
-                            .plugin_rows
-                            .iter()
-                            .find(|r| r.stem == stem)
-                            .map(|r| r.name.clone())
-                        {
-                            self.plugin_uninstall = Some(UninstallPrompt {
-                                stem: stem.clone(),
-                                name,
-                            });
-                            unsafe {
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
-                        }
-                        return;
-                    }
-                    let back = rect(card.left + 16.0, card.top + 12.0, 64.0, 24.0);
-                    if hit(back, x, y) {
-                        self.close_plugin_detail(hwnd);
-                    }
-                    return;
-                }
-                // 那一格已经不在清单里了（文件被删/改名）：退回清单，让这一次点击按清单走。
-                self.plugin_detail_open = None;
-                self.plugin_detail_source = None;
-                self.plugin_detail_installed = false;
-            }
-            // 清单页右上角的安装入口。
-            let card = content_card(w, h, content_top(V_PLUGINS));
-            if hit(plugin_install_rect(card), x, y) {
-                self.install_plugin_package(hwnd);
-                return;
-            }
-            let section_h = panels_section_h(self.panel_entries.len());
-            let (list_top, row_h, max_rows) = plugin_geom(w, h, section_h);
-            // 命中读的是与画同一份格子表（[`plugin_slots`]）：表头占一格，
-            // 少了这一格，装了内置模块之后每一次点击都会落到上面那一行去。
-            let slots = plugin_slots(&self.plugin_rows, &self.panel_entries);
-            let scroll = self.scroll.min(slots.len().saturating_sub(max_rows));
-            self.scroll = scroll;
-            // 内置页面那几格在表格上面一段（不在滚动表里）：自己的矩形、自己的命中。
             let section_top = content_top(V_PLUGINS) + 44.0;
             for (i, entry) in self.panel_entries.iter().enumerate() {
                 if hit(builtin_page_rect(w, section_top, i), x, y) {
@@ -452,40 +383,6 @@ impl App {
                     self.open_panel_view(hwnd, entry.id);
                     return;
                 }
-            }
-            if let Some((idx, vis)) =
-                plugin_list_row_at(&slots, list_top, row_h, max_rows, w, scroll, x, y)
-            {
-                let y0 = list_top + vis as f32 * row_h;
-                let row_rect = plugin_row_rect(w, y0, row_h);
-                // 验收脚本按坐标点插件行：这一句是那条点击唯一的对账痕迹
-                // （点偏了与"按钮没反应"在屏上分不开）。
-                tracing_note(&format!("点击插件行 {idx} at ({x:.0},{y:.0})"));
-                self.sel = Some(idx);
-                let vb = rect(row_rect.right - 76.0, y0 + 9.0, 60.0, 24.0);
-                // 命中条件与画它的条件同一个（`needs_grant`）：只画一颗不点不动的按钮、
-                // 或留一块看着能点其实点到"打开视图"的空格，都是这一页说假话的方式
-                let grantable = self
-                    .plugin_rows
-                    .get(idx)
-                    .map(|r| r.needs_grant)
-                    .unwrap_or(false);
-                if hit(vb, x, y) {
-                    self.toggle_plugin(hwnd, idx);
-                } else if grantable && hit(plugin_grant_rect(row_rect.right, y0), x, y) {
-                    self.grant_plugin(hwnd, idx);
-                } else if hit(plugin_detail_rect(row_rect.right, y0), x, y) {
-                    self.open_plugin_detail(hwnd, idx);
-                } else if let Some((name, stem)) = self
-                    .plugin_rows
-                    .get(idx)
-                    .map(|r| (r.name.clone(), r.stem.clone()))
-                {
-                    // 点行本身 = 看这一页。已经原生的页面按 stem 认领，走原生视图；
-                    // 其余仍是 Lua 插件（`open_plugin_view`）。
-                    self.open_plugin_row(hwnd, &name, &stem);
-                }
-                return;
             }
             self.sel = None;
             unsafe {

@@ -145,25 +145,33 @@ fn a_row_puts_its_children_side_by_side_and_wraps_when_the_line_is_full() {
 
 /// 内置那两张长表（Edge 近 30 天、番茄历史 20 条）都必须整张画得出来：上限比它们小
 /// 的话，表里永远只有前几行，而标题说的天数/条数照旧 —— 这是一处会"看着没问题"的少数据，
-/// 只有把随包 Lua 里那个数读出来对一下才盯得住。
+/// 只有把页面源码里那个数读出来对一下才盯得住（P5 之前这一针读的是随包 Lua）。
 #[test]
 fn the_table_row_cap_covers_the_shipped_long_tables() {
-    let call_arg = |src: &str, call: &str| -> usize {
-        let at = src
-            .find(call)
-            .unwrap_or_else(|| panic!("{call} 那一处找不到了：这条判据失去锚点"));
-        src[at + call.len()..]
-            .split(')')
-            .next()
-            .and_then(|n| n.trim().parse().ok())
-            .unwrap_or_else(|| panic!("{call} 后面那个数读不出来"))
-    };
-    let edge = include_str!("../../../crates/core/plugins/edge_history_plugin.lua");
-    let pomo = include_str!("../../../crates/core/plugins/pomodoro_plugin.lua");
-    for (who, rows) in [
-        ("Edge 趋势", call_arg(edge, "focusflow.edge_counts(")),
-        ("番茄历史", call_arg(pomo, "focusflow.pomodoro_sessions(")),
-    ] {
+    let edge = include_str!("../../../crates/core/src/panels/edge.rs").replace(
+        "
+", "
+",
+    );
+    let edge_days: usize = edge
+        .split("edge_history::get_edge_history_counts(")
+        .nth(1)
+        .unwrap_or_else(|| panic!("Edge 页那处近 30 天读数找不到了：这条判据失去锚点"))
+        .split(')')
+        .next()
+        .and_then(|n| n.trim().parse().ok())
+        .expect("Edge 页那处天数的字面量读不出来");
+    let pomo = include_str!("../../../crates/core/src/panels/pomodoro.rs").replace(
+        "
+", "
+",
+    );
+    let history: usize = pomo
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("const HISTORY_LIMIT: i64 = "))
+        .and_then(|v| v.trim_end_matches(';').parse().ok())
+        .expect("番茄页的 HISTORY_LIMIT 找不到了：这条判据失去锚点");
+    for (who, rows) in [("Edge 趋势", edge_days), ("番茄历史", history)] {
         assert!(
             PV_TABLE_MAX_ROWS >= rows,
             "表格最多画 {PV_TABLE_MAX_ROWS} 行，而{who}要画 {rows} 行：后面那些永远看不到"
@@ -197,12 +205,19 @@ fn the_table_row_cap_covers_the_shipped_long_tables() {
 /// 而分页条的 `total` 照旧把它们算进去 —— 翻到哪一页都看不全。
 #[test]
 fn the_table_row_cap_does_not_hide_a_page_of_the_ledger() {
-    let lua = include_str!("../../../crates/core/plugins/accounting_plugin.lua");
-    let page_size = lua
+    let src = include_str!("../../../crates/core/src/panels/accounting/mod.rs").replace(
+        "
+", "
+",
+    );
+    let page_size = src
         .lines()
-        .find_map(|line| line.trim().strip_prefix("local PAGE_SIZE = "))
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .expect("记账本里那行 `local PAGE_SIZE = N` 找不到了：这条判据失去锚点");
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("pub(crate) const PAGE_SIZE: i64 = ")
+        })
+        .and_then(|value| value.trim_end_matches(';').parse::<usize>().ok())
+        .expect("记账页面里那行 `const PAGE_SIZE: i64 = N` 找不到了：这条判据失去锚点");
     assert!(
         PV_TABLE_MAX_ROWS >= page_size,
         "表格最多画 {PV_TABLE_MAX_ROWS} 行，而记账本每页 {page_size} 条：每页有 {} 条永远看不到",

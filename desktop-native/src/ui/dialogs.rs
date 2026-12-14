@@ -261,31 +261,6 @@ pub(crate) fn modal_hit(m: &ModalRef<'_>, g: &ModalGeom, x: f32, y: f32) -> Opti
     }
     None
 }
-/// 详情页右上角的「卸载…」按钮（只在有安装记录的那一档画）。
-pub(crate) fn detail_uninstall_rect(card: D2D_RECT_F) -> D2D_RECT_F {
-    rect(card.right - 16.0 - 88.0, card.top + 10.0, 88.0, 26.0)
-}
-
-/// 卸载确认框：框体 + 三颗按钮（左起：保留设置 / 删除设置 / 取消）。
-///
-/// 三颗按钮的宽度与间距写在这里一处 —— 画与命中都读它，错一位就是"点取消删了设置"。
-pub(crate) fn uninstall_prompt_geometry(w: f32, h: f32) -> (D2D_RECT_F, [D2D_RECT_F; 3]) {
-    let width = 460.0;
-    let height = 190.0;
-    let box_ = rect((w - width) / 2.0, (h - height) / 2.0, width, height);
-    let bw = 132.0;
-    let gap = 12.0;
-    let total = bw * 3.0 + gap * 2.0;
-    let left = box_.left + (width - total) / 2.0;
-    let y = box_.bottom - 16.0 - 28.0;
-    let buttons = [
-        rect(left, y, bw, 28.0),
-        rect(left + bw + gap, y, bw, 28.0),
-        rect(left + (bw + gap) * 2.0, y, bw, 28.0),
-    ];
-    (box_, buttons)
-}
-
 /// 「清理 30 天前」的确认框：框体 + 两颗按钮（左起：取消 / 清理）。
 ///
 /// 左边那颗是**默认结局**：遮罩、Esc、切页都走取消，只有显式点右边才真的删。

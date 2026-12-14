@@ -19,12 +19,5 @@ fn a_missing_view_closes_the_open_state_in_both_doors() {
         ),
         "点击那一头：视图取不出来时没有收掉 plugin_open —— 清单会被吞掉所有点击"
     );
-    // 内置页面在 `pm` 里查不到（它根本没进 Lua），所以这一问要放它一马；
-    // 其余插件照旧：文件没了就收掉，否则屏上是清单、点击全被吞。
-    assert!(
-        flat.contains(
-            "if!alive&&!self.panels.has(&name){self.plugin_open=None;self.reset_plugin_view_state();}"
-        ),
-        "重扫那一头：插件没了没有收掉 plugin_open —— 屏上是清单，点击全被吞"
-    );
+    // 「重扫那一头」随热重载一起没了（P5 拆掉插件运行时），只剩点击这一头要钉。
 }
