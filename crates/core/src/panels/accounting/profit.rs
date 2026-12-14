@@ -51,9 +51,9 @@ pub(crate) fn profit_view(p: &AccountingPanel) -> PluginView {
     let to = norm_date(&p.pl_to).unwrap_or_default();
     let scope = p.pl_scope.clone();
     let title = if scope.is_empty() {
-        "记账本 - 盈亏表".to_string()
+        "盈亏表".to_string()
     } else {
-        format!("记账本 - 盈亏表（{scope}）")
+        format!("盈亏表（{scope}）")
     };
 
     let mut widgets: Vec<Widget> = vec![

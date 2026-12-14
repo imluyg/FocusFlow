@@ -523,7 +523,7 @@ pub(crate) fn build_view(p: &mut AccountingPanel) -> PluginView {
     let mut title = "记账本".to_string();
     if p.manage_open {
         super::manage::append(p, &mut widgets);
-        title = "记账本 - 分类管理".to_string();
+        title = "分类管理".to_string();
     }
     PluginView { title, widgets }
 }

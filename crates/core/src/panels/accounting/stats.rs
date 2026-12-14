@@ -57,8 +57,14 @@ fn summary_field_failed(gap: &str, label: &str) -> bool {
     gap.contains(label)
 }
 
-/// 统计子页（Lua 的 `stats_view`）。
+/// 统计子页：先把四样读数一次问齐，再交给 [`stats_view_of`] 拼图。
 pub(crate) fn stats_view(p: &AccountingPanel) -> PluginView {
+    let (ov, gap) = accounting::overview(&p.stat_month, STAT_MONTHS);
+    stats_view_of(p, ov, gap)
+}
+
+/// 拼统计子页（纯拼图：`ov` 与 `gap` 由调用方给，便于把「哪一段没读全」逐段测出来）。
+pub(crate) fn stats_view_of(p: &AccountingPanel, ov: Option<Overview>, gap: String) -> PluginView {
     let this = this_month();
     let mut widgets: Vec<Widget> = vec![
         Widget::Heading(format!(
@@ -80,7 +86,6 @@ pub(crate) fn stats_view(p: &AccountingPanel) -> PluginView {
         },
     ];
 
-    let (ov, gap) = accounting::overview(&p.stat_month, STAT_MONTHS);
     let Some(ov) = ov else {
         widgets.push(Widget::Label(format!(
             "这一份统计读不出来：{}",
@@ -91,7 +96,7 @@ pub(crate) fn stats_view(p: &AccountingPanel) -> PluginView {
             }
         )));
         return PluginView {
-            title: format!("记账本 - 统计（{}）", p.stat_month),
+            title: format!("统计（{}）", p.stat_month),
             widgets,
         };
     };
@@ -307,7 +312,7 @@ pub(crate) fn stats_view(p: &AccountingPanel) -> PluginView {
         widgets: Vec::new(),
     });
     PluginView {
-        title: format!("记账本 - 统计（{}）", p.stat_month),
+        title: format!("统计（{}）", p.stat_month),
         widgets,
     }
 }

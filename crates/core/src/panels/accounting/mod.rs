@@ -76,6 +76,8 @@ pub struct AccountingPanel {
     pub(crate) prefs: Prefs,
     /// 第一帧才读盘（Lua 的 `ensure_defaults`）：打开面板之前不碰偏好文件。
     pub(crate) prefs_loaded: bool,
+    /// 记账库建好没有：**只在成功时落闩**，失败下一帧重试（与宿主 `ensure_accounting_db` 同一条）。
+    pub(crate) db_ready: bool,
     pub(crate) draft: Draft,
     /// 非 nil 时编辑弹窗打开。
     pub(crate) editing_id: Option<i64>,
@@ -141,6 +143,7 @@ impl AccountingPanel {
         Self {
             prefs: Prefs::default(),
             prefs_loaded: false,
+            db_ready: false,
             draft: Draft::default(),
             editing_id: None,
             f_cat: "全部".to_string(),
@@ -191,6 +194,19 @@ impl AccountingPanel {
     }
 }
 
+impl AccountingPanel {
+    /// 记账库惰性建库：打开面板之前不碰这个文件（与番茄钟/调度那边同一口径）。
+    fn ensure_db(&mut self) {
+        if self.db_ready {
+            return;
+        }
+        match crate::accounting::init_db() {
+            Ok(()) => self.db_ready = true,
+            Err(e) => tracing::error!("记账库初始化失败，下次打开会重试: {e}"),
+        }
+    }
+}
+
 impl Default for AccountingPanel {
     fn default() -> Self {
         Self::new()
@@ -216,6 +232,9 @@ impl Panel for AccountingPanel {
     }
 
     fn view(&mut self) -> PluginView {
+        // 这一页以前靠宿主那层 Lua API 惰性建库（`ensure_accounting_db`）；改成原生之后
+        // 没有任何人替它建库了 —— 干净目录上会退回「no such table」，所以由页面自己补上。
+        self.ensure_db();
         // 与 Lua 的 `get_view` 同一条：先 `ensure_defaults()`（第一帧读偏好），再按子页分派。
         query::ensure_defaults(self);
         if self.pl_open {

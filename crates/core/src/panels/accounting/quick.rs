@@ -213,7 +213,7 @@ pub(crate) fn templates_view(p: &AccountingPanel) -> PluginView {
         widgets: Vec::new(),
     });
     PluginView {
-        title: "记账本 - 模板".to_string(),
+        title: "模板".to_string(),
         widgets,
     }
 }

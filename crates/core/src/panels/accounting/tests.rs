@@ -248,6 +248,8 @@ fn the_list_and_the_total_lines_come_from_one_filter() {
 fn a_broken_library_is_not_reported_as_zero_records() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("acc_panel_broken");
+    // 落点被目录占住：`open()` 真的失败（页面自己的建库也会失败）。
+    std::fs::create_dir_all(accounting::db_path()).expect("把库的落点占成目录");
     let mut p = AccountingPanel::new();
     let v = p.view();
     let all = labels(&v);
@@ -536,7 +538,7 @@ fn the_manage_section_matches_the_lua_baseline() {
     let mut p = AccountingPanel::new();
     p.action("open_manage");
     let v = p.view();
-    assert_eq!(v.title, "记账本 - 分类管理");
+    assert_eq!(v.title, "分类管理");
     fn headings(ws: &[Widget], out: &mut Vec<String>) {
         for w in ws {
             match w {
@@ -769,7 +771,7 @@ fn closing_the_manage_section_returns_to_the_main_list() {
     let (_lock, _tmp) = setup("acc_manage_close");
     let mut p = AccountingPanel::new();
     p.action("open_manage");
-    assert_eq!(p.view().title, "记账本 - 分类管理");
+    assert_eq!(p.view().title, "分类管理");
     p.action("close_manage");
     assert_eq!(p.view().title, "记账本");
 }
@@ -798,7 +800,7 @@ fn the_profit_page_skeleton_matches_the_lua_baseline() {
     let mut p = AccountingPanel::new();
     p.action("cat_profit");
     let v = p.view();
-    assert_eq!(v.title, "记账本 - 盈亏表");
+    assert_eq!(v.title, "盈亏表");
     match &v.widgets[0] {
         Widget::Heading(t) => {
             assert_eq!(t, "分类盈亏（投入 = 支出合计，赚取 = 收入合计）")
@@ -845,7 +847,7 @@ fn clicking_a_category_drills_into_its_subcategories_and_back() {
     p.action("cat_profit");
     p.set_field("pl_cat", "食品饮料");
     let v = p.view();
-    assert_eq!(v.title, "记账本 - 盈亏表（食品饮料）");
+    assert_eq!(v.title, "盈亏表（食品饮料）");
     match &v.widgets[0] {
         Widget::Heading(t) => assert_eq!(t, "细分盈亏：食品饮料"),
         _ => panic!("第一格应是标题"),
@@ -858,7 +860,7 @@ fn clicking_a_category_drills_into_its_subcategories_and_back() {
         .any(|t| t == "点一行看这个分类的细分（同一个日期范围）"));
     p.action("pl_back");
     assert!(p.pl_scope.is_empty());
-    assert_eq!(p.view().title, "记账本 - 盈亏表");
+    assert_eq!(p.view().title, "盈亏表");
 }
 
 #[test]
@@ -885,6 +887,7 @@ fn profit_ranges_fill_both_ends() {
 fn an_unreadable_profit_table_gives_no_total_and_no_empty_claim() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("acc_profit_broken");
+    std::fs::create_dir_all(accounting::db_path()).expect("把库的落点占成目录");
     let mut p = AccountingPanel::new();
     p.action("cat_profit");
     let v = p.view();
@@ -945,7 +948,7 @@ fn the_stats_page_skeleton_matches_the_lua_baseline() {
     let mut p = AccountingPanel::new();
     p.action("open_stats");
     let v = p.view();
-    assert_eq!(v.title, format!("记账本 - 统计（{this}）"));
+    assert_eq!(v.title, format!("统计（{this}）"));
     match &v.widgets[0] {
         Widget::Heading(t) => assert_eq!(t, &format!("统计月份 {this}（本月）")),
         _ => panic!("第一格应是月份标题"),
@@ -1007,14 +1010,24 @@ fn the_stats_page_flags_a_broken_library() {
     assert!(!v.widgets.iter().any(|w| matches!(w, Widget::KeyValue(..))));
 }
 
-/// 库能开、表还没有：每段各说一句，格子里写「读不出来」，不许印 0。
+/// 某几段没读全：每段各说一句，格子里写「读不出来」，不许印 0（注入 gap，直接测拼图）。
 #[test]
 fn a_partially_readable_stats_page_names_each_section() {
-    let _lock = crate::paths::test_app_dir_lock();
-    let _tmp = crate::paths::test_app_dir("acc_stats_no_tables");
-    let mut p = AccountingPanel::new();
-    p.action("open_stats");
-    let v = p.view();
+    let (_lock, _tmp) = setup("acc_stats_partial");
+    let p = AccountingPanel::new();
+    let ov = crate::accounting::Overview {
+        ym: p.stat_month.clone(),
+        expense: 0.0,
+        income: 0.0,
+        count: 0,
+        days: 1,
+        month_days: 31,
+        max_expense: None,
+        months: Vec::new(),
+        cats: Vec::new(),
+    };
+    let gap = "本月合计没读全：x；最大一笔没读全：y；近 12 个月没读全：z；分类排行没读全：w";
+    let v = super::stats::stats_view_of(&p, Some(ov), gap.to_string());
     assert!(
         labels(&v)
             .iter()
@@ -1137,6 +1150,23 @@ fn the_stats_page_compares_total_and_category_budgets() {
     );
 }
 
+/// 打开这一页就要把库建起来：以前是宿主那层 Lua API 负责惰性建库，原生页得自己补。
+#[test]
+fn opening_the_page_creates_the_accounting_schema() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_panel_fresh_db");
+    let mut p = AccountingPanel::new();
+    let v = p.view();
+    assert!(accounting::db_path().is_file(), "打开页面就该建出库文件");
+    let (all, why) = accounting::get_all_categories();
+    assert!(why.is_empty(), "建库后分类要读得出来：{why}");
+    assert!(!all.is_empty(), "预置分类该在");
+    assert!(!labels(&v)
+        .iter()
+        .any(|t| t.starts_with("分类清单这次没读全")));
+    assert!(labels(&v).iter().any(|t| t == "本筛选没有记录"));
+}
+
 // ===== 快速记账：一行写法 =====
 
 /// 语法：`[+]<金额> <名称...> [分类[/子分类]] [@日期]`，从右往左摘。
@@ -1243,7 +1273,7 @@ fn the_templates_page_skeleton_matches_the_lua_baseline() {
     let mut p = AccountingPanel::new();
     p.action("open_tpl");
     let v = p.view();
-    assert_eq!(v.title, "记账本 - 模板");
+    assert_eq!(v.title, "模板");
     assert_eq!(
         row_texts(&v, 1),
         vec![
@@ -1359,7 +1389,7 @@ fn the_budget_page_skeleton_matches_the_lua_baseline() {
     let mut p = AccountingPanel::new();
     p.action("open_budget");
     let v = p.view();
-    assert_eq!(v.title, "记账本 - 预算");
+    assert_eq!(v.title, "预算");
     assert_eq!(row_texts(&v, 1), vec!["← 返回记账".to_string()]);
     assert!(labels(&v)
         .iter()
@@ -1436,6 +1466,7 @@ fn setting_a_category_budget_needs_a_row_and_a_positive_number() {
 fn the_budget_page_marks_an_unreadable_usage_column() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("acc_budget_broken");
+    std::fs::create_dir_all(accounting::db_path()).expect("把库的落点占成目录");
     let mut prefs = Prefs::default();
     prefs.budget.total = 100.0;
     prefs.budget.cats.insert("食品饮料".to_string(), 300.0);

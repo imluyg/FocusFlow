@@ -150,7 +150,7 @@ pub(crate) fn budget_view(p: &AccountingPanel) -> PluginView {
     }
 
     PluginView {
-        title: "记账本 - 预算".to_string(),
+        title: "预算".to_string(),
         widgets,
     }
 }
