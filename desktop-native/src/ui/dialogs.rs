@@ -15,6 +15,8 @@ pub(crate) struct ModalRef<'a> {
     pub(crate) open: bool,
     pub(crate) fields: &'a [focusflow_core::ui_model::FormField],
     pub(crate) buttons: &'a [(String, String)],
+    /// 弹窗主体内嵌控件（表格/按钮等，画在正文与字段之后）。
+    pub(crate) widgets: &'a [focusflow_core::ui_model::Widget],
 }
 
 pub(crate) fn modal_from_widget(w: &focusflow_core::ui_model::Widget) -> Option<ModalRef<'_>> {
@@ -30,6 +32,7 @@ pub(crate) fn modal_from_widget(w: &focusflow_core::ui_model::Widget) -> Option<
             open,
             fields,
             buttons,
+            widgets,
             ..
         } => Some(ModalRef {
             id,
@@ -41,6 +44,7 @@ pub(crate) fn modal_from_widget(w: &focusflow_core::ui_model::Widget) -> Option<
             open: *open,
             fields,
             buttons,
+            widgets,
         }),
         _ => None,
     }
@@ -78,6 +82,10 @@ pub(crate) struct ModalGeom {
     pub(crate) buttons: Vec<(D2D_RECT_F, String)>,
     pub(crate) submit: D2D_RECT_F,
     pub(crate) cancel: D2D_RECT_F,
+    /// 内嵌控件区（正文/字段之下、底部按钮之上）；空 = 这个弹窗没有内嵌控件。
+    pub(crate) widgets: Option<D2D_RECT_F>,
+    /// 内嵌控件内容高于可见区时，滚轮最多能滚多少。
+    pub(crate) widgets_scroll_max: f32,
 }
 
 pub(crate) fn modal_field_box(row: D2D_RECT_F) -> D2D_RECT_F {
@@ -131,7 +139,13 @@ pub(crate) fn capped_lines(content: &str, max: usize) -> Vec<String> {
 
 pub(crate) fn modal_geom(m: &ModalRef<'_>, w: f32, h: f32) -> ModalGeom {
     let pad = 20.0;
-    let dw = (w - 64.0).clamp(380.0, 560.0);
+    let has_widgets = !m.widgets.is_empty();
+    // 带内嵌控件的弹窗（分类管理那两张表）要宽一些：560 放不下两列表格。
+    let dw = if has_widgets {
+        (w - 64.0).clamp(380.0, 760.0)
+    } else {
+        (w - 64.0).clamp(380.0, 560.0)
+    };
     let lines = if m.content.is_empty() {
         0
     } else {
@@ -148,7 +162,19 @@ pub(crate) fn modal_geom(m: &ModalRef<'_>, w: f32, h: f32) -> ModalGeom {
     } else {
         MODAL_BUTTONS_H
     };
-    let dh = (MODAL_HEAD_H + content_h + fields_h + buttons_h + MODAL_BOTTOM_H)
+    // 内嵌控件的高度实测：与正文共用同一套 widgets_ops，画出来多高就留多高。
+    let widgets_h = if has_widgets {
+        let area = rect(0.0, 0.0, dw - pad * 2.0, 0.0);
+        let ops = widgets_ops(m.widgets, area, 0.0, &std::collections::HashMap::new());
+        let bottom = ops
+            .iter()
+            .map(|op| op.bounds().bottom)
+            .fold(0.0f32, f32::max);
+        bottom.max(0.0) + 4.0
+    } else {
+        0.0
+    };
+    let dh = (MODAL_HEAD_H + content_h + fields_h + buttons_h + widgets_h + MODAL_BOTTOM_H)
         .min(h - MODAL_WINDOW_MARGIN);
     let left = (w - dw) / 2.0;
     let top = ((h - dh) / 2.0).max(30.0);
@@ -193,6 +219,22 @@ pub(crate) fn modal_geom(m: &ModalRef<'_>, w: f32, h: f32) -> ModalGeom {
             format!("…（还有 {hidden} 项没显示）"),
         ))
     };
+    // 内嵌控件区：字段之后到底部按钮行上面（留 8px 缝）。内容超高时靠滚轮滚。
+    let widgets = if has_widgets {
+        let bottom_limit = dialog.bottom - 48.0 - 8.0;
+        Some(rect(
+            dialog.left + pad,
+            y,
+            dw - pad * 2.0,
+            (bottom_limit - y).max(0.0),
+        ))
+    } else {
+        None
+    };
+    let widgets_scroll_max = match widgets {
+        Some(area) => (widgets_h - (area.bottom - area.top)).max(0.0),
+        None => 0.0,
+    };
     let submit = rect(dialog.right - pad - 88.0, dialog.bottom - 48.0, 88.0, 28.0);
     let cancel = rect(submit.left - 8.0 - 72.0, dialog.bottom - 48.0, 72.0, 28.0);
     // 自定义按钮排在左半边。右边是「取消 / 确定」，而命中先问它们：伸过去的那一颗
@@ -228,6 +270,8 @@ pub(crate) fn modal_geom(m: &ModalRef<'_>, w: f32, h: f32) -> ModalGeom {
         buttons,
         submit,
         cancel,
+        widgets,
+        widgets_scroll_max,
     }
 }
 

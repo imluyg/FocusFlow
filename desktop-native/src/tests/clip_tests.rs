@@ -331,8 +331,11 @@ fn four_more_fixed_width_cells_clip_their_own_text() {
             ),
             ("p.clip(key,&p.fmt.caption,140.0),rect(r.left,r.top,140.0,18.0)", 1),
             ("p.clip(value,&p.fmt.small,r.right-r.left-146.0),rect(r.left+146.0,r.top,r.right-r.left-146.0,18.0)", 1),
-            // Field 与 Select 的标签同一格同一定宽 ⇒ 两处
-            ("p.clip(label,&p.fmt.caption,140.0),rect(r.left,r.top+4.0,140.0,18.0)", 2),
+            // Field 与 Select 的标签同一格、按同一份 label_w 夹（纵排 146 / 横排紧凑 70）⇒ 两处
+            (
+                "p.clip(label,&p.fmt.caption,(*label_w-6.0).max(20.0)),rect(r.left,r.top+4.0,(*label_w-6.0).max(20.0),18.0)",
+                2,
+            ),
             ("p.clip(value,&p.fmt.caption,vb.right-vb.left-16.0)", 1),
             // Select 的值格：可编辑时右边让 28 px 给箭头，只读时只留 16 —— 夹取与画它的
             // 矩形共用同一个 value_w（从前两处都写死 28，只读那一档会白留一段）。

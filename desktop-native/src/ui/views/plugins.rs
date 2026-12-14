@@ -10,8 +10,8 @@ use crate::{
     builtin_page_rect, cleanup_prompt_geometry, clip_text_lines, content_card, content_top,
     draw_vscroll, empty_select_note, modal_content_cap, modal_field_box, modal_geom, note_tooltip,
     plugin_chart_plan, plugin_content_clip, plugin_scroll_visible, plugin_view_ops,
-    plugin_view_title_rect, pv_field_value_rect, pv_table_row_rect, select_menu_geom,
-    select_value_rect, ModalRef, POp, PvSelect, ViewState, P, PV_TABLE_HEAD_H,
+    plugin_view_title_rect, pv_field_value_rect_w, pv_table_row_rect, select_menu_geom,
+    select_value_rect_w, widgets_ops, ModalRef, POp, PvSelect, ViewState, P, PV_TABLE_HEAD_H,
     PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
 };
 use std::collections::HashMap;
@@ -137,7 +137,50 @@ pub(crate) fn draw_plugin_view(
     if let Some(h) = vs.pv_hover.filter(|h| h.row) {
         p.fill(h.rect, &p.br.row_hover);
     }
-    for op in &ops {
+    draw_plugin_ops(p, &ops, vs, tip);
+    // 控件（按钮/下拉/输入框/行内按钮）的悬停叠在最上面：它们本身就是实底色，
+    // 铺在底下看不出来。用圆角半透明色，形状与画它们时那一档一致。
+    if let Some(h) = vs.pv_hover.filter(|h| !h.row) {
+        p.round(h.rect, R_CONTROL, &p.br.hover, None);
+    }
+    // 正文的滚动条：从前这一页能滚但屏上没有任何指示。
+    let content_top = card.top + 40.0;
+    let visible = plugin_scroll_visible(h);
+    let content = ops
+        .iter()
+        .map(|op| op.bounds().bottom)
+        .fold(content_top, f32::max)
+        - content_top
+        + scroll as f32;
+    draw_vscroll(
+        p,
+        rect(card.right - 11.0, content_top, 6.0, visible),
+        content.ceil().max(0.0) as usize,
+        visible as usize,
+        scroll.max(0) as usize,
+    );
+
+    unsafe { p.rt.PopAxisAlignedClip() };
+
+    if ops.is_empty() {
+        p.text(
+            "这个插件没有可显示的视图（可能未启用、加载失败，或 get_view 返回空）",
+            rect(card.left, card.top + 120.0, card.right - card.left, 20.0),
+            &p.fmt.center_small,
+            &p.br.muted,
+        );
+    }
+    back
+}
+
+/// 画一棵排好的插件控件树（正文与弹窗内嵌 widgets 共用这一份画法）。
+pub(crate) fn draw_plugin_ops(
+    p: &P<'_>,
+    ops: &[POp],
+    vs: ViewState,
+    tip: &mut Option<(String, D2D_RECT_F)>,
+) {
+    for op in ops {
         match op {
             POp::Heading { rect: r, text } => {
                 // 插件给的字符串长度是作者说了算，而这块 UI 不裁切 ⇒ 一律按自己那一格夹。
@@ -197,14 +240,15 @@ pub(crate) fn draw_plugin_view(
                 label,
                 value,
                 field,
+                label_w,
             } => {
                 p.text(
-                    &p.clip(label, &p.fmt.caption, 140.0),
-                    rect(r.left, r.top + 4.0, 140.0, 18.0),
+                    &p.clip(label, &p.fmt.caption, (*label_w - 6.0).max(20.0)),
+                    rect(r.left, r.top + 4.0, (*label_w - 6.0).max(20.0), 18.0),
                     &p.fmt.caption,
                     &p.br.muted,
                 );
-                let vb = pv_field_value_rect(*r);
+                let vb = pv_field_value_rect_w(*r, *label_w);
                 // 可改的给强调色边框：一眼能看出这格是输入框而不是只读值
                 let border = if field.is_empty() {
                     &p.br.border
@@ -224,15 +268,16 @@ pub(crate) fn draw_plugin_view(
                 label,
                 value,
                 field,
+                label_w,
                 ..
             } => {
                 p.text(
-                    &p.clip(label, &p.fmt.caption, 140.0),
-                    rect(r.left, r.top + 4.0, 140.0, 18.0),
+                    &p.clip(label, &p.fmt.caption, (*label_w - 6.0).max(20.0)),
+                    rect(r.left, r.top + 4.0, (*label_w - 6.0).max(20.0), 18.0),
                     &p.fmt.caption,
                     &p.br.muted,
                 );
-                let vb = select_value_rect(*r);
+                let vb = select_value_rect_w(*r, *label_w);
                 // 可改的给强调色边框与下拉箭头；没有 field 的与只读输入框同一套画法，
                 // 免得屏上看着能选、点了却不生效。
                 let editable = !field.is_empty();
@@ -345,42 +390,18 @@ pub(crate) fn draw_plugin_view(
             } => draw_plugin_chart(p, *r, kind, labels, points),
         }
     }
-    // 控件（按钮/下拉/输入框/行内按钮）的悬停叠在最上面：它们本身就是实底色，
-    // 铺在底下看不出来。用圆角半透明色，形状与画它们时那一档一致。
-    if let Some(h) = vs.pv_hover.filter(|h| !h.row) {
-        p.round(h.rect, R_CONTROL, &p.br.hover, None);
-    }
-    // 正文的滚动条：从前这一页能滚但屏上没有任何指示。
-    let content_top = card.top + 40.0;
-    let visible = plugin_scroll_visible(h);
-    let content = ops
-        .iter()
-        .map(|op| op.bounds().bottom)
-        .fold(content_top, f32::max)
-        - content_top
-        + scroll as f32;
-    draw_vscroll(
-        p,
-        rect(card.right - 11.0, content_top, 6.0, visible),
-        content.ceil().max(0.0) as usize,
-        visible as usize,
-        scroll.max(0) as usize,
-    );
-
-    unsafe { p.rt.PopAxisAlignedClip() };
-
-    if ops.is_empty() {
-        p.text(
-            "这个插件没有可显示的视图（可能未启用、加载失败，或 get_view 返回空）",
-            rect(card.left, card.top + 120.0, card.right - card.left, 20.0),
-            &p.fmt.center_small,
-            &p.br.muted,
-        );
-    }
-    back
 }
-
-pub(crate) fn draw_plugin_modal(p: &P<'_>, w: f32, h: f32, m: &ModalRef<'_>) {
+#[allow(clippy::too_many_arguments)] // 与 draw_plugin_view 同理：弹窗与内嵌控件共用这一整套绘制状态
+pub(crate) fn draw_plugin_modal(
+    p: &P<'_>,
+    w: f32,
+    h: f32,
+    m: &ModalRef<'_>,
+    plugin_sel: &HashMap<String, Vec<String>>,
+    modal_scroll: i32,
+    vs: ViewState,
+    tip: &mut Option<(String, D2D_RECT_F)>,
+) {
     p.fill(rect(0.0, 0.0, w, h), &p.br.overlay);
     let g = modal_geom(m, w, h);
     p.overlay_card(g.dialog, R_MODAL);
@@ -446,6 +467,29 @@ pub(crate) fn draw_plugin_modal(p: &P<'_>, w: f32, h: f32, m: &ModalRef<'_>) {
             &p.fmt.caption,
             &p.br.muted,
         );
+    }
+
+    // 内嵌控件（分类管理那两张表与操作按钮）：与正文同一套 widgets_ops / draw_plugin_ops，
+    // 裁在弹窗自己的控件区里，状态用的也是正文那一份 plugin_sel（选中行高亮/`sel` 按钮）。
+    if let Some(area) = g.widgets {
+        let ops = widgets_ops(m.widgets, area, modal_scroll as f32, plugin_sel);
+        unsafe {
+            p.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        draw_plugin_ops(p, &ops, vs, tip);
+        let content = ops
+            .iter()
+            .map(|op| op.bounds().bottom)
+            .fold(area.top, f32::max)
+            - area.top;
+        draw_vscroll(
+            p,
+            rect(area.right - 10.0, area.top, 6.0, area.bottom - area.top),
+            content.ceil().max(0.0) as usize,
+            (area.bottom - area.top).max(1.0) as usize,
+            modal_scroll.max(0) as usize,
+        );
+        unsafe { p.rt.PopAxisAlignedClip() };
     }
 
     for (br, label) in &g.buttons {

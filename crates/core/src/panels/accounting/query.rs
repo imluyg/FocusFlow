@@ -264,7 +264,7 @@ pub(crate) fn build_view(p: &mut AccountingPanel) -> PluginView {
     let fields = form_fields(p);
     let mut widgets: Vec<Widget> = Vec::new();
 
-    // 操作栏：记录操作（基于选中行，可多选）。统计/分类管理各进自己的子页。
+    // 操作栏：记录操作（基于选中行，可多选）。统计进子页，分类管理开弹窗。
     widgets.push(Widget::Row {
         children: vec![
             modal_btn("open_add", "＋ 添加记录", "add_modal"),
@@ -520,14 +520,16 @@ pub(crate) fn build_view(p: &mut AccountingPanel) -> PluginView {
         widgets: Vec::new(),
     });
 
-    // 分类管理不切换整页：它接在主列表后面画、标题换成「记账本 - 分类管理」
-    // （Lua 的 `get_view` 末尾就是这么返回的，widgets 是主列表 + 管理段）。
-    let mut title = "记账本".to_string();
+    // 分类管理是弹窗（`manage_modal` 内嵌两张表与操作按钮），主列表原样留在后面；
+    // 它的小弹窗排在管理弹窗前面，这样 `find_modal` 先找到「删除确认/修改分类」这些。
     if p.manage_open {
-        super::manage::append(p, &mut widgets);
-        title = "分类管理".to_string();
+        widgets.extend(super::manage::modals(p));
+        widgets.push(super::manage::modal(p));
     }
-    PluginView { title, widgets }
+    PluginView {
+        title: "记账本".to_string(),
+        widgets,
+    }
 }
 
 // ===== 动作 =====

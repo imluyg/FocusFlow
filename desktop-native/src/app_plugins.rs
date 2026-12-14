@@ -326,6 +326,7 @@ impl App {
         }
         let cancel = m.cancel.to_string();
         self.pv_modal = None;
+        self.pv_modal_scroll = 0;
         self.pv_select = None;
         if cancel.is_empty() {
             unsafe {
@@ -422,6 +423,7 @@ impl App {
         self.pv_scroll = 0;
         self.pv_select = None;
         self.pv_modal = None;
+        self.pv_modal_scroll = 0;
         self.plugin_sel.clear();
         self.pv_targets.clear();
         self.pv_targets_key = None;

@@ -1,12 +1,13 @@
 //! 分类管理：分类/子分类的增删改 + 「删除分类时这批账怎么办」三选一。
 //!
 //! 对应 Lua `get_view` 末尾的 `manage_open` 段（L2198–2374）与 `on_action` 里的 `m_*` 动作。
-//! 这一页不切换整页：它接在主列表后面画、标题改成「记账本 - 分类管理」（Lua 就是这么返回的）。
+//! 入口是主列表上的「分类管理」按钮：打开一个弹窗（`ModalForm` 内嵌两张表与操作按钮），
+//! 不再把整段管理内容接在主列表最下面；关闭后回到主列表。
 
 use crate::accounting::{self, CategoryDeleteMode, CategoryType};
 use crate::ui_model::{FormField, Widget};
 
-use super::{btn, cats_readout, modal_btn, subs_readout, AccountingPanel};
+use super::{cats_readout, modal_btn, subs_readout, AccountingPanel};
 
 pub(crate) fn handles(id: &str) -> bool {
     matches!(
@@ -76,10 +77,12 @@ fn first_category() -> String {
     all.into_iter().next().unwrap_or_default()
 }
 
-/// 把分类管理那一段接到主列表后面（Lua 的 `if manage_open then ... end`）。
-pub(crate) fn append(p: &AccountingPanel, widgets: &mut Vec<Widget>) {
+/// 分类管理弹窗的正文控件：提示 + 操作按钮 + 分类表 + 子分类表。
+pub(crate) fn body(p: &AccountingPanel) -> Vec<Widget> {
     let (cats, _) = cats_readout();
     let (subs, sub_gap) = subs_readout(&p.m_cat);
+
+    let mut widgets: Vec<Widget> = Vec::new();
 
     let mut cat_rows: Vec<Vec<String>> = Vec::new();
     let mut cat_ids: Vec<String> = Vec::new();
@@ -94,12 +97,11 @@ pub(crate) fn append(p: &AccountingPanel, widgets: &mut Vec<Widget>) {
         sub_ids.push(s.clone());
     }
 
-    widgets.push(Widget::Heading(
-        "分类管理（点击左侧分类，右侧显示其子分类）".to_string(),
+    widgets.push(Widget::Label(
+        "点击分类行选中分类，下方显示它的子分类；选中后可修改或删除".to_string(),
     ));
     widgets.push(Widget::Row {
         children: vec![
-            btn("close_manage", "← 返回记账"),
             modal_btn("m_add_cat", "＋ 添加分类", "m_cat_modal"),
             sel_group_btn("m_edit_cat_sel", "修改分类", "mcat"),
             sel_group_btn("m_del_cat_sel", "删除分类", "mcat"),
@@ -108,12 +110,7 @@ pub(crate) fn append(p: &AccountingPanel, widgets: &mut Vec<Widget>) {
             sel_group_btn("m_del_sub_sel", "删除子分类", "msub"),
         ],
     });
-    widgets.push(Widget::Row {
-        children: vec![
-            Widget::Heading("分类列表".to_string()),
-            Widget::Heading("子分类列表".to_string()),
-        ],
-    });
+    widgets.push(Widget::Heading("分类列表".to_string()));
     widgets.push(Widget::Table {
         headers: vec!["分类".to_string(), "类型".to_string()],
         rows: cat_rows,
@@ -122,6 +119,7 @@ pub(crate) fn append(p: &AccountingPanel, widgets: &mut Vec<Widget>) {
         group: "mcat".to_string(),
         onselect: "m_cat".to_string(),
     });
+    widgets.push(Widget::Heading("子分类列表".to_string()));
     widgets.push(Widget::Table {
         headers: vec!["子分类".to_string()],
         rows: sub_rows,
@@ -142,6 +140,30 @@ pub(crate) fn append(p: &AccountingPanel, widgets: &mut Vec<Widget>) {
             p.m_cat
         )));
     }
+    widgets
+}
+
+/// 分类管理弹窗本体（`open = p.manage_open`）。
+pub(crate) fn modal(p: &AccountingPanel) -> Widget {
+    Widget::ModalForm {
+        id: "manage_modal".to_string(),
+        title: "分类管理".to_string(),
+        submit: "close_manage".to_string(),
+        submit_text: "完成".to_string(),
+        cancel: "close_manage".to_string(),
+        content: String::new(),
+        open: p.manage_open,
+        fields: Vec::new(),
+        buttons: Vec::new(),
+        widgets: body(p),
+    }
+}
+
+/// 分类管理下面那几个小弹窗（添加分类 / 添加子分类 / 删除确认 / 修改分类 / 修改子分类）。
+/// 它们仍是顶层 `ModalForm`，由桌面端按 `pv_modal` / `open=true` 找到并盖在管理弹窗上面。
+pub(crate) fn modals(p: &AccountingPanel) -> Vec<Widget> {
+    let (cats, _) = cats_readout();
+    let mut widgets: Vec<Widget> = Vec::new();
 
     // 添加分类弹窗。
     widgets.push(Widget::ModalForm {
@@ -260,6 +282,7 @@ pub(crate) fn append(p: &AccountingPanel, widgets: &mut Vec<Widget>) {
             widgets: Vec::new(),
         });
     }
+    widgets
 }
 
 fn sel_group_btn(id: &str, text: &str, group: &str) -> Widget {

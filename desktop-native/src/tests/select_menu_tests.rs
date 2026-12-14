@@ -1,4 +1,4 @@
-use super::{empty_select_note, rect, select_menu_geom};
+use super::{empty_select_note, rect, select_menu_geom, select_menu_owner, PvSelect};
 
 #[test]
 fn an_empty_select_menu_says_so_instead_of_drawing_a_blank_card() {
@@ -19,5 +19,42 @@ fn an_empty_select_menu_says_so_instead_of_drawing_a_blank_card() {
     assert!(
         prod.contains("if let Some(note) = empty_select_note(sel.options.len()) {"),
         "空下拉又画成一块空白卡"
+    );
+}
+
+/// 下拉菜单按**页面 id** 认领，不是按展示标题：记账本的 id 是 `accounting`、
+/// 标题是「记账本」。两边拿错就会「点值框有状态、菜单却一格都不画」。
+#[test]
+fn the_select_menu_is_owned_by_the_page_id_not_by_its_title() {
+    let sel = PvSelect {
+        plugin: "accounting".to_string(),
+        field: "f_cat".to_string(),
+        value: "全部".to_string(),
+        options: vec![("全部".to_string(), "全部".to_string())],
+        anchor: rect(100.0, 100.0, 260.0, 24.0),
+        scroll: 0,
+    };
+    assert!(
+        select_menu_owner(Some(&sel), "accounting").is_some(),
+        "用页面 id 必须能认领到这个下拉"
+    );
+    assert!(
+        select_menu_owner(Some(&sel), "记账本").is_none(),
+        "拿展示标题去比对会认领失败（旧缺陷）"
+    );
+}
+
+/// 接线守卫：绘制那一头必须把**稳定 id** 一起交给 `draw_screen`，并且画菜单时按 id 认领。
+/// 只测纯函数挡不住调用方又把展示标题塞回来（旧缺陷正是这样来的）。
+#[test]
+fn the_paint_side_hands_the_page_id_to_the_select_menu_filter() {
+    let prod = crate::src_scan_util::prod_src();
+    assert!(
+        prod.contains("(id.as_str(), title, view)"),
+        "app_paint 没把页面 id 和展示标题分开交出去"
+    );
+    assert!(
+        prod.contains("select_menu_owner(pv_select, id)"),
+        "画下拉菜单那一头没按页面 id 认领"
     );
 }

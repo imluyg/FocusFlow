@@ -1119,8 +1119,22 @@ pub(crate) unsafe extern "system" fn wndproc(
                         let (cw, ch) = app.client_dip(hwnd);
                         let view = app.open_view().map(|(_, v)| v);
                         if let Some(view) = view {
-                            // 弹窗开着：滚轮不滚正文（弹窗自己没内容可滚）。
-                            if find_modal(&view, app.pv_modal.as_deref()).is_some() {
+                            // 弹窗开着：滚轮不滚正文。弹窗里嵌了控件（分类管理两张表）时，
+                            // 内容超高就滚弹窗自己那块控件区，与正文的滚动是两套状态。
+                            if let Some(m) = find_modal(&view, app.pv_modal.as_deref()) {
+                                let g = modal_geom(&m, cw, ch);
+                                if g.widgets.is_some() && g.widgets_scroll_max > 0.0 {
+                                    let step = if delta > 0 { -60.0 } else { 60.0 };
+                                    let next = (app.pv_modal_scroll as f32 + step)
+                                        .clamp(0.0, g.widgets_scroll_max)
+                                        as i32;
+                                    if next != app.pv_modal_scroll {
+                                        app.pv_modal_scroll = next;
+                                        unsafe {
+                                            let _ = InvalidateRect(Some(hwnd), None, false);
+                                        }
+                                    }
+                                }
                                 return LRESULT(0);
                             }
                             let content = plugin_content_height(&view, plugin_scroll_area(cw, ch));

@@ -3,6 +3,7 @@
 //! 绘制与命中测试共用同一份 `POp`（避免两套坐标）；滚动、键盘分块、表格/图表/表单/分页的几何都在这里，
 //! 只有 `draw_vscroll` 是对外可见的那一个。
 use crate::*;
+use focusflow_core::ui_model::Widget;
 
 // ===== 插件视图（widget 树） =====
 
@@ -34,6 +35,8 @@ pub(crate) enum POp {
         value: String,
         /// 回写给插件的字段名（`set_field`）；空串 = 只读。
         field: String,
+        /// 标签列宽：纵排 146，横排里字段用紧凑档（见 `PV_ROW_LABEL_W`）。
+        label_w: f32,
     },
     /// 下拉：值框 + 菜单（菜单本体由 [`draw_select_menu`] 画在最上层）。
     Select {
@@ -42,6 +45,8 @@ pub(crate) enum POp {
         value: String,
         field: String,
         options: Vec<(String, String)>,
+        /// 标签列宽：纵排 146，横排里字段用紧凑档（见 `PV_ROW_LABEL_W`）。
+        label_w: f32,
     },
     Button {
         rect: D2D_RECT_F,
@@ -114,14 +119,22 @@ pub(crate) fn pv_op_claims_click(op: &POp, x: f32, y: f32) -> bool {
         POp::Table { rect, buttons, .. } => {
             hit(*rect, x, y) || buttons.iter().any(|(br, ..)| hit(*br, x, y))
         }
-        POp::Select { rect, field, .. } => {
+        POp::Select {
+            rect,
+            field,
+            label_w,
+            ..
+        } => {
             // 没有 field 就写不回插件（与空 field 的输入框同一条）：菜单选完只会把
             // 值写进空字段、视图照旧，看起来像"选了不生效"。这种下拉按只读展示。
-            !field.is_empty() && hit(select_value_rect(*rect), x, y)
+            !field.is_empty() && hit(select_value_rect_w(*rect, *label_w), x, y)
         }
-        POp::Field { rect, field, .. } => {
-            !field.is_empty() && hit(pv_field_value_rect(*rect), x, y)
-        }
+        POp::Field {
+            rect,
+            field,
+            label_w,
+            ..
+        } => !field.is_empty() && hit(pv_field_value_rect_w(*rect, *label_w), x, y),
         _ => false,
     }
 }
@@ -161,12 +174,22 @@ pub(crate) fn pv_targets_of(ops: &[POp]) -> Vec<PvTarget> {
                 rect: *rect,
                 row: false,
             }),
-            POp::Select { rect, field, .. } if !field.is_empty() => out.push(PvTarget {
-                rect: select_value_rect(*rect),
+            POp::Select {
+                rect,
+                field,
+                label_w,
+                ..
+            } if !field.is_empty() => out.push(PvTarget {
+                rect: select_value_rect_w(*rect, *label_w),
                 row: false,
             }),
-            POp::Field { rect, field, .. } if !field.is_empty() => out.push(PvTarget {
-                rect: pv_field_value_rect(*rect),
+            POp::Field {
+                rect,
+                field,
+                label_w,
+                ..
+            } if !field.is_empty() => out.push(PvTarget {
+                rect: pv_field_value_rect_w(*rect, *label_w),
                 row: false,
             }),
             POp::Table {
@@ -391,11 +414,18 @@ pub(crate) const PV_CHART_H: f32 = 150.0;
 pub(crate) const PV_CHART_MAX_LABELS: usize = 7;
 /// `row` 里相邻两个控件之间的空隙。
 pub(crate) const PV_ROW_GAP: f32 = 10.0;
-/// `row` 里一个输入框/下拉要占的宽度：标签 140 + 值框 260。
+/// 横排里一个输入框/下拉的紧凑宽度：标签 70 + 值框 150。
 ///
-/// 这两个数是画法与命中共同钉死的（值框在 `left + 146`、宽 260），所以横排时这一格
-/// 必须正好是 406；少一格就会压到隔壁控件身上，而两个矩形叠着的时候点击只能中一个。
-pub(crate) const PV_FIELD_W: f32 = 406.0;
+/// 记账本的筛选栏是 4 个下拉 + 3 个输入框 + 2 颗按钮：按纵排的 406 一格摆，
+/// 窗口宽 1000 出头时每行只放得下两颗，整片查询区占掉半屏。紧凑档让 4 个下拉
+/// 排成一行、关键词/日期/查询排成一行，控件高度与点击区仍沿用同一套几何。
+pub(crate) const PV_ROW_FIELD_W: f32 = 220.0;
+/// 横排里字段标签列宽。
+pub(crate) const PV_ROW_LABEL_W: f32 = 70.0;
+/// 纵排字段标签列宽。
+pub(crate) const PV_FIELD_LABEL_W: f32 = 146.0;
+/// 字段值框的宽度上限（纵排固定 260，横排里吃满紧凑格剩下的宽度）。
+pub(crate) const PV_FIELD_VALUE_W: f32 = 260.0;
 /// 分页条：左边那句「第 x / y 页 · 共 n 条」占多宽，右边两颗按钮各多宽。
 pub(crate) const PV_PAGER_LABEL_W: f32 = 190.0;
 pub(crate) const PV_PAGER_BTN_W: f32 = 76.0;
@@ -486,277 +516,298 @@ pub(crate) fn plugin_view_ops(
     offset: f32,
     plugin_sel: &HashMap<String, Vec<String>>,
 ) -> Vec<POp> {
-    use focusflow_core::ui_model::Widget;
+    widgets_ops(&view.widgets, area, offset, plugin_sel)
+}
+
+/// 直接排一棵控件树（弹窗正文里嵌的那份 `ModalForm.widgets` 也走这里）。
+/// 外边距、起始高度、行距与 `plugin_view_ops` 完全同一份，画与命中才共用同一套矩形。
+pub(crate) fn widgets_ops(
+    widgets: &[focusflow_core::ui_model::Widget],
+    area: D2D_RECT_F,
+    offset: f32,
+    plugin_sel: &HashMap<String, Vec<String>>,
+) -> Vec<POp> {
     let mut ops = Vec::new();
     let x = area.left + 16.0;
     let w = (area.right - area.left) - 32.0;
     let mut y = area.top + 12.0 - offset;
-
-    pub(crate) fn walk(
-        widgets: &[Widget],
-        x: f32,
-        w: f32,
-        y: &mut f32,
-        ops: &mut Vec<POp>,
-        plugin_sel: &HashMap<String, Vec<String>>,
-    ) {
-        for widget in widgets {
-            emit(widget, x, w, y, ops, plugin_sel);
-        }
-    }
-
-    /// 排一个控件。整列与 `row` 里共用这一份：横排时调用方把宽度缩到这一格的自然宽，
-    /// 于是画与命中仍然读同一份矩形（`POp` 的 `rect` 是两边唯一的尺子）。
-    pub(crate) fn emit(
-        widget: &Widget,
-        x: f32,
-        w: f32,
-        y: &mut f32,
-        ops: &mut Vec<POp>,
-        plugin_sel: &HashMap<String, Vec<String>>,
-    ) {
-        match widget {
-            Widget::Heading(t) => {
-                ops.push(POp::Heading {
-                    rect: rect(x, *y, w, 24.0),
-                    text: t.clone(),
-                });
-                *y += 30.0;
-            }
-            Widget::Label(t) => {
-                ops.push(POp::Label {
-                    rect: rect(x, *y, w, 20.0),
-                    text: t.clone(),
-                });
-                *y += 22.0;
-            }
-            Widget::KeyValue(k, v) => {
-                ops.push(POp::Kv {
-                    rect: rect(x, *y, w, 20.0),
-                    key: k.clone(),
-                    value: v.clone(),
-                });
-                *y += 22.0;
-            }
-            Widget::Separator => {
-                ops.push(POp::Sep {
-                    rect: rect(x, *y + 8.0, w, 1.0),
-                });
-                *y += 18.0;
-            }
-            Widget::TextArea(t) => {
-                let lines = t.lines().count().clamp(1, PV_TEXTAREA_MAX_LINES) as f32;
-                ops.push(POp::Body {
-                    rect: rect(x, *y, w, lines * 18.0),
-                    text: t.clone(),
-                });
-                *y += lines * 18.0 + 8.0;
-            }
-            Widget::TextInput {
-                field,
-                label,
-                value,
-            } => {
-                ops.push(POp::Field {
-                    rect: rect(x, *y, w, 26.0),
-                    label: label.clone(),
-                    value: value.clone(),
-                    field: field.clone(),
-                });
-                *y += 30.0;
-            }
-            Widget::Select {
-                field,
-                label,
-                value,
-                options,
-                ..
-            } => {
-                ops.push(POp::Select {
-                    rect: rect(x, *y, w, 26.0),
-                    label: label.clone(),
-                    value: value.clone(),
-                    field: field.clone(),
-                    options: options.clone(),
-                });
-                *y += 30.0;
-            }
-            Widget::Button {
-                id,
-                text,
-                disabled,
-                modal,
-                sel,
-                group,
-            } => {
-                let bw = pv_button_width(text, w);
-                ops.push(POp::Button {
-                    rect: rect(x, *y, bw, 30.0),
-                    text: text.clone(),
-                    id: id.clone(),
-                    disabled: *disabled,
-                    modal: modal.clone(),
-                    sel: *sel,
-                    group: group.clone(),
-                });
-                *y += 38.0;
-            }
-            Widget::Table {
-                headers,
-                rows,
-                ids,
-                actions,
-                group,
-                onselect,
-                ..
-            } => {
-                let shown: Vec<Vec<String>> =
-                    rows.iter().take(PV_TABLE_MAX_ROWS).cloned().collect();
-                // `ids` 的契约是"与 rows 平行"（见 `POp::Table` 那一句），而命中测试按
-                // `ids.len()` 一路往下摆行矩形 ⇒ 从前只截 rows、ids 整份交回，表格下方
-                // 那片空白和排在后面的按钮就被读成"选了第 7、8… 行"：写回一个屏上没有的
-                // id（`onselect` 还会让插件按它刷新），并把那次点击吞掉。
-                let shown_ids: Vec<String> = ids.iter().take(PV_TABLE_MAX_ROWS).cloned().collect();
-                let h = PV_TABLE_HEAD_H + shown.len() as f32 * PV_TABLE_ROW_H;
-                // 有行内操作时，右侧留出按钮列，数据列相应收窄
-                let mut buttons: Vec<(D2D_RECT_F, String, String)> = Vec::new();
-                let mut reserve = 0.0f32;
-                if !actions.is_empty() {
-                    let labels: Vec<String> = actions.iter().map(|(_, l)| l.clone()).collect();
-                    let widths = pv_row_action_widths(&labels, w);
-                    reserve =
-                        widths.iter().sum::<f32>() + (actions.len() as f32 - 1.0) * 6.0 + 12.0;
-                    for (ri, _) in shown.iter().enumerate() {
-                        let rid = shown_ids.get(ri).cloned().unwrap_or_default();
-                        let mut bx = x + w - 6.0;
-                        for (k, (prefix, label)) in actions.iter().enumerate().rev() {
-                            let bw = widths[k];
-                            bx -= bw;
-                            let by = *y + PV_TABLE_HEAD_H + ri as f32 * PV_TABLE_ROW_H + 1.0;
-                            buttons.push((
-                                rect(bx, by, bw, 22.0),
-                                format!("{prefix}{rid}"),
-                                label.clone(),
-                            ));
-                            bx -= 6.0;
-                        }
-                    }
-                }
-                ops.push(POp::Table {
-                    rect: rect(x, *y, w, h),
-                    headers: headers.clone(),
-                    rows: shown,
-                    buttons,
-                    column_w: w - reserve,
-                    ids: shown_ids,
-                    group: group.clone(),
-                    onselect: onselect.clone(),
-                    sel: plugin_sel.get(group.as_str()).cloned().unwrap_or_default(),
-                });
-                *y += h + 6.0;
-                // 真超过上限时把"少画了几行"写在表下面：悄悄少画等于让用户以为表里就这么多，
-                // 而插件那边 `total`/行数说的又是另一个数。内置那几张表都在上限以内，
-                // 这一句是给第三方长表兜底的（要翻页请改用 pager）。
-                if rows.len() > PV_TABLE_MAX_ROWS {
-                    ops.push(POp::Label {
-                        rect: rect(x, *y, w, 18.0),
-                        text: table_truncated_note(rows.len()),
-                    });
-                    *y += 22.0;
-                }
-            }
-            Widget::Pager {
-                page,
-                pages,
-                total,
-                prev_id,
-                next_id,
-            } => {
-                // 分页条 = 一句读数 + 两颗按钮。从前只画了那句读数、把 `prev`/`next`
-                // 直接丢掉：协议带着两个动作 id，屏上却一颗都点不到（记账本翻不了页，
-                // 每页只能看到开头那几行）。到首页/末页时按钮画成禁用，点了不发动作 ——
-                // 交给插件去夹也行，但"点了没反应"与"这一头已经没有下一页"是两件事。
-                ops.push(POp::Label {
-                    rect: rect(x, *y + 5.0, PV_PAGER_LABEL_W, 18.0),
-                    text: format!("第 {page} / {pages} 页 · 共 {total} 条"),
-                });
-                let mut bx = x + PV_PAGER_LABEL_W + PV_ROW_GAP;
-                let at_start = *page <= 1;
-                let at_end = *page >= *pages;
-                for (id, label, disabled) in
-                    [(prev_id, "上一页", at_start), (next_id, "下一页", at_end)]
-                {
-                    if id.is_empty() {
-                        continue;
-                    }
-                    ops.push(POp::Button {
-                        rect: rect(bx, *y, PV_PAGER_BTN_W, 28.0),
-                        text: label.to_string(),
-                        id: id.clone(),
-                        disabled,
-                        modal: None,
-                        sel: false,
-                        group: String::new(),
-                    });
-                    bx += PV_PAGER_BTN_W + 8.0;
-                }
-                *y += 34.0;
-            }
-            Widget::Chart {
-                kind,
-                labels,
-                points,
-            } => {
-                ops.push(POp::Chart {
-                    rect: rect(x, *y, w, PV_CHART_H),
-                    kind: kind.clone(),
-                    labels: labels.clone(),
-                    points: points.clone(),
-                });
-                *y += PV_CHART_H + 8.0;
-            }
-            Widget::Row { children } => {
-                // 横排：按每个子控件的自然宽度从左往右摆，放不下就换行。
-                // 从前这里是"先按纵向堆"—— 作者写的一整排按钮与筛选框于是各占一行：
-                // 记账本那 8 颗操作按钮排成了八个单行，查询栏的五格也各占一行。
-                let mut cx = x;
-                let mut line_top = *y;
-                let mut line_h = 0.0f32;
-                for child in children {
-                    let cw = row_child_width(child, w);
-                    if cx > x + 0.01 && cx + cw > x + w + 0.01 {
-                        *y = line_top + line_h + PV_ROW_GAP;
-                        cx = x;
-                        line_top = *y;
-                        line_h = 0.0;
-                    }
-                    let mut cy = line_top;
-                    emit(child, cx, cw, &mut cy, ops, plugin_sel);
-                    line_h = line_h.max(cy - line_top);
-                    cx += cw + PV_ROW_GAP;
-                }
-                *y = line_top + line_h + PV_ROW_GAP;
-            }
-            Widget::ModalForm { .. } => {
-                // 弹窗不再按普通控件排在正文里：`draw_plugin_modal` 把它画成整屏遮罩上
-                // 的一张卡片（点在按钮上会设 `pv_modal`，插件自己 `open=true` 的直接开）。
-                // 留出 0 高度，正文不会因为它多一块空白。
-            }
-        }
-    }
-
-    /// 横排时一个子控件占多宽：按钮按文字量、输入框/下拉按值框那套固定几何，
-    /// 其余（标题/表格/图/嵌套 row）要整行 —— 它们本来就没有"半行"这一档画法。
-    pub(crate) fn row_child_width(widget: &Widget, avail: f32) -> f32 {
-        match widget {
-            Widget::Button { text, .. } => pv_button_width(text, avail),
-            Widget::TextInput { .. } | Widget::Select { .. } => PV_FIELD_W.min(avail),
-            _ => avail,
-        }
-    }
-
-    walk(&view.widgets, x, w, &mut y, &mut ops, plugin_sel);
+    walk_widgets(widgets, x, w, &mut y, &mut ops, plugin_sel);
     ops
+}
+
+/// 整列排一串控件（纵向堆叠，逐个交给 `emit`）。
+fn walk_widgets(
+    widgets: &[focusflow_core::ui_model::Widget],
+    x: f32,
+    w: f32,
+    y: &mut f32,
+    ops: &mut Vec<POp>,
+    plugin_sel: &HashMap<String, Vec<String>>,
+) {
+    for widget in widgets {
+        emit(widget, x, w, y, ops, plugin_sel, false);
+    }
+}
+
+/// 排一个控件。整列与 `row` 里共用这一份：横排时调用方把宽度缩到这一格的自然宽，
+/// 于是画与命中仍然读同一份矩形（`POp` 的 `rect` 是两边唯一的尺子）。
+pub(crate) fn emit(
+    widget: &Widget,
+    x: f32,
+    w: f32,
+    y: &mut f32,
+    ops: &mut Vec<POp>,
+    plugin_sel: &HashMap<String, Vec<String>>,
+    in_row: bool,
+) {
+    match widget {
+        Widget::Heading(t) => {
+            ops.push(POp::Heading {
+                rect: rect(x, *y, w, 24.0),
+                text: t.clone(),
+            });
+            *y += 30.0;
+        }
+        Widget::Label(t) => {
+            ops.push(POp::Label {
+                rect: rect(x, *y, w, 20.0),
+                text: t.clone(),
+            });
+            *y += 22.0;
+        }
+        Widget::KeyValue(k, v) => {
+            ops.push(POp::Kv {
+                rect: rect(x, *y, w, 20.0),
+                key: k.clone(),
+                value: v.clone(),
+            });
+            *y += 22.0;
+        }
+        Widget::Separator => {
+            ops.push(POp::Sep {
+                rect: rect(x, *y + 8.0, w, 1.0),
+            });
+            *y += 18.0;
+        }
+        Widget::TextArea(t) => {
+            let lines = t.lines().count().clamp(1, PV_TEXTAREA_MAX_LINES) as f32;
+            ops.push(POp::Body {
+                rect: rect(x, *y, w, lines * 18.0),
+                text: t.clone(),
+            });
+            *y += lines * 18.0 + 8.0;
+        }
+        Widget::TextInput {
+            field,
+            label,
+            value,
+        } => {
+            let label_w = if in_row {
+                PV_ROW_LABEL_W
+            } else {
+                PV_FIELD_LABEL_W
+            };
+            ops.push(POp::Field {
+                rect: rect(x, *y, w, 26.0),
+                label: label.clone(),
+                value: value.clone(),
+                field: field.clone(),
+                label_w,
+            });
+            *y += 30.0;
+        }
+        Widget::Select {
+            field,
+            label,
+            value,
+            options,
+            ..
+        } => {
+            let label_w = if in_row {
+                PV_ROW_LABEL_W
+            } else {
+                PV_FIELD_LABEL_W
+            };
+            ops.push(POp::Select {
+                rect: rect(x, *y, w, 26.0),
+                label: label.clone(),
+                value: value.clone(),
+                field: field.clone(),
+                options: options.clone(),
+                label_w,
+            });
+            *y += 30.0;
+        }
+        Widget::Button {
+            id,
+            text,
+            disabled,
+            modal,
+            sel,
+            group,
+        } => {
+            let bw = pv_button_width(text, w);
+            ops.push(POp::Button {
+                rect: rect(x, *y, bw, 30.0),
+                text: text.clone(),
+                id: id.clone(),
+                disabled: *disabled,
+                modal: modal.clone(),
+                sel: *sel,
+                group: group.clone(),
+            });
+            *y += 38.0;
+        }
+        Widget::Table {
+            headers,
+            rows,
+            ids,
+            actions,
+            group,
+            onselect,
+            ..
+        } => {
+            let shown: Vec<Vec<String>> = rows.iter().take(PV_TABLE_MAX_ROWS).cloned().collect();
+            // `ids` 的契约是"与 rows 平行"（见 `POp::Table` 那一句），而命中测试按
+            // `ids.len()` 一路往下摆行矩形 ⇒ 从前只截 rows、ids 整份交回，表格下方
+            // 那片空白和排在后面的按钮就被读成"选了第 7、8… 行"：写回一个屏上没有的
+            // id（`onselect` 还会让插件按它刷新），并把那次点击吞掉。
+            let shown_ids: Vec<String> = ids.iter().take(PV_TABLE_MAX_ROWS).cloned().collect();
+            let h = PV_TABLE_HEAD_H + shown.len() as f32 * PV_TABLE_ROW_H;
+            // 有行内操作时，右侧留出按钮列，数据列相应收窄
+            let mut buttons: Vec<(D2D_RECT_F, String, String)> = Vec::new();
+            let mut reserve = 0.0f32;
+            if !actions.is_empty() {
+                let labels: Vec<String> = actions.iter().map(|(_, l)| l.clone()).collect();
+                let widths = pv_row_action_widths(&labels, w);
+                reserve = widths.iter().sum::<f32>() + (actions.len() as f32 - 1.0) * 6.0 + 12.0;
+                for (ri, _) in shown.iter().enumerate() {
+                    let rid = shown_ids.get(ri).cloned().unwrap_or_default();
+                    let mut bx = x + w - 6.0;
+                    for (k, (prefix, label)) in actions.iter().enumerate().rev() {
+                        let bw = widths[k];
+                        bx -= bw;
+                        let by = *y + PV_TABLE_HEAD_H + ri as f32 * PV_TABLE_ROW_H + 1.0;
+                        buttons.push((
+                            rect(bx, by, bw, 22.0),
+                            format!("{prefix}{rid}"),
+                            label.clone(),
+                        ));
+                        bx -= 6.0;
+                    }
+                }
+            }
+            ops.push(POp::Table {
+                rect: rect(x, *y, w, h),
+                headers: headers.clone(),
+                rows: shown,
+                buttons,
+                column_w: w - reserve,
+                ids: shown_ids,
+                group: group.clone(),
+                onselect: onselect.clone(),
+                sel: plugin_sel.get(group.as_str()).cloned().unwrap_or_default(),
+            });
+            *y += h + 6.0;
+            // 真超过上限时把"少画了几行"写在表下面：悄悄少画等于让用户以为表里就这么多，
+            // 而插件那边 `total`/行数说的又是另一个数。内置那几张表都在上限以内，
+            // 这一句是给第三方长表兜底的（要翻页请改用 pager）。
+            if rows.len() > PV_TABLE_MAX_ROWS {
+                ops.push(POp::Label {
+                    rect: rect(x, *y, w, 18.0),
+                    text: table_truncated_note(rows.len()),
+                });
+                *y += 22.0;
+            }
+        }
+        Widget::Pager {
+            page,
+            pages,
+            total,
+            prev_id,
+            next_id,
+        } => {
+            // 分页条 = 一句读数 + 两颗按钮。从前只画了那句读数、把 `prev`/`next`
+            // 直接丢掉：协议带着两个动作 id，屏上却一颗都点不到（记账本翻不了页，
+            // 每页只能看到开头那几行）。到首页/末页时按钮画成禁用，点了不发动作 ——
+            // 交给插件去夹也行，但"点了没反应"与"这一头已经没有下一页"是两件事。
+            ops.push(POp::Label {
+                rect: rect(x, *y + 5.0, PV_PAGER_LABEL_W, 18.0),
+                text: format!("第 {page} / {pages} 页 · 共 {total} 条"),
+            });
+            let mut bx = x + PV_PAGER_LABEL_W + PV_ROW_GAP;
+            let at_start = *page <= 1;
+            let at_end = *page >= *pages;
+            for (id, label, disabled) in
+                [(prev_id, "上一页", at_start), (next_id, "下一页", at_end)]
+            {
+                if id.is_empty() {
+                    continue;
+                }
+                ops.push(POp::Button {
+                    rect: rect(bx, *y, PV_PAGER_BTN_W, 28.0),
+                    text: label.to_string(),
+                    id: id.clone(),
+                    disabled,
+                    modal: None,
+                    sel: false,
+                    group: String::new(),
+                });
+                bx += PV_PAGER_BTN_W + 8.0;
+            }
+            *y += 34.0;
+        }
+        Widget::Chart {
+            kind,
+            labels,
+            points,
+        } => {
+            ops.push(POp::Chart {
+                rect: rect(x, *y, w, PV_CHART_H),
+                kind: kind.clone(),
+                labels: labels.clone(),
+                points: points.clone(),
+            });
+            *y += PV_CHART_H + 8.0;
+        }
+        Widget::Row { children } => {
+            // 横排：按每个子控件的自然宽度从左往右摆，放不下就换行。
+            // 从前这里是"先按纵向堆"—— 作者写的一整排按钮与筛选框于是各占一行：
+            // 记账本那 8 颗操作按钮排成了八个单行，查询栏的五格也各占一行。
+            let mut cx = x;
+            let mut line_top = *y;
+            let mut line_h = 0.0f32;
+            for child in children {
+                let cw = row_child_width(child, w);
+                if cx > x + 0.01 && cx + cw > x + w + 0.01 {
+                    *y = line_top + line_h + PV_ROW_GAP;
+                    cx = x;
+                    line_top = *y;
+                    line_h = 0.0;
+                }
+                let mut cy = line_top;
+                emit(child, cx, cw, &mut cy, ops, plugin_sel, true);
+                line_h = line_h.max(cy - line_top);
+                cx += cw + PV_ROW_GAP;
+            }
+            *y = line_top + line_h + PV_ROW_GAP;
+        }
+        Widget::ModalForm { .. } => {
+            // 弹窗不再按普通控件排在正文里：`draw_plugin_modal` 把它画成整屏遮罩上
+            // 的一张卡片（点在按钮上会设 `pv_modal`，插件自己 `open=true` 的直接开）。
+            // 留出 0 高度，正文不会因为它多一块空白。
+        }
+    }
+}
+
+/// 横排时一个子控件占多宽：按钮按文字量、输入框/下拉按值框那套固定几何，
+/// 其余（标题/表格/图/嵌套 row）要整行 —— 它们本来就没有"半行"这一档画法。
+pub(crate) fn row_child_width(widget: &Widget, avail: f32) -> f32 {
+    match widget {
+        Widget::Button { text, .. } => pv_button_width(text, avail),
+        Widget::TextInput { .. } | Widget::Select { .. } => PV_ROW_FIELD_W.min(avail),
+        _ => avail,
+    }
 }
 
 /// 插件视图标题那一格：从「返回」右边到卡片右边再留 16。
@@ -769,14 +820,16 @@ pub(crate) fn plugin_view_title_rect(card: D2D_RECT_F, back: D2D_RECT_F) -> D2D_
     rect(left, card.top + 14.0, (right - left).max(0.0), 20.0)
 }
 
-/// 下拉值框：视图里 `POp::Select` 与模态里的 select 字段共用同一份几何。
-pub(crate) fn select_value_rect(r: D2D_RECT_F) -> D2D_RECT_F {
-    rect(r.left + 146.0, r.top, 260.0, 24.0)
+/// 值框几何：标签列宽由调用方给（纵排 146 / 横排紧凑 70），剩余宽度夹到上限。
+/// 画、命中、行内 EDIT、下拉菜单锚点全读这一份。
+pub(crate) fn pv_field_value_rect_w(r: D2D_RECT_F, label_w: f32) -> D2D_RECT_F {
+    let w = ((r.right - r.left) - label_w).clamp(40.0, PV_FIELD_VALUE_W);
+    rect(r.left + label_w, r.top, w, 24.0)
 }
 
-/// 输入框的值框：`POp::Field` 的绘制、命中与行内 EDIT 三处共用同一份几何。
-pub(crate) fn pv_field_value_rect(r: D2D_RECT_F) -> D2D_RECT_F {
-    rect(r.left + 146.0, r.top, 260.0, 24.0)
+/// 下拉值框（带标签列宽）。
+pub(crate) fn select_value_rect_w(r: D2D_RECT_F, label_w: f32) -> D2D_RECT_F {
+    pv_field_value_rect_w(r, label_w)
 }
 
 /// 行内 EDIT 相对宿主画的那一格往里缩多少。
@@ -834,4 +887,14 @@ pub(crate) fn select_menu_geom(
 /// 的小白卡——与「点了没反应 / 控件坏了」分不开。与图表空数据写「暂无数据」同一条。
 pub(crate) fn empty_select_note(options: usize) -> Option<&'static str> {
     (options == 0).then_some("没有可选项")
+}
+
+/// 这个下拉菜单归不归当前页面：`PvSelect.plugin` 存的是页面的稳定 id，
+/// 而 `draw_screen` 手里还拿着展示标题（「记账本」而不是 `accounting`）。
+/// 画菜单用 id 判断，标题只给标题条用 —— 拿标题来比，菜单就永远画不出来。
+pub(crate) fn select_menu_owner<'a>(
+    pv_select: Option<&'a PvSelect>,
+    page_id: &str,
+) -> Option<&'a PvSelect> {
+    pv_select.filter(|s| s.plugin == page_id)
 }

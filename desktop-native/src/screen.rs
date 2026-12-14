@@ -249,10 +249,12 @@ pub(crate) fn draw_screen(
     shot_cleanup: Option<&ShotCleanupPlan>,
     // 「从备份恢复…」的预演结果（Some = 确认框开着）。
     restore_confirm: Option<&RestorePlan>,
-    plugin_view: Option<(&str, &focusflow_core::ui_model::PluginView)>,
+    // (稳定页面 id, 展示标题, 视图)：id 用于下拉/弹窗归属判断，标题只用于标题条。
+    plugin_view: Option<(&str, &str, &focusflow_core::ui_model::PluginView)>,
     pv_scroll: i32,
     pv_select: Option<&PvSelect>,
     pv_modal: Option<&str>,
+    pv_modal_scroll: i32,
     // 插件表格各分组当前选中的记录 id（选中行高亮与 `sel` 按钮都读它）。
     plugin_sel: &HashMap<String, Vec<String>>,
     // 画的时候顺手记下"指针压着哪个被截断的格子"：提示框与右键复制同源。
@@ -447,8 +449,8 @@ pub(crate) fn draw_screen(
         V_ANALYTICS => draw_analytics(p, w, h, snap, vs),
         // 内置页面：开着某一页就画那一页，否则画清单（四颗药丸）。
         V_PLUGINS => match plugin_view {
-            Some((name, view)) => {
-                draw_plugin_view(p, w, h, name, view, pv_scroll, plugin_sel, vs, tip);
+            Some((_id, title, view)) => {
+                draw_plugin_view(p, w, h, title, view, pv_scroll, plugin_sel, vs, tip);
             }
             // 悬停行只认「指针确实压着清单」这一种：`vs.hover` 是共享的那一格，
             // 从别的页切到这一页时它可能还留着上一处的行号。
@@ -469,11 +471,11 @@ pub(crate) fn draw_screen(
     }
 
     // 插件弹窗/下拉压在正文上面：弹窗先画，下拉再压在弹窗上面（模态里的 select 要用）。
-    if let Some((name, view)) = plugin_view {
+    if let Some((id, _title, view)) = plugin_view {
         if let Some(m) = find_modal(view, pv_modal) {
-            draw_plugin_modal(p, w, h, &m);
+            draw_plugin_modal(p, w, h, &m, plugin_sel, pv_modal_scroll, vs, tip);
         }
-        if let Some(sel) = pv_select.filter(|s| s.plugin == name) {
+        if let Some(sel) = select_menu_owner(pv_select, id) {
             draw_select_menu(p, w, h, sel);
         }
     }

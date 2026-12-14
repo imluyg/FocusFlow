@@ -98,7 +98,7 @@ pub struct AccountingPanel {
     /// 结果弹窗（月度汇总 / 距今多久）。
     pub(crate) result_text: String,
     pub(crate) result_title: String,
-    // ===== 分类管理（不切换整页，接在主列表后面画）=====
+    // ===== 分类管理（以弹窗盖在主列表上）=====
     pub(crate) manage_open: bool,
     pub(crate) m_cat: String,
     pub(crate) m_name: String,

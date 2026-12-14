@@ -126,11 +126,11 @@ fn a_row_puts_its_children_side_by_side_and_wraps_when_the_line_is_full() {
         lefts[0] < lefts[1] && lefts[1] < lefts[2],
         "从左往右排：{lefts:?}"
     );
-    // 输入框那一格要占住自己那 406 px（标签 140 + 值框 260），否则会压到隔壁身上。
+    // 横排里的输入框/下拉用紧凑档（标签 70 + 值框 150），不占纵排那 406 px。
     let field_w = wide[2].bounds().right - wide[2].bounds().left;
     assert!(
-        (field_w - PV_FIELD_W).abs() < 0.01,
-        "下拉那一格宽度是 {field_w}，应是 {PV_FIELD_W}"
+        (field_w - PV_ROW_FIELD_W).abs() < 0.01,
+        "下拉那一格宽度是 {field_w}，应是 {PV_ROW_FIELD_W}"
     );
 
     // 窄窗：第三格放不下就换行，前两格仍同一行。
@@ -317,7 +317,7 @@ fn a_select_without_a_field_is_display_only() {
     let Some(sel @ POp::Select { rect: r, .. }) = ops.first() else {
         panic!("下拉没排出来：这条判据失去锚点");
     };
-    let vb = select_value_rect(*r);
+    let vb = select_value_rect_w(*r, PV_FIELD_LABEL_W);
     let (cx, cy) = ((vb.left + vb.right) / 2.0, (vb.top + vb.bottom) / 2.0);
     assert!(
         !pv_op_claims_click(sel, cx, cy),
@@ -473,7 +473,7 @@ fn the_inline_edit_leaves_the_drawn_field_border_visible() {
     else {
         panic!("夹具那个输入框没排出来");
     };
-    let drawn = pv_field_value_rect(*field_rect);
+    let drawn = pv_field_value_rect_w(*field_rect, PV_FIELD_LABEL_W);
     let inset = PV_FIELD_EDIT_INSET;
     let edit = rect(
         drawn.left + inset,
@@ -501,4 +501,52 @@ fn the_inline_edit_leaves_the_drawn_field_border_visible() {
         ),
         "值框中心的点击没被输入框认领"
     );
+}
+
+/// 记账本筛选栏：横排里的字段用紧凑档，4 个下拉在 1021px 窗口里必须排成一行、
+/// 值框与标签都落在自己那一格内（不再像旧版那样两个一行，把查询区撑到半屏高）。
+#[test]
+fn the_ledger_filter_fields_are_compact_and_four_fit_on_one_row() {
+    let sel = |field: &str, label: &str| Widget::Select {
+        field: field.to_string(),
+        label: label.to_string(),
+        value: "全部".to_string(),
+        options: vec![("全部".to_string(), "全部".to_string())],
+        refresh: true,
+    };
+    let view = PluginView {
+        title: "筛选".to_string(),
+        widgets: vec![Widget::Row {
+            children: vec![
+                sel("f_cat", "分类"),
+                sel("f_sub", "子分类"),
+                sel("f_type", "类型"),
+                sel("f_sort", "排序"),
+            ],
+        }],
+    };
+    // 窗口宽 1021 → 卡片宽 989 → 正文可用宽 957（与 app_paint 里同一套扣边）。
+    let ops = plugin_view_ops(&view, rect(0.0, 0.0, 989.0, 600.0), 0.0, &HashMap::new());
+    assert_eq!(ops.len(), 4, "四个下拉都要排出来");
+    let tops: Vec<f32> = ops.iter().map(|op| op.bounds().top).collect();
+    assert!(
+        tops.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01),
+        "四个下拉该排在同一行（紧凑档 220px/格）：{tops:?}"
+    );
+    for op in &ops {
+        let POp::Select {
+            rect: r, label_w, ..
+        } = op
+        else {
+            panic!("夹具该只排下拉");
+        };
+        assert!((r.right - r.left - PV_ROW_FIELD_W).abs() < 0.01);
+        let vb = select_value_rect_w(*r, *label_w);
+        assert!(
+            vb.left > r.left && vb.right <= r.right + 0.01,
+            "值框越出了自己那一格"
+        );
+        let (cx, cy) = ((vb.left + vb.right) / 2.0, (vb.top + vb.bottom) / 2.0);
+        assert!(pv_op_claims_click(op, cx, cy), "紧凑下拉的值框点不到");
+    }
 }

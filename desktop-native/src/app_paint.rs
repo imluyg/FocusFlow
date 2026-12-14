@@ -436,6 +436,7 @@ impl App {
                 pv_scroll: 0,
                 pv_select: None,
                 pv_modal: None,
+                pv_modal_scroll: 0,
                 plugin_sel: HashMap::new(),
                 pv_targets: Vec::new(),
                 pv_targets_key: None,
@@ -713,21 +714,35 @@ impl App {
                 settings_cat: self.settings_cat,
             };
             // 内置页面在这一头出图（`panel_view` 只在打开的是某一页时才有值）。
+            // 交三格：稳定 id（下拉/弹窗归属按它认）、展示标题（标题条用）、视图本体。
+            // 从前只交标题进去，`PvSelect.plugin` 存的是 id，两边对不上 ⇒ 下拉菜单画不出来。
             let pv = self.panel_view.as_ref().map(|(id, view)| {
                 // 标题条上用的是页面的**标题**，不是注册表里的 id（pomodoro 那种内部键）；
                 // 交 id 进去会画成「pomodoro · 番茄工作法」。
-                let name = self.panels.title_of(id).unwrap_or(id.as_str());
-                (name, view)
+                let title = self.panels.title_of(id).unwrap_or(id.as_str());
+                (id.as_str(), title, view)
             });
             // 刷新之后内容可能变短，旧偏移会把整页推到可见区上面：画出来是一张空卡片，
             // 要再滚一下滚轮才回来。每帧按当前内容夹一次，命中那一侧读的也是这个值。
             let pv_scroll = match pv {
-                Some((_, view)) => clamp_plugin_scroll(
+                Some((_, _, view)) => clamp_plugin_scroll(
                     self.pv_scroll,
                     plugin_content_height(view, plugin_scroll_area(size.width, size.height)),
                     plugin_scroll_visible(size.height),
                 ),
                 None => self.pv_scroll,
+            };
+            // 弹窗内嵌控件也一样：刷新后内容变短时把旧滚动偏移夹回合法范围。
+            let pv_modal_scroll = match (&pv, self.pv_modal.as_deref()) {
+                (Some((_, _, view)), local) => match find_modal(view, local) {
+                    Some(m) => {
+                        let g = modal_geom(&m, size.width, size.height);
+                        self.pv_modal_scroll
+                            .clamp(0, g.widgets_scroll_max.floor() as i32)
+                    }
+                    None => 0,
+                },
+                _ => self.pv_modal_scroll,
             };
             // 画的时候顺手记下"指针压着哪个被截断的格子"：提示框与右键复制同源。
             let mut tip: Option<(String, D2D_RECT_F)> = None;
@@ -750,12 +765,14 @@ impl App {
                 pv_scroll,
                 self.pv_select.as_ref(),
                 self.pv_modal.as_deref(),
+                pv_modal_scroll,
                 &self.plugin_sel,
                 &mut tip,
                 self.cat_menu.as_ref(),
             );
             self.tooltip_text = tip.map(|(text, _)| text);
             self.pv_scroll = pv_scroll;
+            self.pv_modal_scroll = pv_modal_scroll;
         }
         let ok = unsafe { t.rt.EndDraw(None, None).is_ok() } && t.present();
         if !ok {

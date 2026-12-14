@@ -467,6 +467,8 @@ struct App {
     pv_select: Option<PvSelect>,
     /// 本地打开的 `modal_form` id（插件自己 `open=true` 的弹窗不走这里）。
     pv_modal: Option<String>,
+    /// 弹窗内嵌控件（`ModalForm.widgets`）的纵向滚动像素。
+    pv_modal_scroll: i32,
     /// 插件表格的选中行：键是分组名（不分组用空串），值是记录 id，按点击顺序。
     /// `sel` 按钮拼的动作 id 与行高亮都读这一份；开/关视图时清掉（旧版前端口径：
     /// 关掉面板就不留选中），切换分组互不影响。

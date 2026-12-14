@@ -217,6 +217,7 @@ impl App {
                         Some(ModalHit::Submit) => {
                             let submit = m.submit.to_string();
                             self.pv_modal = None;
+                            self.pv_modal_scroll = 0;
                             self.pv_select = None;
                             // 值改完还没回车就点保存：先把 EDIT 里的内容提交掉。
                             if self.edit_target.is_some() {
@@ -256,7 +257,21 @@ impl App {
                                 }
                             }
                         }
-                        None => {}
+                        None => {
+                            // 弹窗里嵌的控件（分类管理那两张表与操作按钮）：与正文共用
+                            // widgets_ops / pv_claiming_op_in / click_plugin_op 这一整套。
+                            if let Some(area) = g.widgets {
+                                let ops = widgets_ops(
+                                    m.widgets,
+                                    area,
+                                    self.pv_modal_scroll as f32,
+                                    &self.plugin_sel,
+                                );
+                                if let Some(op) = pv_claiming_op_in(&ops, area, x, y) {
+                                    self.click_plugin_op(hwnd, &n, op, x, y);
+                                }
+                            }
+                        }
                     }
                     return;
                 }
@@ -288,90 +303,7 @@ impl App {
                 let Some(op) = pv_claiming_op_in(&ops, plugin_content_clip(card), x, y) else {
                     return;
                 };
-                match op {
-                    POp::Button {
-                        id,
-                        modal,
-                        sel,
-                        group,
-                        ..
-                    } => {
-                        if let Some(mid) = modal {
-                            self.pv_select = None;
-                            self.pv_modal = Some(mid.clone());
-                            tracing_note(&format!("插件弹窗：{n} / {mid}"));
-                            unsafe {
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
-                        } else if *sel {
-                            self.press_sel_button(hwnd, &n, id, group);
-                        } else {
-                            self.run_plugin_action(hwnd, &n, id);
-                        }
-                        return;
-                    }
-                    // 表格：先认行内操作按钮，再认"点了哪一行"（选中/取消）。
-                    POp::Table {
-                        rect: r,
-                        buttons,
-                        ids,
-                        group,
-                        onselect,
-                        ..
-                    } => {
-                        for (br, id, _) in buttons {
-                            if hit(*br, x, y) {
-                                self.run_plugin_action(hwnd, &n, id);
-                                return;
-                            }
-                        }
-                        // 落在表头/空白行上的点击由这张表吞掉；表格矩形之外的点击
-                        // 根本到不了这里（`pv_op_claims_click` 已经筛过）。
-                        let Some(i) = (0..ids.len()).find(|i| hit(pv_table_row_rect(r, *i), x, y))
-                        else {
-                            return;
-                        };
-                        self.select_plugin_row(hwnd, &n, group, onselect, &ids[i]);
-                        return;
-                    }
-                    POp::Select {
-                        rect: r,
-                        value,
-                        field,
-                        options,
-                        ..
-                    } => {
-                        let vb = select_value_rect(*r);
-                        self.pv_select = Some(PvSelect {
-                            plugin: n.clone(),
-                            field: field.clone(),
-                            value: value.clone(),
-                            options: options.clone(),
-                            anchor: vb,
-                            scroll: 0,
-                        });
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
-                        return;
-                    }
-                    // 输入框：点值那一格 → 开同一个行内 EDIT，回车回写给插件
-                    POp::Field {
-                        rect: r,
-                        value,
-                        field,
-                        ..
-                    } => {
-                        let vb = pv_field_value_rect(*r);
-                        tracing_note(&format!(
-                            "点中插件字段 {field} at ({x:.0},{y:.0}) rect=({:.0},{:.0})",
-                            vb.left, vb.top
-                        ));
-                        self.start_plugin_field_edit(hwnd, &n, field, value, vb);
-                        return;
-                    }
-                    _ => {}
-                }
+                self.click_plugin_op(hwnd, &n, op, x, y);
                 return;
             }
             let section_top = content_top(V_PLUGINS) + 44.0;
@@ -807,6 +739,94 @@ impl App {
         tracing_note(self.status.as_deref().unwrap_or(""));
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+impl App {
+    /// 点中一个插件控件（正文或弹窗内嵌 widgets 共用这一条）：按钮 / 表格 / 下拉 / 输入框。
+    /// 调用方已经用 `pv_claiming_op_in` 按可见区筛过，这里只按控件类型分发。
+    pub(crate) fn click_plugin_op(&mut self, hwnd: HWND, plugin: &str, op: &POp, x: f32, y: f32) {
+        match op {
+            POp::Button {
+                id,
+                modal,
+                sel,
+                group,
+                ..
+            } => {
+                if let Some(mid) = modal {
+                    self.pv_select = None;
+                    self.pv_modal = Some(mid.clone());
+                    self.pv_modal_scroll = 0;
+                    tracing_note(&format!("插件弹窗：{plugin} / {mid}"));
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                } else if *sel {
+                    self.press_sel_button(hwnd, plugin, id, group);
+                } else {
+                    self.run_plugin_action(hwnd, plugin, id);
+                }
+            }
+            // 表格：先认行内操作按钮，再认"点了哪一行"（选中/取消）。
+            POp::Table {
+                rect: r,
+                buttons,
+                ids,
+                group,
+                onselect,
+                ..
+            } => {
+                for (br, id, _) in buttons {
+                    if hit(*br, x, y) {
+                        self.run_plugin_action(hwnd, plugin, id);
+                        return;
+                    }
+                }
+                // 表格自己内部的命中点由调用方按控件矩形判过；这里用同一份行矩形定位行。
+                let Some(i) = (0..ids.len()).find(|i| hit(pv_table_row_rect(r, *i), x, y)) else {
+                    return;
+                };
+                self.select_plugin_row(hwnd, plugin, group, onselect, &ids[i]);
+            }
+            POp::Select {
+                rect: r,
+                value,
+                field,
+                options,
+                label_w,
+                ..
+            } => {
+                let vb = select_value_rect_w(*r, *label_w);
+                self.pv_select = Some(PvSelect {
+                    plugin: plugin.to_string(),
+                    field: field.clone(),
+                    value: value.clone(),
+                    options: options.clone(),
+                    anchor: vb,
+                    scroll: 0,
+                });
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            // 输入框：点值那一格 → 开同一个行内 EDIT，回车回写给插件
+            POp::Field {
+                rect: r,
+                value,
+                field,
+                label_w,
+                ..
+            } => {
+                let vb = pv_field_value_rect_w(*r, *label_w);
+                tracing_note(&format!(
+                    "点中插件字段 {field} at ({:.0},{:.0}) rect=({:.0},{:.0})",
+                    x, y, vb.left, vb.top
+                ));
+                self.start_plugin_field_edit(hwnd, plugin, field, value, vb);
+            }
+            _ => {}
         }
     }
 }

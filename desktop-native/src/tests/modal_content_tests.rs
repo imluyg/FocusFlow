@@ -15,6 +15,7 @@ fn modal<'a>(
         open: true,
         fields,
         buttons,
+        widgets: &[],
     }
 }
 
@@ -102,6 +103,42 @@ fn custom_buttons_never_run_under_the_action_row() {
             "按钮被压得连一颗字都放不下：{br:?}"
         );
     }
+}
+
+/// 弹窗里嵌的控件（分类管理）要有自己的可滚区域，且不许压到底部「取消/完成」那一行。
+#[test]
+fn a_modal_with_embedded_widgets_gets_a_body_above_the_action_row() {
+    let widgets = vec![focusflow_core::ui_model::Widget::Table {
+        headers: vec!["分类".to_string(), "类型".to_string()],
+        rows: (0..30)
+            .map(|i| vec![format!("分类{i}"), "支出".to_string()])
+            .collect(),
+        ids: (0..30).map(|i| format!("分类{i}")).collect(),
+        actions: vec![],
+        group: "mcat".to_string(),
+        onselect: "m_cat".to_string(),
+    }];
+    let m = ModalRef {
+        id: "manage_modal",
+        title: "分类管理",
+        submit: "close_manage",
+        submit_text: "完成",
+        cancel: "close_manage",
+        content: "",
+        open: true,
+        fields: &[],
+        buttons: &[],
+        widgets: &widgets,
+    };
+    let g = modal_geom(&m, 900.0, 500.0);
+    let area = g.widgets.expect("带内嵌控件的弹窗该有控件区");
+    assert!(
+        area.bottom <= g.submit.top - 7.9,
+        "控件区不能压住底部按钮行：{area:?} vs {:?}",
+        g.submit
+    );
+    assert!(g.widgets_scroll_max > 0.0, "内容超出可见区时要能滚");
+    assert!(g.fields.is_empty(), "夹具没有表单字段");
 }
 
 /// 字段数量是插件给的、没有上限，而弹窗高度被窗口夹住：装不下的字段行不许

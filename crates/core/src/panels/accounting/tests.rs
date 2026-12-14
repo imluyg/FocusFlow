@@ -51,6 +51,13 @@ fn modal<'a>(v: &'a PluginView, id: &str) -> &'a Widget {
         .unwrap_or_else(|| panic!("视图上没有弹窗 {id}"))
 }
 
+/// 视图上有没有一个指定 id 的弹窗，且它处于打开态。
+fn modal_open(v: &PluginView, id: &str) -> bool {
+    v.widgets
+        .iter()
+        .any(|w| matches!(w, Widget::ModalForm { id: mid, open: true, .. } if mid == id))
+}
+
 fn modal_parts(w: &Widget) -> (String, String, String, bool) {
     match w {
         Widget::ModalForm {
@@ -543,11 +550,13 @@ fn opening_stats_from_manage_clears_manage() {
     let (_lock, _tmp) = setup("acc_r06_manage_stats");
     let mut p = AccountingPanel::new();
     p.action("open_manage");
-    assert_eq!(p.view().title, "分类管理");
+    assert!(modal_parts(modal(&p.view(), "manage_modal")).3);
     p.action("open_stats");
     assert!(p.view().title.starts_with("统计"));
+    assert!(!modal_open(&p.view(), "manage_modal"));
     p.action("close_stats");
-    assert_eq!(p.view().title, "记账本", "关掉统计不该落回分类管理");
+    assert_eq!(p.view().title, "记账本", "关掉统计不该再弹出分类管理");
+    assert!(!modal_open(&p.view(), "manage_modal"));
 }
 
 /// 统计里点「预算」：统计态要清掉，关掉预算回主列表。
@@ -780,26 +789,41 @@ fn the_manage_section_matches_the_lua_baseline() {
     let mut p = AccountingPanel::new();
     p.action("open_manage");
     let v = p.view();
-    assert_eq!(v.title, "分类管理");
-    fn headings(ws: &[Widget], out: &mut Vec<String>) {
-        for w in ws {
+    // 分类管理是弹窗：主列表标题不变，管理内容装在 manage_modal 里。
+    assert_eq!(v.title, "记账本");
+    let (title, submit, _, open) = modal_parts(modal(&v, "manage_modal"));
+    assert_eq!(title, "分类管理");
+    assert_eq!(submit, "close_manage");
+    assert!(open, "点开分类管理后 manage_modal 要处于打开态");
+    let Widget::ModalForm {
+        widgets: manage_widgets,
+        fields,
+        ..
+    } = modal(&v, "manage_modal")
+    else {
+        unreachable!()
+    };
+    assert!(fields.is_empty(), "管理弹窗用内嵌控件，不再塞表单字段");
+    fn headings(widgets: &[Widget]) -> Vec<String> {
+        let mut out = Vec::new();
+        for w in widgets {
             match w {
-                Widget::Heading(t) => out.push(t.clone()),
-                Widget::Row { children } => headings(children, out),
+                Widget::Heading(t) | Widget::Label(t) => out.push(t.clone()),
+                Widget::Row { children } => out.extend(headings(children)),
                 _ => {}
             }
         }
+        out
     }
-    let mut heads: Vec<String> = Vec::new();
-    headings(&v.widgets, &mut heads);
-    assert!(heads
-        .iter()
-        .any(|t| t == "分类管理（点击左侧分类，右侧显示其子分类）"));
+    let heads = headings(manage_widgets);
+    assert!(
+        heads.iter().any(|t| t.contains("点击分类行选中分类")),
+        "{heads:?}"
+    );
     assert!(heads.iter().any(|t| t == "分类列表"));
     assert!(heads.iter().any(|t| t == "子分类列表"));
     let btns = button_texts(&v);
     for t in [
-        "← 返回记账",
         "＋ 添加分类",
         "修改分类",
         "删除分类",
@@ -809,7 +833,13 @@ fn the_manage_section_matches_the_lua_baseline() {
     ] {
         assert!(btns.iter().any(|b| b == t), "缺按钮 {t}：{btns:?}");
     }
-    let tables = all_tables(&v);
+    let tables: Vec<(Vec<String>, Vec<Vec<String>>)> = manage_widgets
+        .iter()
+        .filter_map(|w| match w {
+            Widget::Table { headers, rows, .. } => Some((headers.clone(), rows.clone())),
+            _ => None,
+        })
+        .collect();
     let cat_table = tables
         .iter()
         .find(|(h, _)| h == &vec!["分类", "类型"])
@@ -1013,9 +1043,10 @@ fn closing_the_manage_section_returns_to_the_main_list() {
     let (_lock, _tmp) = setup("acc_manage_close");
     let mut p = AccountingPanel::new();
     p.action("open_manage");
-    assert_eq!(p.view().title, "分类管理");
+    assert!(modal_parts(modal(&p.view(), "manage_modal")).3);
     p.action("close_manage");
     assert_eq!(p.view().title, "记账本");
+    assert!(!modal_open(&p.view(), "manage_modal"));
 }
 
 #[test]
