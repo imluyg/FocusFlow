@@ -540,17 +540,11 @@ pub fn backup_dir() -> PathBuf {
     ensure_dir(data_home().join("backup"))
 }
 
-/// `plugins/` 程序目录那一侧的根。**取插件清单别用它**，用 [`plugins_builtin_dir`]
-/// 与 [`plugins_user_dir`] 这两处。
+/// `plugins/` 程序目录那一侧的根。
 ///
-/// 它还活着的理由只有一个：旧版本把内置与用户插件都平铺在这里，升级时这一批是
-/// 迁移的**源**（`manager.rs` 的 `migrate_legacy_plugins`），并且
-/// `[plugins] legacy_layout = true` 时它仍然是唯一被扫的那一处（回滚）。
-///
-/// 刻意**不建目录**：这两条路都不需要它存在（读不到就是"旧目录里没有插件"），而安装版
-/// 落在 Program Files 时这里写不进去 —— 这些函数会被每秒的插件清单扫描调到，
-/// 建不出来的那句 warn 会变成刷不完的日志。旧版那种"扫之前先建"留在
-/// `manager.rs` 的回滚分支里，只有真要用它的人才建它。
+/// P5 之后没有任何代码再扫它：插件运行时已删，`data/plugins/` 只作为用户文件原样留着。
+/// 它还留着是因为安装版把旧版本平铺的插件放在这里，卸载/迁移那几处要能说出这个路径。
+/// 刻意**不建目录**：安装版落在 Program Files 时这里写不进去，而建一次目录没有任何收益。
 pub fn plugins_dir() -> PathBuf {
     app_dir().join("plugins")
 }
@@ -643,18 +637,6 @@ pub fn config_path() -> PathBuf {
 /// `window_state.ini` 窗口状态文件路径（易变状态独立存放，与 Python 版一致）。
 pub fn window_state_path() -> PathBuf {
     app_dir().join("window_state.ini")
-}
-
-/// 这一轮**真正该被扫的**插件目录，顺序即身份顺序（内置在前，同名的以随包那份为准）。
-///
-/// 只有这一处说清"扫哪几处"：管理器取清单用它，插件页那一行「目录」也用它。
-/// 抄两份的后果是"清单来自 A、屏上写着 B" —— 用户照屏上那个目录放插件，放下去不加载。
-pub fn plugin_scan_dirs(legacy_layout: bool) -> Vec<PathBuf> {
-    if legacy_layout {
-        vec![plugins_dir()]
-    } else {
-        vec![plugins_builtin_dir(), plugins_user_dir()]
-    }
 }
 
 /// 所有插件运行时数据的根 `data/plugins/state/`（**不建目录**）。

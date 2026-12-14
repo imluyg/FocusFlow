@@ -338,10 +338,6 @@ impl Panel for PomodoroPanel {
         1000
     }
 
-    fn lua_stem(&self) -> Option<&'static str> {
-        Some("pomodoro_plugin")
-    }
-
     fn view(&mut self) -> PluginView {
         let timer = pomodoro::runtime::timer();
         let snap = PomoSnapshot::read(&timer);

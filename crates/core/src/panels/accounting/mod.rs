@@ -10,7 +10,7 @@
 //! 保留筛选与页码（与 Lua 的 `reset_transient_state` 同一口径）；跨会话偏好住
 //! `accounting::prefs`（`data/accounting_prefs.json`，首次启动从插件 `state.json` 迁移）。
 
-use crate::accounting::prefs::{self, Prefs};
+use crate::accounting::prefs::Prefs;
 use crate::panels::{Panel, PANEL_CLOSED};
 use crate::ui_model::{PluginView, Widget};
 
@@ -225,10 +225,6 @@ impl Panel for AccountingPanel {
     fn refresh_ms(&self) -> u32 {
         // 与 `PLUGIN_REFRESH_MS` 同一数：这一页每次重算要问三趟库，是五本里最重的一页。
         5000
-    }
-
-    fn lua_stem(&self) -> Option<&'static str> {
-        Some(prefs::LEGACY_STEM)
     }
 
     fn view(&mut self) -> PluginView {

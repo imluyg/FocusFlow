@@ -4,8 +4,8 @@
 
 .DESCRIPTION
   Drives the real window with posted keys (Down/Enter/Esc), a real Ctrl+F chord, a real
-  cursor hover over a clipped plugin name, and a right click that must put that name
-  into the clipboard. The long-name fixture is written into a fresh probe copy, so
+  cursor hover over a clipped device alias, and a right click that must put that alias
+  into the clipboard. The long alias fixture is written into a fresh probe copy, so
   nothing depends on real data and nothing outside the copy changes.
   ASCII-only, like every file in this folder.
 
@@ -32,15 +32,8 @@ $json = '{' + "`n" + '  "HID\\VID_046D&PID_C52B&MI_00": "' + $alias + '"' + "`n"
 # BOM-less UTF-8: the alias file is parsed by serde_json, which rejects a BOM.
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $app 'data\device_aliases.json'), $json, $utf8)
-# A plugin list entry whose name cannot fit the 240 px column -> the tooltip/copy target.
-$builtin = Join-Path $app 'plugins\builtin'
-New-Item -ItemType Directory -Force -Path $builtin | Out-Null
-$longName = 'VeryLongPluginNameThatWillNeverFitInsideTheListColumn'
-$lua = 'PLUGIN_NAME = "' + $longName + '"' + "`n" +
-    'PLUGIN_DESC = "tooltip fixture"' + "`n" +
-    'PLUGIN_VERSION = "1.0.0"' + "`n" +
-    'function get_view() return { title = "t", widgets = { { type = "label", text = "x" } } } end' + "`n"
-[System.IO.File]::WriteAllText((Join-Path $builtin 'aaa_tooltip.lua'), $lua, $utf8)
+# The device alias above is the truncated cell: it is far wider than the name column,
+# so hovering row 0 must raise the one-line tooltip and right-click must copy it in full.
 Remove-Item (Join-Path $Work 'focusflow.log') -ErrorAction SilentlyContinue
 
 function Count-Diff([string]$A, [string]$B, [int]$X0, [int]$Y0, [int]$X1, [int]$Y1) {
@@ -141,27 +134,29 @@ Start-Sleep -Milliseconds 500
 $search = Has-Visible-Edit $p.Id
 Check 'Ctrl+F puts a visible search EDIT on screen' $search ''
 
-# --- hover a clipped plugin name -> tooltip; right click -> copy the full text ---
-Click-ViewTab $h $VIEW_PLUGINS
+# --- hover the clipped device alias -> tooltip; right click -> copy the full text ---
+# Device page row 0 sits at client y 270..302; x 120 is well inside the name column.
+Click-ViewTab $h $VIEW_DEVICES
 Start-Sleep -Milliseconds 800
 $preTip = Join-Path $Work 'kbd-pretip.png'
 Save-WindowShot $h $preTip | Out-Null
 # The real cursor must sit on the cell: a posted WM_MOUSEMOVE is followed by a
 # WM_MOUSELEAVE (the pointer really is elsewhere) and the hover state is cleared.
+# +31 px is the caption strip between the window rect and the client origin.
 $wr = New-Object FF+RECT
 [void][FF]::GetWindowRect($h, [ref]$wr)
-[void][FF]::SetCursorPos(($wr.Left + 120), ($wr.Top + 224))
+[void][FF]::SetCursorPos(($wr.Left + 120), ($wr.Top + 286 + 31))
 Start-Sleep -Milliseconds 1000
 $tipShot = Join-Path $Work 'kbd-tooltip.png'
 Save-WindowShot $h $tipShot | Out-Null
-$tip = Count-Diff $preTip $tipShot 40 232 480 262
-Check 'hovering a clipped plugin name shows a tooltip' ($tip -ge 20) "diff=$tip"
+$tip = Count-Diff $preTip $tipShot 40 300 480 330
+Check 'hovering a clipped device alias shows a tooltip' ($tip -ge 20) "diff=$tip"
 
 Set-Clipboard -Value 'sentinel'
-[void][FF]::PostMessage($h, 0x0204, [IntPtr]::Zero, [IntPtr]((224 -shl 16) -bor 120))
+[void][FF]::PostMessage($h, 0x0204, [IntPtr]::Zero, [IntPtr]((286 -shl 16) -bor 120))
 Start-Sleep -Milliseconds 500
 $clip = (Get-Clipboard -Raw)
-Check 'right click copies the full name' ($clip -eq $longName) "clip=[$clip]"
+Check 'right click copies the full device alias' ($clip -eq $alias) "clip=[$clip]"
 [void][FF]::SetCursorPos(($wr.Left + 600), ($wr.Top + 700))
 
 [void][FF]::PostMessage($h, 0x8009, [IntPtr]::Zero, [IntPtr]::Zero)

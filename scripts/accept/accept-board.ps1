@@ -6,7 +6,7 @@
 # accept-lib.ps1), because they click tabs by view index.
 #
 # Slot vs view index (client coords, 100% DPI, 1184x821 client):
-#   hidden: slot 6 = settings (view 7); shown: slot 6 = plugins (view 6), slot 7 = settings.
+#   hidden: slot 6 = settings (view 7); shown: slot 6 = builtin pages (view 6), slot 7 = settings.
 # The app logs every tab click as "<n> at (x,y)", so the digit before "at" is the view that
 # was actually opened -- no OCR needed.
 #

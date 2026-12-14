@@ -223,9 +223,7 @@ fn defaults_and_overrides() {
     // 真开关，藏在 config.ini 里不可发现就是文档缺失（floating_metric 之前
     // 就是这种状态，UI 里那个口径切换只有会改文件的人才用得到）。
     assert_eq!(cfg.get("gui", "floating_metric"), "times");
-    // 插件沙箱上限与"停用插件要不要一起备份"也都要在文件里看得见
-    assert_eq!(cfg.get_int("plugins", "memory_limit_mb", 0), 16);
-    assert_eq!(cfg.get_int("plugins", "instruction_limit", 0), 10_000_000);
+    // "停用插件要不要一起备份"这个开关还在（它管的是 data/plugins/state 那一族用户文件）
     assert!(!cfg.get_bool("database", "backup_disabled_plugins", true));
     assert!(cfg.get_bool("device_stats", "enabled", false));
     // 截图期间藏满悬浮窗是默认口径（关掉它才回到旧观感），这一行必须在文件里看得见
@@ -238,7 +236,7 @@ fn defaults_and_overrides() {
 /// 程序运行期间用户手改 config.ini 的那一行，绝不能被下一次落盘盖掉。
 ///
 /// `[scheduler] allow_extra`、`[stats] cpm_window`、`[database] flush_interval`、
-/// `[plugins] *`、`[gui] floating_metric`、`[pomodoro] *` 都还没有界面入口，
+/// `[gui] floating_metric`、`[pomodoro] *` 都还没有界面入口，
 /// 手改文件是唯一写法，而程序是常驻后台的
 /// ⇒ 他永远是在"运行中"改的。旧写法对"文件与内存都有这个键"一律写内存值（启动时
 /// 那份快照），退出前的强制 save 就把那一行还原了，一行日志都没有 ——

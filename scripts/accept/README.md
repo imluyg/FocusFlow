@@ -45,12 +45,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\accept\accept-instal
 | `accept-theme.ps1` | 深色 24 张 + 浅色 24 张逐视图截图（八个视图含看板与剪贴板）/ 设置页「主题」行当场切换 / 行内 `EDIT` 背景色随主题（取主色，浅色 246,249,255、深色 31,40,59） | 11 项 |
 | `accept-ui.ps1` | 不透明档卡片有落影、卡内没被染灰 / 深色不画阴影但有顶部高光 / 空闲药丸悬停变色 / 药丸与页签是手型、空白是箭头 / 下划线宽度跟文字（四字页签 53 px vs 两字 26 px）/ **自绘标题栏**：标题带 `HTCAPTION`、关闭键 `HTCLIENT` 且悬停变红、左边缘 `HTLEFT`、最大化后客户区变大、还原回 1200×860、最小化/恢复 | 25 项 |
 | `accept-board.ps1` | 看板页默认关闭的隐藏布局：夹具 `show_board=false` 时槽 6 打开设置（日志 `点击视图 7`）/ 设置页「看板页」行写回 `show_board=true` 后槽 6 才是设置（第 7 格是「内置页面」） / 再点一次写回 `false` 并回到七格。其余脚本由 `New-AppDir` 钉住显示，按视图下标点击 | 9 项 |
-| `accept-keyboard.ps1` | 键盘焦点框 / Enter 打开设备详情 / Esc 先关弹层、再撤焦点且不藏进托盘 / Ctrl+F 真的叫出并聚焦搜索框 / 停在被截断的插件名上出一格全文提示 / **右键把那一格的全文写进剪贴板** | 9 项 |
+| `accept-keyboard.ps1` | 键盘焦点框 / Enter 打开设备详情 / Esc 先关弹层、再撤焦点且不藏进托盘 / Ctrl+F 真的叫出并聚焦搜索框 / 停在被截断的设备别名上出一格全文提示 / **右键把那一格的全文写进剪贴板** | 9 项 |
 | `accept-collect.ps1` | 点 5 下 → 今日 +5、速度 >0 / 暂停后不再涨、速度归 0 / 继续再 +5 / 退出 flush + 退出备份 / core 日志「数据库已关闭」 | 14 项 |
 | `accept-hotkey.ps1` | 两轮启动：配置里的三条组合按原样注册（日志逐字对）/ 一条写成裸键时程序照样起、日志点名被拒的那条、没被拒的那条照样注册 | 10 项 |
 | `accept-clipboard.ps1` | 两次外部复制进库（`clip_ingest` 日志）/ 剪贴板热键注册且按一次只开一次弹窗 / 弹窗可见、有搜索框 / **下移一格再回车**，关窗并把旧条目写回剪贴板（`clip_enter copied=true`；旧条目与进入前的剪贴板内容不同，避免自我证明）/ **程序自己写的剪贴板不再记一条**（前后 `clip_ingest` 条数相等）/ **本套显式关掉自动粘贴**（全程零条 `clip_autopaste`），回车后焦点回到进入前的窗口 / 弹窗重开并输入 `accept-clipboard older`，两个不连续词命中 1 条（`clip_search qlen=22 n=1`；旧实现要求连续子串）/ **Ctrl+Enter 只复制不关窗**（`Ctrl+Enter copied=true`，弹窗仍可见）/ **Alt+1 选中首行并复制**（`Alt+1 copied=true`，弹窗关闭）/ **鼠标单击只选中**（窗口不关、剪贴板仍是 marker），Enter 才复制所点行；**双击第一行复制并关窗**（剪贴板从 older 变成 marker）/ **PageDown 到底后回车复制最后一行**（先放中性文本，复制结果变成 older）/ **End/Home/PageUp**（各自前置剪贴板值不同：End→older，Home/PageUp→新顶部文本，空操作会让判据红）/ 第 6 页管理页能打开（`clip_page_open`）、多选后批量固定真的写到库里（`clip_page_pin`）/ **外部复制图片入库**（`clip_ingest_image`，原图与缩略图都落盘）/ **外部复制文件入库**（`clip_ingest_files`）/ 文件被删后管理页标出失效（`clip_page_missing_files`）/ 管理页复制图片**真的把图片写回剪贴板**（`clip_page_copy kind=Image` + `ContainsImage`）/ **搜索框即打即筛**（点框后向宿主 EDIT 送 4 个字符，日志 `clip_page_live_filter len=4 hits=0`，不用回车；Esc 清掉筛选）/ `Ctrl+A` 整页勾选（`clip_page_check_all`）/ **点删除不会立刻删**（确认框在，日志里还没有 `clip_page_delete`），回车确认后才真的删；结束时还原原剪贴板 | 48 项 |
 | `accept-clipautopaste.ps1` | 不写 `auto_paste`，验证**默认开**：夹具文本框在前台 → 热键开弹窗 → 回车后内容**真的落进那个文本框**（`clip_autopaste ok=true`），且前台确实回到夹具；弹窗打开后把夹具**最小化**（`SW_SHOWMINNOACTIVE`，不动前台），回车后窗口被还原、内容仍落进文本框；**弹窗里双击一行也会走同一条复制+粘贴路**（清空文本框后双击第一行，内容重新落进去）；主窗在前台时同一手势**拒绝粘回自己**（`ok=false`，文本框仍为空）；本轮之前零失败注入；结束时还原原剪贴板 | 18 项 |
-| `accept-plugclip.ps1` | `PLUGIN_API = 3` 的常驻夹具插件（授权 `clipboard.read` 由脚本按同一套哈希写 grants.json）：外部复制一段文本后，插件 `state.json` 里**真的出现那段文本**且回调只跑一次（`on("clipboard")` 两端都接在生产码上） | 5 项 |
 | `accept-datadir.ps1` | 两轮启动：`[paths]` 里那条待搬运标记由启动早期兑现（data/ 与 backup/ 真到了新根、旧根清空、标记归空、日志点名新根）/ 新根建不出来时数据原地不动、标记留着下次重试 | 13 项 |
 | `accept-snip.ps1` | 用真注入的鼠标跑三条截图手势：拖框后快速版落 PNG / 标注版开窗不落盘、Esc 关掉；**单击选中光标下那个别人的窗口**（夹具是本脚本自己的一个 Form，产品必须排掉自己进程，选错了 PNG 尺寸就对不上）；**覆盖层挂满三分钟自己退**（这一条真等，见坑 7） | 21 项（含一条 180 秒的等待） |
 | `accept-report.ps1` | 两轮启动：缺的那份上周周报由启动补上（文件名 `weekly-<上周一>.md`、有内容）/ 第二次启动看见已有文件就不动（时间戳不变） | 10 项 |
@@ -68,11 +67,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\accept\accept-instal
 > 还有一条同源的坑：新版默认在采集，占着的实例会把脚本注入的点击记进**它自己的库**。
 > 所以 GUI 套件要跑在"这台机器只有一个实例"的前提下 —— 这是产品行为，不是量具的毛病。
 
-> **2026-12-14（P5）之后**：插件运行时、插件页的安装/授权/详情、`focusflow-plugin` 工具都已删掉，
-> `accept-plugins.ps1` / `accept-plugsel.ps1` / `accept-install.ps1` 三份脚本连同本节对应行一并不再维护。
-> 同族里还剩 `accept-plugclip.ps1`（Lua 剪贴板 API，5 项）与 `accept-keyboard.ps1` 里那条
-> 「截断的插件名出全文提示」、`accept-board.ps1` 里「槽 6 变插件」的措辞 —— 这几处验的能力已经不在，
-> 重跑会撞空；要么删、要么改写成内置页面版本，等拍板。
+> **2026-12-14（P5 + P6）之后**：插件运行时、插件页的安装/授权/详情、`focusflow-plugin` 工具都已删掉，
+> 验它们的那四份脚本（`accept-plugins` / `accept-plugsel` / `accept-install` / `accept-plugclip`）连同本节对应行
+> 一并不再维护；`accept-keyboard.ps1` 的截断提示改用**设备别名**那一格，`accept-board.ps1` 的第七格措辞改成
+> 「内置页面」。四个内置页的真窗口验收改由 `accept-smoke` / `accept-ui` 与 `docs/plugin-native-baseline/shots/native-p5-*.png` 承担。
 
 `accept-hotkey.ps1` 断言的也是日志里的 ASCII 片段（`toggle_window = ctrl+alt+7` 这类）：
 注入的键盘到不了低级钩子（下面坑 1），按不出热键，所以它验的是「真正注册的那把 ==

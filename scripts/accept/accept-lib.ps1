@@ -484,7 +484,7 @@ function Read-AppLog([string]$WorkDir) {
 
 # Viewer-tab / settings-row helpers (client coordinates, 100% DPI, 1184x821 client).
 # Slots are counted left to right on screen: 0 board, 1 keys, 2 apps, 3 devices,
-# 4 analytics, 5 clipboard, 6 plugins, 7 settings. Slot == view index only while the board
+# 4 analytics, 5 clipboard, 6 builtin pages (the old plugin tab), 7 settings. Slot == view index only while the board
 # tab is shown, and New-AppDir pins [gui] show_board = true for exactly that reason. A suite
 # that hides the board must click by SLOT (settings = slot 6), not by view index.
 $VIEW_BOARD = 0
@@ -493,6 +493,7 @@ $VIEW_APPS = 2
 $VIEW_DEVICES = 3
 $VIEW_ANALYTICS = 4
 $VIEW_CLIPBOARD = 5
+# The seventh tab: built-in pages (the plugin tab before P5).
 $VIEW_PLUGINS = 6
 $VIEW_SETTINGS = 7
 # Period pills: 16 + 66 + i*60, 48, 54x26 -> centre (109 + i*60, 61)

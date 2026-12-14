@@ -171,10 +171,6 @@ impl Panel for EdgePanel {
         1000
     }
 
-    fn lua_stem(&self) -> Option<&'static str> {
-        Some("edge_history_plugin")
-    }
-
     fn view(&mut self) -> PluginView {
         let snap = EdgeSnapshot::read();
         build_view(&snap, self.hint.as_deref())

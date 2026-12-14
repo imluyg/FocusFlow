@@ -515,14 +515,13 @@ fn closing_clears_transients_but_keeps_the_filters_and_page() {
     assert_eq!(p.draft.category, p.prefs.last_cat);
 }
 
-/// id / 标题 / 自刷节拍 / 迁移期认领 `accounting_plugin`。
+/// id / 标题 / 自刷节拍。
 #[test]
 fn the_panel_declares_its_id_title_and_cadence() {
     let p = AccountingPanel::new();
     assert_eq!(p.id(), "accounting");
     assert_eq!(p.title(), "记账本");
     assert_eq!(p.refresh_ms(), 5000);
-    assert_eq!(p.lua_stem(), Some("accounting_plugin"));
 }
 
 #[test]

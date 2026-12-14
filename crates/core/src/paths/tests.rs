@@ -241,20 +241,9 @@ fn builtin_plugins_follow_the_app_dir_while_user_plugins_follow_the_data_dir() {
         "用户插件必须在 data/ 里面，否则「更改数据文件夹」扫不到它"
     );
     assert_eq!(plugins_dir(), app.path().join("plugins"));
-    // 「扫哪几处」只在这一处说：管理器取清单、插件页那一行「目录」都读它
-    assert_eq!(
-        plugin_scan_dirs(false),
-        vec![plugins_builtin_dir(), plugins_user_dir()],
-        "新布局扫两处，且内置在前（同名的以随包那份为准）"
-    );
-    assert_eq!(
-        plugin_scan_dirs(true),
-        vec![plugins_dir()],
-        "回滚开关打开时只扫旧目录、忽略数据目录"
-    );
     assert!(
         !plugins_dir().exists(),
-        "旧目录不再被顺手建出来：它只在回滚分支里被创建（见 manager.rs 的 discover_with_source）"
+        "旧目录不再被顺手建出来：P5 之后没有任何代码扫它，只作为历史路径留在文档里"
     );
     assert!(
         !plugins_builtin_dir().exists(),

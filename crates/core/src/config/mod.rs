@@ -66,19 +66,6 @@ pub fn default_config() -> HashMap<String, HashMap<String, String>> {
             ("data_migrate_from", ""),
         ],
     );
-    // 插件沙箱的两个上限（manager.rs 读；超限的插件会被标记为不可用）
-    s(
-        "plugins",
-        &[
-            ("memory_limit_mb", "16"),
-            ("instruction_limit", "10000000"),
-            // 回滚开关（读者：`plugins::manager` 的目录选择）。默认**关**：
-            // true = 只扫旧的 `app_dir/plugins/` 平铺目录、忽略 `data/plugins/`，
-            // 行为退回目录分离之前那一版，用于线上出问题时让用户先跑起来。
-            // 开关只保留一个版本；开着时迁移照旧不删旧目录，所以关掉之后副本还在。
-            ("legacy_layout", "false"),
-        ],
-    );
     // 设备维度采集的总开关（device_stats.rs 读它；关掉只停采集，历史不动）
     s("device_stats", &[("enabled", "true")]);
     s(
@@ -263,7 +250,7 @@ const DEPRECATED_CONFIG: &[(&str, &[&str])] = &[
     ),
     ("floating", &["opacity"]),
     ("tray", &["tooltip_interval"]),
-    // 番茄钟真正的开关是 `[plugins] disabled`（整节插件停用），这个键从来没被读过
+    // 番茄钟的开关现在只有设置页与托盘那两处；这个键从来没被读过
     ("pomodoro", &["enabled"]),
     ("database", &["batch_size"]),
     // 贴图那两套绘制器的同族一行：旧前端"一张图一个浏览器页面"随前端删了，原生端只有一套。
@@ -364,9 +351,9 @@ pub(crate) fn parse_ini(text: &str) -> HashMap<String, HashMap<String, String>> 
 /// 前九个与 Python 版一致（便于阅读与 diff），其余是后来加的节。**清单必须盖住
 /// `default_config()` 的每一节**：清单外的节在整份重建那条路上过去连名字兜底都没有，
 /// 直接按 `HashMap` 迭代序排 ⇒ 实测同一份默认配置，重建路给
-/// `app_stats, plugins, device_stats`、逐行重写路给 `app_stats, device_stats, plugins`，
+/// `app_stats, device_stats`、逐行重写路给 `device_stats, app_stats`，
 /// 每跑一次进程都可能换个样子。现在两边都是"清单位置 → 同名兜底"。
-const SECTION_ORDER: [&str; 16] = [
+const SECTION_ORDER: [&str; 15] = [
     "database",
     "stats",
     "paths",
@@ -382,7 +369,6 @@ const SECTION_ORDER: [&str; 16] = [
     "rest",
     "app_stats",
     "device_stats",
-    "plugins",
 ];
 
 /// 逐行重写：**只替换自己认识的键行**，其余一律逐字保留。
@@ -843,7 +829,7 @@ impl FocusFlowConfig {
         // 本次运行全程跑默认值，接着下一笔成功的 save（退出前强制落盘、改数据目录、
         // 任意 `set()` 唤醒的去抖保存）就拿这份默认快照逐行重写**真实**的 config.ini：
         // `data_home` 被写空（下次启动数据根回到程序目录，真历史静默失联）、
-        // `[app_stats] exclude` 那道隐私保险丝失效、`[plugins] disabled` 复原。
+        // `[app_stats] exclude` 那道隐私保险丝失效。
         // 读成功而写失败在 Windows 上是常态：另一个实例握着文件、记事本开着它、
         // 杀软首扫 —— 所以这条链随时走得通，不是假想形状。
         //
@@ -995,8 +981,8 @@ impl FocusFlowConfig {
     /// 把文件里「不是本进程改的、却与内存不同」的值采纳进内存与快照，返回项名清单。
     ///
     /// 这一步防的是**静默销毁用户手写的那一行**：`[scheduler] allow_extra`、
-    /// `[stats] cpm_window`、`[database] flush_interval`、`[plugins] memory_limit_mb` /
-    /// `instruction_limit`、`[gui] floating_metric`、`[pomodoro] *` 这些键仍然没有界面入口，
+    /// `[stats] cpm_window`、`[database] flush_interval`、`[gui] floating_metric`、
+    /// `[pomodoro] *` 这些键仍然没有界面入口，
     /// 手改 config.ini 是唯一的写法，而程序常驻后台 ⇒ 用户永远是在"程序运行中"改的。
     /// （`[app_stats] exclude`、`[device_stats] enabled` 从前也在这份名单里，现在「设置 →
     /// 高级」那一页能改了；`[rest]` 的老五格也按 `DEPRECATED_CONFIG` 在 load 时清掉，

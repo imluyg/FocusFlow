@@ -534,17 +534,10 @@ fn the_duration_drafts_are_echoed_into_the_inputs() {
 }
 
 /// 面板本体：id / 标题 / 自刷节拍与插件的 `PLUGIN_REFRESH_MS` 一致。
-/// 迁移期的认领表：清单里那一行的 stem 要能找回原生页面（否则点进去还是开 Lua 那一份）。
+/// 注册表：四个内置页都在，按 id/标题找得回。
 #[test]
-fn the_registry_maps_lua_stems_to_native_pages() {
+fn the_registry_lists_the_four_builtin_pages() {
     let reg = Registry::builtin();
-    assert_eq!(reg.id_for_lua_stem("pomodoro_plugin"), Some("pomodoro"));
-    assert_eq!(
-        reg.id_for_lua_stem("edge_history_plugin"),
-        Some("edge_history")
-    );
-    assert_eq!(reg.id_for_lua_stem("scheduler_plugin"), Some("scheduler"));
-    assert_eq!(reg.id_for_lua_stem("accounting_plugin"), Some("accounting"));
     assert!(reg.has("pomodoro"));
     assert!(!reg.has("nope"));
     assert_eq!(reg.refresh_ms("edge_history"), Some(1000));
@@ -796,12 +789,11 @@ fn the_action_hints_keep_their_branches() {
     assert_eq!(del_fail_hint(4, ""), "删除失败：任务 #4 不存在");
 }
 
-/// 面板本体：id / 标题 / 自刷节拍 / 迁移期认领的那份 .lua。
+/// 面板本体：id / 标题 / 自刷节拍。
 #[test]
 fn the_scheduler_panel_declares_its_id_title_and_cadence() {
     let panel = SchedulerPanel::new();
     assert_eq!(panel.id(), "scheduler");
     assert_eq!(panel.title(), "定时任务");
     assert_eq!(panel.refresh_ms(), 1000);
-    assert_eq!(panel.lua_stem(), Some("scheduler_plugin"));
 }

@@ -392,10 +392,6 @@ impl Panel for SchedulerPanel {
         1000
     }
 
-    fn lua_stem(&self) -> Option<&'static str> {
-        Some("scheduler_plugin")
-    }
-
     fn view(&mut self) -> PluginView {
         self.ensure_owner();
         let snap = SchedSnapshot::read();

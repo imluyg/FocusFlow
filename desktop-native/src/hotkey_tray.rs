@@ -828,13 +828,12 @@ pub(crate) fn run_plugin_sel_test(hwnd: HWND) {
     let Some(app) = (unsafe { app_ptr(hwnd) }) else {
         return;
     };
-    // 规格里给的是页面 id / 迁移期的 .lua stem / 标题，三种都认。
-    let id = app.panels.id_for_lua_stem(&plugin).or_else(|| {
-        app.panel_entries
-            .iter()
-            .find(|e| e.id == plugin || e.title == plugin)
-            .map(|e| e.id)
-    });
+    // 规格里给页面 id 或标题，两种都认。
+    let id = app
+        .panel_entries
+        .iter()
+        .find(|e| e.id == plugin || e.title == plugin)
+        .map(|e| e.id);
     let Some(id) = id else {
         tracing_note(&format!("sel-test no-page {plugin}"));
         return;

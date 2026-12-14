@@ -39,14 +39,6 @@ pub trait Panel {
     fn action(&mut self, id: &str);
     /// 输入框回写（等价于插件的 `set_field`）。默认什么都不做。
     fn set_field(&mut self, _field: &str, _value: &str) {}
-
-    /// 迁移期：这一页顶掉的是哪一份内置插件的文件 stem（`pomodoro_plugin` 这种）。
-    ///
-    /// 两个用处：清单里把被顶掉的那一行藏起来（否则同一页出现两次），以及「点的是清单那一行、
-    /// 开的是原生页面」这一步要认得出是同一个东西。P5 删掉插件系统后这一问自然消失。
-    fn lua_stem(&self) -> Option<&'static str> {
-        None
-    }
 }
 
 /// 注册表里一格的全部信息（清单要画它、点击要开它、隐藏 .lua 那一行要认 stem）。
@@ -54,8 +46,6 @@ pub trait Panel {
 pub struct PanelEntry {
     pub id: &'static str,
     pub title: &'static str,
-    /// 迁移期：这一页顶掉的那份内置插件 stem（P5 之后恒为 None）。
-    pub lua_stem: Option<&'static str>,
 }
 
 /// 内置页面注册表：启动时建一份，渲染与动作按 `id` 找回去。
@@ -90,7 +80,6 @@ impl Registry {
             .map(|p| PanelEntry {
                 id: p.id(),
                 title: p.title(),
-                lua_stem: p.lua_stem(),
             })
             .collect()
     }
@@ -114,14 +103,6 @@ impl Registry {
     /// 这个 id 注册过没有（渲染与动作分发都先问这一句）。
     pub fn has(&self, id: &str) -> bool {
         self.panels.iter().any(|p| p.id() == id)
-    }
-
-    /// 按「被顶掉的内置插件 stem」找页面：清单里点一行时用它认领。
-    pub fn id_for_lua_stem(&self, stem: &str) -> Option<&'static str> {
-        self.panels
-            .iter()
-            .find(|p| p.lua_stem() == Some(stem))
-            .map(|p| p.id())
     }
 
     /// 已注册页面的 (id, 标题)：页面选择区按这个顺序排。
