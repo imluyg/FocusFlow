@@ -12,7 +12,6 @@ clipboard/max_text_bytes
 clipboard/max_total_mb
 clipboard/retention_days
 database/auto_vacuum_days
-database/backup_disabled_plugins
 database/backup_on_exit
 database/flush_interval
 database/max_backups

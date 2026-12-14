@@ -332,6 +332,10 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
             p.stats_open = true;
             p.budget_open = false;
             p.tpl_open = false;
+            // 旧 Lua 的 `open_stats` 还清这两格：不清 `pl_open` 的话统计页被盈亏盖住，
+            // 不清 `manage_open` 的话关掉统计之后主列表还停在分类管理上。
+            p.pl_open = false;
+            p.manage_open = false;
             p.stat_month = this_month();
         }
         "close_stats" => p.stats_open = false,

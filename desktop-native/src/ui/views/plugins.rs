@@ -28,6 +28,8 @@ pub(crate) fn draw_plugins(
     w: f32,
     h: f32,
     pages: &[focusflow_core::panels::PanelEntry],
+    // 指针压着的那一行（`Ctl::PluginPage` 的行号）；画与命中读同一个数。
+    hover: Option<usize>,
 ) {
     let card = content_card(w, h, content_top(V_PLUGINS));
     p.card(card, R_CARD);
@@ -56,6 +58,11 @@ pub(crate) fn draw_plugins(
     for (i, entry) in pages.iter().enumerate() {
         let r = builtin_page_rect(w, top, i);
         p.round(r, R_CONTROL, &p.br.header, Some(&p.br.border));
+        if hover == Some(i) {
+            // 悬停与表格行带同一档（主色淡底 + 主色描边）：行矩形就是 `builtin_page_rect`
+            // 那一格 —— 画、命中、点击三处读的是同一个函数。
+            p.round(r, R_CONTROL, &p.br.accent_soft, Some(&p.br.accent));
+        }
         p.text(
             entry.title,
             rect(r.left + 12.0, r.top + 11.0, r.right - r.left - 96.0, 20.0),

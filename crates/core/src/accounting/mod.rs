@@ -499,6 +499,36 @@ fn normalize_category_type(raw: &str) -> Option<String> {
     CATEGORY_TYPES.contains(&t).then(|| t.to_string())
 }
 
+/// 添加分类的「带原因」版本：`(id, 原因)`，成功时原因为空串。
+///
+/// 与旧宿主 `accounting_category_add` 的返回形状一致（旧 Lua 是 `local ok, msg = ...`），
+/// 四档原因也逐字照抄：空名 / 已存在 / 库打不开或写入失败 / 查重这一步读不出来。
+/// 为什么另开一个而不是往 [`add_category`] 里塞字符串：后者还有导入、迁移、用例这些调用方，
+/// 它们只关心 id。
+pub fn add_category_outcome(name: &str, ctype: &str, subs: &[String]) -> (i64, String) {
+    let id = add_category(name, ctype, subs);
+    if id >= 0 {
+        return (id, String::new());
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return (id, "分类名不能是空的（也别只打空格）".to_string());
+    }
+    // 这一问只是给「为什么没写进去」挑个说法，本身不改变结果：读不出来的时候两种说法
+    // 都不许说 —— 既不能说「已经存在」（那是假的，会让人去改类型），也不能把原因全推给
+    // 「写入失败」而不交代这一轮连查重都没做成。
+    match category_type(trimmed) {
+        CategoryType::Value(_) => (
+            id,
+            format!("分类 [{trimmed}] 已经存在，要改类型请用「修改分类」"),
+        ),
+        CategoryType::Absent => (id, "记账库没打开或写入失败（详见日志）".to_string()),
+        CategoryType::Unreadable(why) => {
+            (id, format!("写入失败，而这一轮说不出它是否已存在：{why}"))
+        }
+    }
+}
+
 /// 添加分类。
 pub fn add_category(name: &str, ctype: &str, subs: &[String]) -> i64 {
     // trim + 拒空。空名以前真能建出来（`categories` 只有 NOT NULL + UNIQUE），
@@ -1328,22 +1358,34 @@ fn subs_in_records(conn: &Connection, category: &str) -> rusqlite::Result<Vec<St
 }
 
 /// 把"人手写出来的日期"规范成 `YYYY-MM-DD`：`2026-9-1`、`2026/09/01`、`2026.9.1`、
-/// `20260901` 都收到同一个值；根本不是日期就返回 `None`。
+/// `2026 9 1`、`2026年9月1`、`2026--09--01`、`20260901` 都收到同一个值；
+/// 根本不是日期就返回 `None`。
 ///
 /// 为什么要有它：`expenses.purchase_date` 存的是补零形态，而日期筛选是**字符串比较**
 /// （`purchase_date >= ?`）。少一个零就漏：`"2026-9-1" > "2026-09-05"` 在字节序里成立
 /// （`'9' > '0'`），于是"从 2026-9-1 起"恰好把整个九月上旬筛掉，而且一句错都不报。
 /// 同一个弹窗里的日期控件给的却是补零形态（`kind="date"`）—— 同一个列两套口径。
+///
+/// 分隔符的口径照旧 Lua 的 `^(%d+)%D+(%d+)%D+(%d+)$`（R-13）：用户手写 `2026 9 1`、
+/// `2026年9月1`、`2026--09--01` 都该认；首尾必须是数字（`-2026-9-1`、`2026-9-1x` 不认，
+/// 与那条锚定到两端的 Lua 正则同口径）。日历校验仍由 `from_ymd_opt` 把。
 pub fn normalize_date_filter(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = s.split(['-', '/', '.']).collect();
+    // 先把连续数字切成一段一段，中间的任意非数字都当分隔符。
+    if !s.starts_with(|c: char| c.is_ascii_digit()) || !s.ends_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let parts: Vec<&str> = s
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .collect();
     let (ys, ms, ds) = match parts.len() {
         3 => (parts[0], parts[1], parts[2]),
-        // 紧凑写法 20260901：八位数字
-        1 if parts[0].len() == 8 && parts[0].bytes().all(|b| b.is_ascii_digit()) => {
+        // 紧凑写法 20260901：八位数字（旧 Lua 不认，但仓里一直认，丢掉就是行为回退）
+        1 if parts[0].len() == 8 => {
             let p = parts[0];
             (p.get(..4)?, p.get(4..6)?, p.get(6..8)?)
         }
@@ -1599,7 +1641,14 @@ fn build_filters(q: &PageQuery) -> Filters {
         conds.push("subcategory=?".to_string());
         params.push(rusqlite::types::Value::Text(s.to_string()));
     }
-    if let Some(k) = q.keyword.as_deref().filter(|k| !k.is_empty()) {
+    // 关键词同样 trim（面板已经做了一遍，这里是给别的调用方的防御：旧宿主所有文本
+    // 筛选字段都 trim，`build_filters` 若原样用 `"   "` 就会按空格去 LIKE）。
+    if let Some(k) = q
+        .keyword
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
         // 转义 LIKE 通配符，用户输入按字面匹配
         let escaped = k
             .replace('\\', "\\\\")

@@ -7,8 +7,7 @@
 //! 为什么放 core 而不是 desktop：这些页面全是「读库 + 拼字符串」，放这里能直接跑单测
 //! （与 `accounting::tests`、`scheduler` 同一套），比起一个窗口快一个量级。
 //!
-//! 与插件系统的关系：迁移期两边并存 —— 还没迁的页面仍由 Lua 插件出图，迁完的页面从这里出图；
-//! 宿主那层 Lua 运行时在 P5 拆除。
+//! 与插件系统的关系：P5 之后 Lua 运行时已删除，四个页面全部由这里出图；`data/plugins` 只保留不读取。
 
 use crate::ui_model::PluginView;
 
@@ -50,7 +49,7 @@ pub struct PanelEntry {
 
 /// 内置页面注册表：启动时建一份，渲染与动作按 `id` 找回去。
 ///
-/// 顺序就是页面选择区的顺序；迁移期只有已经原生的页面在这里，其余页面仍走 Lua 插件。
+/// 顺序就是页面选择区的顺序（内置四页：番茄钟、定时任务、记账本、Edge 历史记录）。
 pub struct Registry {
     panels: Vec<Box<dyn Panel>>,
 }

@@ -327,13 +327,18 @@ fn m_add_cat(p: &mut AccountingPanel) {
         p.result_text = "分类名不能是空的（也别只打空格）".to_string();
         return;
     }
-    let new_id = accounting::add_category(&p.m_name, &p.m_type, &[]);
+    // 用「带原因」那一版：只回 id 的 `add_category` 让这一句永远停在
+    // 「添加分类失败：」四个字上，而旧 Lua 把宿主交回的原因拼在后面
+    // （空名 / 已经存在 / 库打不开 / 查重读不出来各是一句话）。
+    let (new_id, why) = accounting::add_category_outcome(&p.m_name, &p.m_type, &[]);
     if new_id > 0 {
         p.result_text = format!("分类 [{}] 已添加", p.m_name);
         p.m_cat = p.m_name.clone();
         p.m_name.clear();
-    } else {
+    } else if why.is_empty() {
         p.result_text = "添加分类失败：".to_string();
+    } else {
+        p.result_text = format!("添加分类失败：{why}");
     }
 }
 

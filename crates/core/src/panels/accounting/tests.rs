@@ -515,6 +515,249 @@ fn closing_clears_transients_but_keeps_the_filters_and_page() {
     assert_eq!(p.draft.category, p.prefs.last_cat);
 }
 
+// ===== R-06 子页返回链（清态集合照 697834a 的 Lua） =====
+
+/// 统计 → 盈亏表 → ← 返回统计：要落回统计子页，不是主列表。
+///
+/// 旧 Lua 的 `cat_profit` 刻意**不**清 `stats_open`，于是 `pl_close` 有"从哪儿来"可回；
+/// 原生化时多写了一句 `stats_open = false`，返回链就断在主列表上了。
+#[test]
+fn closing_profit_returns_to_stats() {
+    let (_lock, _tmp) = setup("acc_r06_profit_back");
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    assert!(p.view().title.starts_with("统计"));
+    p.action("cat_profit");
+    assert_eq!(p.view().title, "盈亏表");
+    p.action("pl_close");
+    let title = p.view().title;
+    assert!(
+        title.starts_with("统计"),
+        "关掉盈亏要落回统计子页，实际落到: {title}"
+    );
+}
+
+/// 分类管理里点「统计」：管理态必须清掉，关掉统计回主列表而不是分类管理。
+#[test]
+fn opening_stats_from_manage_clears_manage() {
+    let (_lock, _tmp) = setup("acc_r06_manage_stats");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    assert_eq!(p.view().title, "分类管理");
+    p.action("open_stats");
+    assert!(p.view().title.starts_with("统计"));
+    p.action("close_stats");
+    assert_eq!(p.view().title, "记账本", "关掉统计不该落回分类管理");
+}
+
+/// 统计里点「预算」：统计态要清掉，关掉预算回主列表。
+#[test]
+fn opening_budget_from_stats_returns_to_main() {
+    let (_lock, _tmp) = setup("acc_r06_budget_back");
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    p.action("open_budget");
+    assert_eq!(p.view().title, "预算");
+    p.action("close_budget");
+    assert_eq!(p.view().title, "记账本", "关掉预算不该落回统计");
+}
+
+/// 分类管理里点「模板」：管理态清掉，关掉模板回主列表。
+#[test]
+fn opening_tpl_from_manage_clears_manage() {
+    let (_lock, _tmp) = setup("acc_r06_tpl_back");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.action("open_tpl");
+    assert_eq!(p.view().title, "模板");
+    p.action("close_tpl");
+    assert_eq!(p.view().title, "记账本", "关掉模板不该落回分类管理");
+}
+
+// ===== R-13 日期解析三条入口 =====
+
+/// 自由分隔的日期在筛选、盈亏范围、快速记账 `@日期` 三条入口上都要认（同一把尺子）。
+#[test]
+fn free_separator_dates_work_on_all_three_entries() {
+    let (_lock, _tmp) = setup("acc_r13_entries");
+    accounting::add_expense_outcome(
+        "支出",
+        "午饭",
+        None,
+        "2026-09-01",
+        25.0,
+        Some("食品饮料"),
+        Some("午餐"),
+        None,
+    )
+    .expect("插一条 9 月 1 日的账");
+    let mut p = AccountingPanel::new();
+    p.view();
+
+    // ① 筛选：起止都用自由分隔，要落在同一天
+    p.set_field("f_from", "2026年9月1");
+    p.set_field("f_to", "2026 9 1");
+    let (_, rows) = table(&p.view());
+    assert_eq!(rows.len(), 1, "筛选入口没认自由分隔: {rows:?}");
+    p.action("range_all");
+
+    // ② 盈亏表范围：认不出来时那一行会明说「没认出来」
+    p.action("open_stats");
+    p.action("cat_profit");
+    p.set_field("pl_from", "2026 9 1");
+    p.set_field("pl_to", "2026--09--30");
+    let all = labels(&p.view()).join("\n");
+    assert!(!all.contains("没认出来"), "盈亏范围入口没认自由分隔: {all}");
+
+    // ③ 快速记账的 @日期：同一个解析器，token 里没有空格时直接吃
+    let rec =
+        parse_quick("25 午饭 食品饮料/午餐 @2026年9月2").expect("快速记账要认自由分隔的 @日期");
+    assert_eq!(rec.date, "2026-09-02");
+    let rec = parse_quick("25 午饭 @2026--09--03").expect("双横线也要认");
+    assert_eq!(rec.date, "2026-09-03");
+}
+
+// ===== R-07 结果弹窗标题复位 =====
+
+/// 关掉结果弹窗时标题一起复位：下一张（距今多久）不许顶着「月度汇总 2026-12」。
+#[test]
+fn clear_result_resets_the_title() {
+    let (_lock, _tmp) = setup("acc_r07_title");
+    add("午饭", "支出", 12.5);
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    p.action("monthly_detail");
+    assert!(
+        p.result_title.starts_with("月度汇总"),
+        "月度汇总该有自己的标题: {}",
+        p.result_title
+    );
+
+    p.action("clear_result");
+    assert_eq!(p.result_title, "统计结果", "关闭时标题要一并复位");
+
+    p.action("days_1");
+    let v = p.view();
+    let (title, _, content, open) = modal_parts(modal(&v, "result_modal"));
+    assert!(open);
+    assert!(
+        title == "统计结果",
+        "下一张弹窗的标题要复位成默认值，实际 {title}（正文 {content}）"
+    );
+}
+
+// ===== R-08 关键词 trim =====
+
+/// 旧宿主对筛选表里所有文本都 trim：` 午饭 ` 命中「午饭」，纯空白等于没筛。
+#[test]
+fn keyword_is_trimmed_like_the_old_host() {
+    let (_lock, _tmp) = setup("acc_r08_kw");
+    add("午饭", "支出", 12.5);
+    add("打车", "支出", 8.0);
+    let mut p = AccountingPanel::new();
+    p.view();
+
+    p.set_field("f_kw", " 午饭 ");
+    let (_, rows) = table(&p.view());
+    assert_eq!(rows.len(), 1, "带空格的关键词要按「午饭」匹配: {rows:?}");
+    assert!(rows[0].iter().any(|c| c == "午饭"), "{rows:?}");
+
+    p.set_field("f_kw", "   ");
+    let (_, rows) = table(&p.view());
+    assert_eq!(
+        rows.len(),
+        2,
+        "纯空白 = 没筛，不是「按空格 LIKE」: {rows:?}"
+    );
+}
+
+// ===== R-09 无分类保存保留上次分类 =====
+
+/// 保存一条「（无）」的记录不该清掉记住的上次分类/子分类（旧 Lua 只在非空时更新）。
+#[test]
+fn saving_without_category_keeps_the_last_category() {
+    let (_lock, _tmp) = setup("acc_r09_keep_cat");
+    let prefs = Prefs {
+        last_cat: "食品饮料".to_string(),
+        last_sub: "午餐".to_string(),
+        ..Prefs::default()
+    };
+    prefs.save().expect("写偏好");
+
+    let mut p = AccountingPanel::new();
+    p.view();
+    assert_eq!(p.draft.category, "食品饮料", "第一帧该把上次那一套摆出来");
+    assert_eq!(p.draft.subcategory, "午餐");
+
+    p.set_field("d_item", "打车");
+    p.set_field("d_amount", "8");
+    p.set_field("d_category", "");
+    p.action("add_record");
+    assert!(p.list_msg.starts_with("已保存"), "{}", p.list_msg);
+
+    let after = crate::accounting::prefs::load();
+    assert_eq!(
+        after.last_cat, "食品饮料",
+        "无分类保存不该把记住的上次分类清空"
+    );
+    assert_eq!(after.last_sub, "午餐");
+
+    // 反向腿：真带分类时照旧更新（别把这半也一起冻住）
+    p.set_field("d_item", "地铁");
+    p.set_field("d_amount", "3");
+    p.set_field("d_category", "交通出行");
+    p.set_field("d_subcategory", "地铁");
+    p.action("add_record");
+    let after = crate::accounting::prefs::load();
+    assert_eq!(after.last_cat, "交通出行");
+    assert_eq!(after.last_sub, "地铁");
+}
+
+// ===== R-10 添加分类失败要说原因 =====
+
+/// 重名分类：原因要指到「已经存在，要改类型请用『修改分类』」，不是光秃秃一句失败。
+#[test]
+fn adding_a_duplicate_category_says_why() {
+    let (_lock, _tmp) = setup("acc_r10_dup");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.set_field("m_name", "食品饮料");
+    p.action("m_add_cat");
+    assert!(
+        p.result_text.starts_with("添加分类失败："),
+        "{}",
+        p.result_text
+    );
+    assert!(
+        p.result_text.contains("已经存在") && p.result_text.contains("修改分类"),
+        "原因要能指导下一步: {}",
+        p.result_text
+    );
+}
+
+/// 库打不开 / 查重读不出来：既要保留「添加分类失败：」，也要交代这一轮说不出是否已存在。
+#[test]
+fn adding_a_category_with_unreadable_db_says_why() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_r10_broken");
+    // 库的落点被目录占住 ⇒ 打不开；此时查重也答不上来。
+    std::fs::create_dir_all(accounting::db_path()).expect("把库落点占成目录");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.set_field("m_name", "新分类");
+    p.action("m_add_cat");
+    assert!(
+        p.result_text.starts_with("添加分类失败："),
+        "{}",
+        p.result_text
+    );
+    assert!(
+        p.result_text.contains("说不出它是否已存在"),
+        "读不出来时两种说法都不许说，要交代这一轮没做成查重: {}",
+        p.result_text
+    );
+}
+
 /// id / 标题 / 自刷节拍。
 #[test]
 fn the_panel_declares_its_id_title_and_cadence() {
@@ -1458,6 +1701,39 @@ fn setting_a_category_budget_needs_a_row_and_a_positive_number() {
     assert!(p.prefs.budget.cats.is_empty());
     p.action("bud_clear");
     assert_eq!(p.bud_msg, "分类 [食品饮料] 本来就没有预算");
+}
+
+/// R-02 的页面出口：偏好读不动时，「存预算」必须说出来，而且一个字节都不许写回去。
+///
+/// 写屏障本身在 `accounting::prefs` 那一侧有专项用例；这条钉的是页面不会把 Err 吞掉、
+/// 也不会在屏障拦下之后还报「已存」。坏文件在这里是「用户上一次编辑把它弄坏了」的形状。
+#[test]
+fn a_corrupt_prefs_file_blocks_saving_the_budget_from_the_page() {
+    let (_lock, _tmp) = setup("acc_prefs_barrier_page");
+    let path = crate::accounting::prefs::path();
+    std::fs::write(&path, "{oops").unwrap();
+
+    let mut p = AccountingPanel::new();
+    // 第一帧读偏好（Lua 的 ensure_defaults）：坏文件在这一步被记成写阻塞。
+    p.view();
+    p.action("open_budget");
+    p.set_field("bud_total", "3000");
+    p.action("bud_save_total");
+    assert!(
+        p.bud_msg.starts_with("预算没存下来："),
+        "存不进去要说出来，而不是报「已存」：{}",
+        p.bud_msg
+    );
+    assert!(
+        p.bud_msg.contains("没有写盘"),
+        "原因要指到「没有写盘」，别只剩一句存不进去：{}",
+        p.bud_msg
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{oops",
+        "坏文件不许被这一笔预算覆盖掉"
+    );
 }
 
 /// 库读不动时「本月已用」这一列必须写「读不出来」，不许当成 0。

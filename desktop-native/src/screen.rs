@@ -450,7 +450,18 @@ pub(crate) fn draw_screen(
             Some((name, view)) => {
                 draw_plugin_view(p, w, h, name, view, pv_scroll, plugin_sel, vs, tip);
             }
-            None => draw_plugins(p, w, h, panel_entries),
+            // 悬停行只认「指针确实压着清单」这一种：`vs.hover` 是共享的那一格，
+            // 从别的页切到这一页时它可能还留着上一处的行号。
+            None => draw_plugins(
+                p,
+                w,
+                h,
+                panel_entries,
+                match vs.ctl {
+                    Some(Ctl::PluginPage(i)) => Some(i as usize),
+                    _ => None,
+                },
+            ),
         },
         V_SETTINGS => draw_settings(p, w, h, snap, vs, status, busy, filter),
         V_CLIPBOARD => draw_clipboard_page(p, w, h, clip, vs),

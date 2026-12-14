@@ -13,18 +13,26 @@ fn esc_and_the_back_button_share_one_plugin_view_cleanup() {
         .flat_map(|l| l.chars())
         .filter(|c| !c.is_whitespace())
         .collect();
+    // 三个关页面入口（返回 + Esc + 视图取不出来）都收敛到 `close_panel_view`：定义 1 处 + 调用 3 处。
+    // 再留一行验收日志（`<id> reason=back|esc|missing_view`），真窗口验收脚本读它。
     assert_eq!(
-        flat.matches("plugin_open=None;").count(),
-        3,
-        "关页面的入口数目变了：返回 + Esc + 视图取不出来时点击（三处都既置 None 又清状态）"
+        flat.matches("close_panel_view(").count(),
+        4,
+        "关页面的入口数目变了：返回 + Esc + 视图取不出来时点击，三处都该走同一份清理"
     );
-    // 4 = 上面那 3 个关页面的入口 + 打开某一页那一处（进入时同样要先清上一次的
-    // 滚动/下拉/弹窗/选中，否则新页面会带着上一页的滚动位进来）。
+    // 3 = 打开某一页那一处（进入时先清上一次的滚动/下拉/弹窗/选中） + `close_panel_view` 的两支
+    // （有页可关的那一支；以及本来就没开页、仍要清掉陈旧视图状态的那一支）。
     assert_eq!(
         flat.matches("reset_plugin_view_state()").count(),
-        4,
+        3,
         "清理要么被手抄成几份、要么少了一处：实得 {}",
         flat.matches("reset_plugin_view_state()").count()
+    );
+    // 谁再手写 `plugin_open = None` 就是绕开了那份清理（「只置空、不清状态」就是这一族的原病）。
+    assert_eq!(
+        flat.matches("plugin_open=None;").count(),
+        0,
+        "有入口绕开了 `close_panel_view`，自己把 plugin_open 置空了"
     );
     assert_eq!(
         flat.matches("app.pv_scroll=0;app.pv_select=None;app.pv_modal=None;")

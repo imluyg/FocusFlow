@@ -223,6 +223,9 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
         "open_tpl" => {
             p.tpl_open = true;
             p.budget_open = false;
+            // 旧 Lua 的 `open_tpl` 清统计与分类管理（模板页从主列表进，但管理态会残留）。
+            p.stats_open = false;
+            p.manage_open = false;
             p.tpl_msg.clear();
             p.tpl_sel.clear();
         }

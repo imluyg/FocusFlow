@@ -3,6 +3,15 @@
 //! P5 拆掉插件运行时之后，这里只剩两件事：内置页面的视图与动作，以及剪贴板的采集入附属库。
 use crate::*;
 
+/// 页面自刷的判据：`ms == 0` 表示「不按时间自刷」，不是「每 0 毫秒到期」。
+///
+/// 旧 `Cadence::due` 就是这一句（`0 => false`）。原生化时写成 `elapsed >= ms`，
+/// 于是将来任何一页把 `refresh_ms()` 填 0，就会每一拍（100ms）重算一次 —— 症状是
+/// 库查询翻十倍而屏上的数一格没变。抽成自由函数只为让桌面端用例能直接钉它。
+pub(crate) fn panel_refresh_due(ms: u32, elapsed_ms: u64) -> bool {
+    ms > 0 && elapsed_ms >= u64::from(ms)
+}
+
 impl App {
     /// 收监听线程交来的复制件，入附属库。写库留在 UI 线程（单写者）。
     ///
@@ -106,6 +115,21 @@ impl App {
         }
     }
 
+    /// 关掉当前打开的内置页面（返回钮 / Esc / 取不出视图时）。
+    ///
+    /// 三个入口原先各自手写 `plugin_open = None; reset_plugin_view_state();`：收敛成一条，
+    /// 并且留一行验收日志（`关闭内置页面：<id> reason=back|esc|missing_view`）—— 真窗口
+    /// 验收脚本读 `<id> reason=` 就能断言"返回 / Esc 真的回到了清单"，不用靠截图猜。
+    /// 页面自己收尾（清提示与草稿）仍由定时那一拍给「上一页」发 `PANEL_CLOSED`，与换页同一条路。
+    pub(crate) fn close_panel_view(&mut self, why: &str) {
+        let Some(id) = self.plugin_open.take() else {
+            self.reset_plugin_view_state();
+            return;
+        };
+        self.reset_plugin_view_state();
+        tracing_note(&format!("关闭内置页面：{id} reason={why}"));
+    }
+
     /// 打开一个内置页面：出这一帧的视图，再把"开着哪一页"记成页面 id。
     pub(crate) fn open_panel_view(&mut self, hwnd: HWND, id: &'static str) {
         self.reset_plugin_view_state();
@@ -148,7 +172,7 @@ impl App {
         let Some(ms) = self.panels.refresh_ms(id) else {
             return false;
         };
-        self.panel_refreshed_at.elapsed().as_millis() as u64 >= u64::from(ms)
+        panel_refresh_due(ms, self.panel_refreshed_at.elapsed().as_millis() as u64)
     }
 
     /// 插件视图里的输入框：把行内 EDIT 摆到那一格上，回车后走 `set_field`。

@@ -278,14 +278,6 @@ const SETTINGS: &[(&str, &str, u8, &str, &str, &str)] = &[
         "运行中每隔几小时备份一次；0 = 关闭",
     ),
     (
-        "database",
-        "backup_disabled_plugins",
-        0,
-        "改完立即生效",
-        "备份插件数据",
-        "把插件数据库也一起备份",
-    ),
-    (
         "app_stats",
         "enabled",
         0,

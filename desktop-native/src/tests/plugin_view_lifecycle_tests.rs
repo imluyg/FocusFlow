@@ -14,10 +14,60 @@ fn prod() -> String {
 fn a_missing_view_closes_the_open_state_in_both_doors() {
     let flat = prod();
     assert!(
-        flat.contains(
-            "letSome((n,view))=pvelse{self.plugin_open=None;self.reset_plugin_view_state();"
-        ),
+        flat.contains("letSome((n,view))=pvelse{self.close_panel_view(\"missing_view\");"),
         "点击那一头：视图取不出来时没有收掉 plugin_open —— 清单会被吞掉所有点击"
     );
     // 「重扫那一头」随热重载一起没了（P5 拆掉插件运行时），只剩点击这一头要钉。
+}
+
+/// R-14：清单行悬停要亮，而且亮的那一格与点得到的那一格是同一个矩形。
+///
+/// 原生化时把 `Ctl::PluginPage` 漏在悬停映射之外：清单行点得到、却没有任何悬停反馈。
+/// 这条同时钉几何（画/命中/点击共用 `builtin_page_rect`）与两处接线。
+#[test]
+fn the_builtin_page_rows_hover_and_click_the_same_rect() {
+    for i in 0..4 {
+        let r = crate::builtin_page_rect(900.0, 200.0, i);
+        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        for j in 0..4 {
+            let o = crate::builtin_page_rect(900.0, 200.0, j);
+            let inside = cx > o.left && cx < o.right && cy > o.top && cy < o.bottom;
+            assert_eq!(inside, i == j, "第 {i} 行的中心落进了第 {j} 行");
+        }
+    }
+
+    let flat = prod();
+    assert!(
+        flat.contains("Some(Ctl::PluginPage(i))=>Some(iasusize)"),
+        "悬停映射里没有 PluginPage：行会「点得到、却不亮」"
+    );
+    assert!(
+        flat.contains(
+            "draw_plugins(p,w,h,panel_entries,matchvs.ctl{Some(Ctl::PluginPage(i))=>Some(iasusize)"
+        ),
+        "清单绘制没有按 `Ctl::PluginPage` 的行号点亮"
+    );
+}
+
+/// R-15：`refresh_ms() == 0` 是「不按时间自刷」，不是「每 0ms 到期」。
+///
+/// 旧 `Cadence::due` 对 0 答 false；原生化后写成 `elapsed >= ms`，将来任何一页把
+/// `refresh_ms()` 填 0 就会每 100ms 重算一次（库查询翻十倍，屏上一个数都不变）。
+#[test]
+fn a_zero_refresh_interval_never_becomes_every_tick() {
+    use crate::app_plugins::panel_refresh_due;
+    assert!(!panel_refresh_due(0, 0), "0 = 不自刷");
+    assert!(
+        !panel_refresh_due(0, 10_000),
+        "0 不许在过了很久之后变成「到点」"
+    );
+    assert!(!panel_refresh_due(1000, 999));
+    assert!(panel_refresh_due(1000, 1000));
+    assert!(panel_refresh_due(1000, 1500));
+
+    let flat = prod();
+    assert!(
+        flat.contains("panel_refresh_due(ms,self.panel_refreshed_at.elapsed().as_millis()asu64)"),
+        "`panel_view_due` 没走这同一句（自己再写一遍就漏了 0 这一档）"
+    );
 }

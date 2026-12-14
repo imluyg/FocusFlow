@@ -187,8 +187,9 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
     match id {
         "cat_profit" => {
             // 从统计子页进盈亏：默认全时段，下钻状态每次进来都复位。
+            // **刻意不清 `stats_open`**（旧 Lua `cat_profit` 也不清）：关掉盈亏要落回统计页，
+            // 不是主列表。清掉它之后 `pl_close` 就没有"从哪儿来回哪儿去"可回了。
             p.pl_open = true;
-            p.stats_open = false;
             p.pl_scope.clear();
             p.pl_msg.clear();
             p.pl_from.clear();

@@ -34,10 +34,9 @@ pub fn default_config() -> HashMap<String, HashMap<String, String>> {
             ("max_backups", "5"),
             ("auto_vacuum_days", "7"),
             ("yearly_archive", "true"),
-            // 已停用插件的数据默认不备份（它们的库不再被写入，备了只占轮转名额）；
-            // 想连它们一起备就设 true。代码注释里提了这个开关，但默认值里没有，
-            // 不读源码的人不知道能设（同 default_period 那一类）。
-            ("backup_disabled_plugins", "false"),
+            // `backup_disabled_plugins` 已随 P5 的插件运行时一起退场（R-05）：内置页面各自的库
+            // 现在一律进备份，「按停用跳过」这条规则本身没有了。旧 config.ini 里的这一行继续被
+            // 容忍（未知键回写保留、不改不删），只是不再有读者。
         ],
     );
     // ⚠ `[stats] cpm_window` 现在**没有任何读者**：唯一的读者是 `stats::CpmCalculator`，

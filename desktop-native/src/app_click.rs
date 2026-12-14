@@ -171,8 +171,7 @@ impl App {
                     // 视图取不出来。屏上这一拍画的是**清单**，而点击还按"视图开着"处理就会
                     // 被这里全吞掉：点哪里都没反应，只有 Esc 能出来。先把状态收掉并说一句，
                     // 下一次点击就落回清单。
-                    self.plugin_open = None;
-                    self.reset_plugin_view_state();
+                    self.close_panel_view("missing_view");
                     self.status = Some(format!("页面 {name} 的视图取不出来，已回到清单"));
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -264,8 +263,7 @@ impl App {
                 // 3) 返回按钮
                 let back = rect(card.left + 16.0, card.top + 12.0, 64.0, 24.0);
                 if hit(back, x, y) {
-                    self.plugin_open = None;
-                    self.reset_plugin_view_state();
+                    self.close_panel_view("back");
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }

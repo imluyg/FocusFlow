@@ -259,6 +259,12 @@ pub(crate) fn start_break_hint(was_breaking: bool) -> String {
     }
 }
 
+/// 「开始」被拒时说的话：旧面板无条件写成功提示，于是「计时线程起不来」被念成「已开始」。
+/// 旧 Lua 那边宿主函数返回 Err 会让调用失败、`hint` 一个字都不赋值 —— 这一句补的就是那次沉默。
+pub(crate) fn start_fail_hint(kind: &str, why: &str) -> String {
+    format!("没能开始{kind}阶段：{why}")
+}
+
 /// 宿主给的是「切换之后是否处于暂停」，空闲时它恒为 false，只看返回值分不清
 /// 「已继续」与「根本没在计时」，所以状态码要一起看。
 pub(crate) fn toggle_pause_hint(state_code: i64, now_paused: bool) -> String {
@@ -356,17 +362,23 @@ impl Panel for PomodoroPanel {
             }
             "start_work" => {
                 let was = get("state") == 1;
-                if let Err(e) = timer.start_work() {
-                    tracing::error!("番茄钟开始工作被拒绝: {e}");
-                }
-                self.hint = start_work_hint(was);
+                self.hint = match timer.start_work() {
+                    Ok(()) => start_work_hint(was),
+                    Err(e) => {
+                        tracing::error!("番茄钟开始工作被拒绝: {e}");
+                        start_fail_hint("工作", &e)
+                    }
+                };
             }
             "start_break" => {
                 let was = get("state") == 2;
-                if let Err(e) = timer.start_break() {
-                    tracing::error!("番茄钟开始休息被拒绝: {e}");
-                }
-                self.hint = start_break_hint(was);
+                self.hint = match timer.start_break() {
+                    Ok(()) => start_break_hint(was),
+                    Err(e) => {
+                        tracing::error!("番茄钟开始休息被拒绝: {e}");
+                        start_fail_hint("休息", &e)
+                    }
+                };
             }
             "toggle_pause" => {
                 let now_paused = timer.toggle_pause();

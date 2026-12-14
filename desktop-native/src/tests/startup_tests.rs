@@ -87,3 +87,34 @@ fn a_new_install_shows_the_window() {
         "静默那条分支不见了：参数与配置都白读"
     );
 }
+
+/// R-01：调度线程必须随程序启动拉起，不能等用户点开「定时任务」页。
+///
+/// 旧版靠插件加载时 `load_plugin → get_view()` 顺带把线程拉起来；原生化之后只剩页面里的
+/// `ensure_owner()`，于是升级/重启后只要没打开那一页，每日/一次性/间隔任务就一次都不触发
+/// （任务列表还在，到点却什么都不发生）。这里钉两件事：钩子接在 `App::new` 里（构造 `App`
+/// 之前、无条件执行 ⇒ `--hidden` 启动也拉起），以及注册表只建一份（建两份等于把启动当两次）。
+#[test]
+fn the_scheduler_thread_starts_with_the_app_not_with_its_page() {
+    let src = include_str!("../app_paint.rs").replace("\r\n", "\n");
+    let call = "panels::scheduler::start_at_app_boot()";
+    assert_eq!(
+        src.matches(call).count(),
+        1,
+        "启动钩子要且只有一处调用（{call}）；没了就是回到「打开页面才启动」"
+    );
+    let at = src.find(call).expect("启动钩子不见了");
+    let new_at = src
+        .find("fn new(hwnd: HWND, mica: bool)")
+        .expect("App::new 的锚不见了（改名或换了写法，这条守卫的锚要跟着改）");
+    let build_at = src.find("Ok(Self {").expect("App::new 的构造点不见了");
+    assert!(
+        new_at < at && at < build_at,
+        "启动钩子必须写在 App::new 里、构造 App 之前：app::new={new_at} hook={at} build={build_at}"
+    );
+    assert_eq!(
+        src.matches("Registry::builtin()").count(),
+        1,
+        "内置页面注册表只建一份：建两份会让第一份（连同它的启动副作用）被立刻丢掉"
+    );
+}

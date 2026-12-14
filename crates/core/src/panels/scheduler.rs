@@ -15,7 +15,7 @@ use crate::ui_model::{FormField, PluginView, Widget};
 pub(crate) use super::PANEL_CLOSED;
 
 /// 这一页在调度线程名册上的固定名字（一个进程只有一份线程，见模块头）。
-const OWNER: &str = "builtin_scheduler_page";
+pub(crate) const OWNER: &str = "builtin_scheduler_page";
 
 /// 示例任务的目标（与 Lua 版一字不差）。
 const SAMPLE_TARGET: &str = "C:\\Windows\\notepad.exe";
@@ -89,6 +89,19 @@ impl SchedulerPanel {
             ed_enabled: &self.ed_enabled,
         }
     }
+}
+
+/// 应用启动时就登记调度线程（**不**依赖用户先打开这一页）。
+///
+/// 为什么必须有这一条：线程原先只在 `view()` / `action()` 里的 `ensure_owner()` 才登记 ——
+/// 而旧版是插件加载时 `load_plugin → get_view()` 顺带把线程拉起来的。于是升级/重启之后
+/// 只要用户没点开「定时任务」，每日/一次性/间隔任务就一次都不会触发：任务列表还在，
+/// 到点什么都不发生，日志里也没有一句话。
+///
+/// 放在 core 而不是桌面端内联一句 `acquire`：登记的那一刻同时决定了线程只能有一份、
+/// owner 名只有一个（`scheduler::runtime` 按持有者计数），这一页自己再登记一次是幂等的。
+pub fn start_at_app_boot() {
+    scheduler::runtime::acquire(OWNER);
 }
 
 impl Default for SchedulerPanel {
@@ -483,9 +496,12 @@ impl Panel for SchedulerPanel {
                 }
                 Err(e) => {
                     // 被拒时**不关弹窗**：草稿还在，改完能立刻再保存。
+                    // 弹窗正文与页面那一句用同一个句子（旧 Lua 的 `edit_msg = msg`）：
+                    // 只写原因的话，弹窗里少了「更新失败：」这个前缀，读起来像一句配置说明。
                     let why = e.to_string();
-                    self.msg = Some(save_fail_hint(self.edit_id, &why));
-                    self.edit_msg = why;
+                    let said = save_fail_hint(self.edit_id, &why);
+                    self.msg = Some(said.clone());
+                    self.edit_msg = said;
                 }
             }
             return;

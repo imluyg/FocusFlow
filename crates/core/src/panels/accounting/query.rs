@@ -22,7 +22,9 @@ fn spec(p: &AccountingPanel) -> PageQuery {
         page_size: PAGE_SIZE,
         category: filter_value(&p.f_cat),
         subcategory: filter_value(&p.f_sub),
-        keyword: (!p.f_kw.is_empty()).then(|| p.f_kw.clone()),
+        // 旧宿主对筛选表里每个文本字段都 trim（`page_query_from_lua` 的 `text()`），
+        // 关键词同样：` 午饭 ` 该按「午饭」匹配，纯空白等于没筛。
+        keyword: (!p.f_kw.trim().is_empty()).then(|| p.f_kw.trim().to_string()),
         date_from: norm_date(&p.f_from),
         date_to: norm_date(&p.f_to),
         rtype: filter_value(&p.f_type),
@@ -600,7 +602,10 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
         p.f_to.clear();
         p.page = 1;
     } else if id == "clear_result" {
+        // 标题也要复位（旧 Lua 的 `clear_result` 同样把 `result_title` 收回「统计结果」）：
+        // 月度汇总之后打开「距今多久」，上面还顶着「月度汇总 2026-12」那张标题。
         p.result_text.clear();
+        p.result_title = "统计结果".to_string();
     }
 }
 

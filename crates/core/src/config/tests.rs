@@ -223,8 +223,9 @@ fn defaults_and_overrides() {
     // 真开关，藏在 config.ini 里不可发现就是文档缺失（floating_metric 之前
     // 就是这种状态，UI 里那个口径切换只有会改文件的人才用得到）。
     assert_eq!(cfg.get("gui", "floating_metric"), "times");
-    // "停用插件要不要一起备份"这个开关还在（它管的是 data/plugins/state 那一族用户文件）
-    assert!(!cfg.get_bool("database", "backup_disabled_plugins", true));
+    // R-05：`[database] backup_disabled_plugins` 已退场 —— 默认值里没有它，
+    // 旧文件里的那一行仍被读进 map（未知键回写保留），但不再影响备份。
+    assert_eq!(cfg.get("database", "backup_disabled_plugins"), "");
     assert!(cfg.get_bool("device_stats", "enabled", false));
     // 截图期间藏满悬浮窗是默认口径（关掉它才回到旧观感），这一行必须在文件里看得见
     assert!(cfg.get_bool("snip", "hide_floating", false));

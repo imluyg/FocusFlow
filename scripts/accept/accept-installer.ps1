@@ -228,12 +228,27 @@ if (-not $p.HasExited) { Stop-App (Join-Path $inst 'FocusFlow.exe') }
 
 # ---------------------------------------------------------------- the data contract
 # Leg 1: silent (/S) uninstall. Nobody is there to answer the question, so it keeps the data.
+# Upgrade fixture: an install from before P5 left the five bundled .lua files behind. The
+# uninstaller/installer must clean exactly those names and keep whatever the user put there
+# (a blanket RMDir /r on plugins\ would take the user's own script with it).
+$legacyPlugins = Join-Path $inst 'plugins'
+New-Item -ItemType Directory -Force -Path $legacyPlugins | Out-Null
+$legacyNames = @('accounting_plugin.lua','pomodoro_plugin.lua','scheduler_plugin.lua','edge_history_plugin.lua','stats_overview.lua')
+foreach ($n in $legacyNames) {
+    [System.IO.File]::WriteAllText((Join-Path $legacyPlugins $n), 'PLUGIN_NAME = "legacy"')
+}
+$userPlugin = Join-Path $legacyPlugins 'mine.lua'
+[System.IO.File]::WriteAllText($userPlugin, 'PLUGIN_NAME = "user"')
 $token1 = New-Sentinel $inst
 $code2 = (Start-Process -FilePath (Join-Path $inst 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru).ExitCode
 Start-Sleep -Milliseconds 1000
 Check 'silent uninstall exits 0' ($code2 -eq 0) "exit=$code2"
 Check 'silent uninstall removes the program binary' (-not (Test-Path (Join-Path $inst 'FocusFlow.exe'))) ''
-Check 'silent uninstall removes the plugins it installed' (-not (Test-Path (Join-Path $inst 'plugins'))) ''
+# The new package never creates plugins\; on an upgraded machine the five bundled names must
+# be gone while the user's own script survives (and keeps the folder alive).
+$leftLegacy = @($legacyNames | Where-Object { Test-Path (Join-Path $legacyPlugins $_) })
+Check 'silent uninstall removes the bundled legacy .lua files' ($leftLegacy.Count -eq 0) ('left=' + ($leftLegacy -join ','))
+Check 'silent uninstall keeps a user .lua next to them' (Test-Path $userPlugin) ('path=' + $userPlugin)
 Check 'silent uninstall removes its own exe' (-not (Test-Path (Join-Path $inst 'uninstall.exe'))) ''
 Check 'silent uninstall keeps the data sentinel' (Test-SentinelKept $inst $token1) "token=$token1"
 Check 'desktop shortcut removed' (-not (Test-Path $desktopLnk)) ''

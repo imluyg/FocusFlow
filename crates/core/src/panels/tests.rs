@@ -246,7 +246,8 @@ fn the_registry_lists_the_native_pages() {
 
 use super::pomodoro::{
     build_view as pomo_view, durations_ok_hint, fmt_seconds, parse_minutes, skip_hint,
-    start_break_hint, start_work_hint, stop_hint, toggle_pause_hint, PomoSnapshot, PomodoroPanel,
+    start_break_hint, start_fail_hint, start_work_hint, stop_hint, toggle_pause_hint, PomoSnapshot,
+    PomodoroPanel,
 };
 use crate::pomodoro::{Session, Stopped};
 
@@ -354,6 +355,41 @@ fn the_start_hints_say_what_actually_happened() {
     );
     assert_eq!(start_break_hint(false), "已开始休息阶段");
     assert_eq!(start_break_hint(true), "已经在休息阶段里了");
+}
+
+/// R-12：开始被拒时不许报「已开始」。
+///
+/// 旧面板在 `start_work()/start_break()` 返回 `Err` 时只写一行日志，提示照旧无条件写成功 ——
+/// 于是「计时线程起不来」被念成「已开始」，而倒计时一动不动。旧 Lua 那边宿主函数返回 Err
+/// 会让调用失败、`hint` 一个字都不赋值，所以正确形状是「明确说没能开始 + 原因」。
+#[test]
+fn a_failed_pomodoro_start_does_not_claim_success() {
+    let why = "番茄钟计时线程没有在运行，倒计时无法开始；请重启程序后再试";
+    assert_eq!(
+        start_fail_hint("工作", why),
+        format!("没能开始工作阶段：{why}")
+    );
+
+    // 面板那一头：把计时器打到「已关闭」（spawn 失败之后的同一档），开始必须被拒。
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("panel_pomo_start_fail");
+    crate::pomodoro::init_db().ok();
+    crate::pomodoro::runtime::reset_for_test();
+    let timer = crate::pomodoro::runtime::timer();
+    timer.start_work().expect("计时线程应可用");
+    timer.shutdown();
+
+    let mut panel = PomodoroPanel::new();
+    panel.action("start_work");
+    let all = labels(&panel.view()).join("\n");
+    assert!(all.contains("没能开始工作阶段"), "提示要说清失败了: {all}");
+    assert!(!all.contains("已开始"), "不许出现任何「已开始」: {all}");
+
+    panel.action("start_break");
+    let all = labels(&panel.view()).join("\n");
+    assert!(all.contains("没能开始休息阶段"), "{all}");
+    assert!(!all.contains("已开始"), "{all}");
+    crate::pomodoro::runtime::reset_for_test();
 }
 
 #[test]
@@ -564,8 +600,8 @@ fn the_pomodoro_page_opened_without_work_shows_the_opening_hint() {
 
 use super::scheduler::{
     add_fail_hint, add_ok_hint, build_view as sched_view, del_fail_hint, del_ok_hint,
-    edit_fail_hint, not_in_list, save_fail_hint, save_ok_hint, toggle_fail_hint, toggle_ok_hint,
-    SchedSnapshot, SchedUi, SchedulerPanel,
+    edit_fail_hint, not_in_list, save_fail_hint, save_ok_hint, start_at_app_boot, toggle_fail_hint,
+    toggle_ok_hint, SchedSnapshot, SchedUi, SchedulerPanel, OWNER,
 };
 use crate::scheduler::ScheduledTask;
 
@@ -796,4 +832,136 @@ fn the_scheduler_panel_declares_its_id_title_and_cadence() {
     assert_eq!(panel.id(), "scheduler");
     assert_eq!(panel.title(), "定时任务");
     assert_eq!(panel.refresh_ms(), 1000);
+}
+
+/// R-01：程序启动那一刻调度线程就得在，而不是等用户点开「定时任务」页。
+///
+/// 旧版是插件加载时 `load_plugin → get_view()` 顺带把线程拉起来的；原生化之后只剩
+/// `SchedulerPanel::view()/action()` 里的 `ensure_owner()`，于是升级/重启后只要没打开那一页，
+/// 每日/一次性/间隔任务就一次都不触发 —— 任务列表还在，到点却什么都不发生，日志里也没一句话。
+#[test]
+fn booting_the_app_starts_the_scheduler_without_opening_the_page() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("panel_sched_boot");
+    assert!(
+        !crate::scheduler::runtime::has_owner_for_test(OWNER),
+        "前置：这条用例要从未登记的状态开始"
+    );
+    // 一次 view() 都不调：这就是「程序启动了，但用户没点开定时任务页」。
+    start_at_app_boot();
+    assert!(
+        crate::scheduler::runtime::has_owner_for_test(OWNER),
+        "启动之后调度线程必须已登记，否则到点的任务永远不会启动"
+    );
+    // 页面自己那次登记是幂等的：再登记一次不该多出第二个 owner 或第二条线程。
+    start_at_app_boot();
+    assert!(crate::scheduler::runtime::has_owner_for_test(OWNER));
+    // 收尾：别把调度线程留给后面的用例。
+    crate::scheduler::runtime::shutdown();
+    assert!(!crate::scheduler::runtime::has_owner_for_test(OWNER));
+}
+
+/// R-11：编辑被拒时弹窗正文也要带「更新失败：」前缀（旧 Lua 的 `edit_msg = msg`）。
+///
+/// 新写法把原因单独放进 `edit_msg`，弹窗里于是少了一句前缀 —— 读起来像一条配置说明，
+/// 不像「这次没保存」。页面那句 `msg` 一直是对的，所以只有打开弹窗才看得出这一条。
+#[test]
+fn a_rejected_scheduler_edit_keeps_the_prefix_in_the_modal() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("panel_sched_edit_reject");
+    crate::scheduler::init_db().expect("调度库该能建起来");
+    let id = crate::scheduler::add_task(
+        "备份",
+        "C:\\Windows\\notepad.exe",
+        "",
+        "daily",
+        "09:00",
+        true,
+    )
+    .expect("示例任务该能入库");
+
+    let mut panel = SchedulerPanel::new();
+    panel.action(&format!("edit_{id}"));
+    // 目标改成相对路径：`update_task` 只在目标**真变了**时才重新校验，这一手正好撞上那道闸。
+    panel.set_field("ed_target", "notepad.exe");
+    panel.action("save_edit");
+
+    let view = panel.view();
+    let Widget::ModalForm { title, content, .. } = modal_of(&view) else {
+        panic!("弹窗不见了")
+    };
+    assert!(
+        content.starts_with("更新失败："),
+        "弹窗正文少了前缀: {content}"
+    );
+    assert!(title.contains("没保存"), "{title}");
+
+    // 收尾：`action()` 会经 `ensure_owner()` 登记调度线程，别把 owner 留给
+    // 「启动即拉起」那条用例当既成事实（两处都持有同一把目录锁，不会交错）。
+    crate::scheduler::runtime::shutdown();
+}
+
+/// R-18：四个内置页面都要能出图、能收「页面已关闭」、字段回写要上屏。
+///
+/// 原来那批插件页交互用例随插件运行时一起删掉了，这里补一份页面级的最小交互网：
+/// 缺了它，页面接线回归（标题不对、关面板不清态、输入框不回显）可以全绿漏过。
+#[test]
+fn every_builtin_page_renders_closes_and_echoes_its_fields() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("panels_interaction");
+    let mut reg = Registry::builtin();
+    for id in ["pomodoro", "scheduler", "accounting", "edge_history"] {
+        let panel = reg.get(id).expect("注册表里没有这一页");
+        let title = panel.title();
+        let view = panel.view();
+        assert!(!view.widgets.is_empty(), "{id} 的第一帧没有控件");
+        assert_eq!(view.title, title, "{id} 的 view 标题与 title() 不一致");
+        panel.action(crate::panels::PANEL_CLOSED);
+    }
+
+    // 字段回写：调度页的草稿（弹窗里的表单字段）要把值回显出来 —— 桌面端点输入框后走 set_field。
+    crate::scheduler::init_db().ok();
+    let tid = crate::scheduler::add_task(
+        "备份",
+        "C:\\Windows\\notepad.exe",
+        "",
+        "daily",
+        "09:00",
+        true,
+    )
+    .expect("示例任务该能入库");
+    let sched = reg.get("scheduler").expect("调度页不见了");
+    sched.action(&format!("edit_{tid}"));
+    sched.set_field("ed_name", "备份任务");
+    let view = sched.view();
+    let modal = view
+        .widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::ModalForm {
+                fields, open: true, ..
+            } => Some(fields),
+            _ => None,
+        })
+        .expect("编辑弹窗没开着");
+    assert!(
+        modal
+            .iter()
+            .any(|f| f.field == "ed_name" && f.value == "备份任务"),
+        "字段回写没上屏: {modal:?}"
+    );
+
+    // 关面板：调度页的编辑态要收掉（旧 Lua 的 `__panel_closed` 同一口径）。
+    sched.action(crate::panels::PANEL_CLOSED);
+    let view = sched.view();
+    assert!(
+        !view
+            .widgets
+            .iter()
+            .any(|w| matches!(w, Widget::ModalForm { open: true, .. })),
+        "关面板之后编辑弹窗还开着"
+    );
+
+    // 这一页登记过调度线程（`view()` 里的 ensure_owner），收尾别把 owner 留给别的用例。
+    crate::scheduler::runtime::shutdown();
 }

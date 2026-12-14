@@ -1,21 +1,20 @@
 //! 备份范围：附属库与插件状态（从 `db/maintenance/backup.rs` 抽出，逻辑未改）。
 //!
 //! 附属库按 `focusflow_<名字>.db` 通用发现（不再列清单：新出现的库漏备是「直到要恢复才发现」）；
-//! 插件 `state/` 不按停用跳过 —— 两类数据的语义不同，理由在各函数注释里。
+//! 附属库与插件 `state/` 都不按「停用」跳过 —— 旧 `[plugins] disabled` 已不再参与备份（R-05）。
 //! 目录枚举的「读不出来」按 `collect_dir_entries` 那把尺子交回，不许 `.flatten()` 静默吃掉。
 use super::*;
 
-/// 附属数据库：`(库名, 对应插件的文件名 stem, 路径)`。
+/// 附属数据库：`(库名, 路径)`。
 ///
 /// **通用发现，不再列清单**（方案 3.8）：数据目录里凡是 `focusflow_<名字>.db` 且不是年度库的，
 /// 都算附属库。以前这里是四行硬编码，代价不是"多写四行"而是**新出现的库永远不会被备份**：
 /// 插件声明了自己的库、或内置模块换了名字，备份这一头一个字都不报，直到要恢复时才发现没有那一份。
 /// 名字与路径都从同一个文件名派生，所以这一份清单与盘上事实不可能各说一套。
 ///
-/// 第二个字段用于判断该插件是否已被停用 —— 停用的插件其库不再被写入，
-/// 没必要占用备份轮转名额（可用 `[database] backup_disabled_plugins = true` 强制全量）。
-/// 注意这一条**只适用于附属库**：插件的 `state/` 不按停用跳过，理由见
-/// [`plugin_state_backup_files`]（两类数据的语义不同）。
+/// **不按停用过滤**（R-05）：P5 之后没有插件运行时，`[plugins] disabled` 再也不可能被
+/// 页面重新启用，而库仍照常在写 —— 拿它跳过就是永久不备份。盘上有几个就备份几个；
+/// 插件的 `state/` 同样不跳过（理由见 [`plugin_state_backup_files`]）。
 /// 目录迭代里"条目读不出来"的计数与第一个原因；成功条目按原序交回。
 ///
 /// `read_dir` 本身失败只挡住开头，**枚举到一半**的条目错误才是隐蔽的那一半：
@@ -119,7 +118,7 @@ pub(crate) fn aux_missing_note(name: &str) -> String {
     format!("{name} 附属库（发现后文件消失，本轮没有备份）")
 }
 
-pub(crate) fn auxiliary_db_paths() -> (Vec<(String, String, std::path::PathBuf)>, Option<String>) {
+pub(crate) fn auxiliary_db_paths() -> (Vec<(String, std::path::PathBuf)>, Option<String>) {
     let dir = paths::data_dir();
     let entries = match std::fs::read_dir(&dir) {
         Ok(it) => it,
@@ -136,12 +135,12 @@ pub(crate) fn auxiliary_db_paths() -> (Vec<(String, String, std::path::PathBuf)>
     };
     let (entries, unreadable, first_err) = collect_dir_entries(entries);
     let listing_gap = report_entry_gaps("附属库发现", &dir, unreadable, first_err);
-    let mut out: Vec<(String, String, std::path::PathBuf)> = entries
+    let mut out: Vec<(String, std::path::PathBuf)> = entries
         .into_iter()
         .filter_map(|entry| {
             let path = entry.path();
             let name = aux_db_name(&path)?;
-            Some((name.clone(), name, path))
+            Some((name, path))
         })
         .collect();
     // 顺序按库名稳定：轮转与日志都要能对拍，别让目录返回顺序决定备份顺序
@@ -167,29 +166,6 @@ pub(crate) fn aux_db_name(path: &std::path::Path) -> Option<String> {
         return None;
     }
     Some(stem.to_string())
-}
-
-/// 解析 `[plugins] disabled`（逗号分隔的插件文件名 stem，与 plugins::manager 同语义）。
-pub(crate) fn disabled_plugin_stems(config: &FocusFlowConfig) -> Vec<String> {
-    config
-        .get_or("plugins", "disabled", "")
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// 该附属库是否参与本次备份：插件停用时跳过（`force` = 强制全量）。
-///
-/// 名字对得上两种写法都算停用：库叫 `focusflow_accounting.db` 而插件文件叫
-/// `accounting_plugin.lua` 是这批内置模块的既有形状，`mytool.db` / `mytool.lua` 同名单则是
-/// 新插件更自然的写法。认不出主人的那个库**照常备份** —— 认不出顶多多占一格轮转名额，
-/// 而"停用一次就再也不备份"是丢数据。
-pub(crate) fn should_backup_aux(db_name: &str, disabled: &[String], force: bool) -> bool {
-    force
-        || !disabled
-            .iter()
-            .any(|stem| stem == db_name || *stem == format!("{db_name}_plugin"))
 }
 
 /// 插件运行时数据的通用发现：`data/plugins/state/**` 里的 `.json` 文件。

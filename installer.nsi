@@ -66,6 +66,15 @@ Section "Install"
   ; 这里补回来，用户装完就能看到"数据放哪"。
   File /r "${DISTDIR}\*.*"
   CreateDirectory "$INSTDIR\data"
+  ; 升级路径：旧版在 $INSTDIR\plugins 里放过 5 个内置 .lua。新包不再带它们，程序也不读，
+  ; 但留着会让人以为还有插件系统。只删这 5 个明确的内置文件名，用户自己放进去的脚本
+  ; 与整个 plugins\ 目录都不碰（非递归 RMDir：目录非空就保留）。
+  Delete "$INSTDIR\plugins\accounting_plugin.lua"
+  Delete "$INSTDIR\plugins\pomodoro_plugin.lua"
+  Delete "$INSTDIR\plugins\scheduler_plugin.lua"
+  Delete "$INSTDIR\plugins\edge_history_plugin.lua"
+  Delete "$INSTDIR\plugins\stats_overview.lua"
+  RMDir "$INSTDIR\plugins"
 
   CreateShortCut "$DESKTOP\FocusFlow.lnk" "$INSTDIR\FocusFlow.exe"
   CreateDirectory "$SMPROGRAMS\FocusFlow"
@@ -113,8 +122,15 @@ Section "Uninstall"
     Delete "$INSTDIR\focusflow.log"
     Delete "$INSTDIR\focusflow.log.1"
     Delete "$INSTDIR\uninstall.exe"
-    ; P5 之后安装目录里不再有 plugins\（内置页面编在 exe 里），这一条也一并撤掉：
-    ; 用户若自己往里放过东西，卸载的"保留资料"那一档不该替他删。
+    ; P5 之前随包安装过 5 个 .lua。程序早已不读它们，但"卸载完还躺着一批插件脚本"既误导
+    ; 又占地方 —— 只删这 5 个**明确的**内置文件名；`plugins\` 整个目录不动（非递归 RMDir：
+    ; 目录里还有用户自己的脚本时它就删不掉，这正是"保留用户文件"该有的样子）。
+    Delete "$INSTDIR\plugins\accounting_plugin.lua"
+    Delete "$INSTDIR\plugins\pomodoro_plugin.lua"
+    Delete "$INSTDIR\plugins\scheduler_plugin.lua"
+    Delete "$INSTDIR\plugins\edge_history_plugin.lua"
+    Delete "$INSTDIR\plugins\stats_overview.lua"
+    RMDir "$INSTDIR\plugins"
     RMDir /r "$INSTDIR\logs"
     RMDir "$INSTDIR"
 

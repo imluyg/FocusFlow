@@ -739,11 +739,12 @@ pub(crate) unsafe extern "system" fn wndproc(
                     _ => tracing_note(&format!("收到没注册的热键事件 id={}", ev.id)),
                 }
             }
-            // 插件视图按**这一页自己声明的节奏**重算（方案 3.9：`PLUGIN_REFRESH_MS`，缺省 0 = 只在
-            // 动作之后刷）。番茄钟的倒计时是插件在 `get_view()` 里算出来的，不重算就停在那儿；
-            // 而"打开面板就每秒全量重算"是把记账本那 17 ms 的坑每秒往主线程挖一次。
-            // 判断（含慢熔断的降频）全在 core 的 `Cadence`，这一头只管跑与记。
-            // 内置页面按它自己声明的节奏重算（Edge 与番茄钟都是 1 秒；番茄钟的倒计时就在视图里）。
+            // 内置页面按**这一页自己声明的节奏**重算（`Panel::refresh_ms`，0 = 只在动作之后刷）。
+            // 番茄钟的倒计时在 `view()` 里算，不重算就停在那儿；而"打开面板就每秒全量重算"
+            // 是把记账本那一页的库查询每秒往主线程挖一次。判断只在 `App::panel_view_due`
+            // 一处（`refresh_ms()==0` 明确表示不自刷），这一头只管跑与记。
+            // 旧插件宿主的慢熔断/耗时台账按**有意简化**保留在文档里（R-19），没有搬过来：
+            // 内置四页的 p95 都在预算内，为它恢复整套插件 health 系统不划算。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
                 if app.panel_view_due() {
                     app.refresh_panel_view();
@@ -1274,8 +1275,7 @@ pub(crate) unsafe extern "system" fn wndproc(
                             // 点过的记录 id，只清 pv_scroll/pv_select/pv_modal 会把选中集留下 ——
                             // 下一次开面板时它读回自己那一组，高亮的是用户这次没点过的行，
                             // 而一颗 `sel` 按钮会把那串陈旧 id 直接拼进动作 id 交给插件。
-                            app.plugin_open = None;
-                            app.reset_plugin_view_state();
+                            app.close_panel_view("esc");
                             unsafe {
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             }

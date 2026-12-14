@@ -1173,6 +1173,117 @@ fn category_snapshot_only_when_content_changed() {
     assert_eq!(count(), 1, "轮转只留最近一份");
 }
 
+/// R-04：记账偏好也进备份包（`backup/focusflow_accounting_prefs_*.json`）。
+///
+/// 回归形状：偏好从 `data/plugins/state/accounting_plugin/state.json` 搬到了数据目录根上，
+/// 原先那条「插件状态整目录逐文件快照」因此再也扫不到它 —— 迁移之后旧文件不再更新，
+/// 备份里只剩迁移前的旧值，而模板、预算、上次分类在库外**没有第二份**。
+#[test]
+fn accounting_prefs_snapshot_only_when_content_changed() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_prefs_snap");
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+    let prefs = crate::accounting::prefs::path();
+    let count = || snapshot_files(ACCOUNTING_PREFS_PREFIX).unwrap().len();
+
+    // 没用过记账（文件不存在）：不留、也不报缺口。
+    let mut failed: Vec<String> = Vec::new();
+    let mut backed: Vec<std::path::PathBuf> = Vec::new();
+    let note = backup_accounting_prefs_snapshot("20261214_100000000", &mut failed, &mut backed);
+    assert!(note.is_none(), "新用户不该有一句缺口: {note:?}");
+    assert!(failed.is_empty() && backed.is_empty());
+    assert_eq!(count(), 0, "文件不存在时不许留快照");
+
+    // 有文件：逐字节进包，内容没变不重复留。
+    let first = r#"{"version":1,"last_type":"支出","last_cat":"餐饮","last_sub":"午餐","last_store":"","templates":[],"budget":{"total":3000,"cats":{}}}"#;
+    std::fs::write(&prefs, first).unwrap();
+    let note = backup_accounting_prefs_snapshot("20261214_100001000", &mut failed, &mut backed);
+    assert!(note.is_none(), "正常文件不该报缺口: {note:?}");
+    assert_eq!(count(), 1, "有偏好文件就该留一份快照");
+    assert_eq!(
+        std::fs::read(snapshot_files(ACCOUNTING_PREFS_PREFIX).unwrap()[0].as_path()).unwrap(),
+        std::fs::read(&prefs).unwrap(),
+        "快照要与源文件逐字节一致（模板/预算都在里面）"
+    );
+    assert!(failed.is_empty(), "这一轮不该有失败: {failed:?}");
+
+    backup_accounting_prefs_snapshot("20261214_100002000", &mut failed, &mut backed);
+    assert_eq!(count(), 1, "内容没变不该再留一份");
+    std::fs::write(&prefs, first.replace("3000", "5000")).unwrap();
+    backup_accounting_prefs_snapshot("20261214_100003000", &mut failed, &mut backed);
+    assert_eq!(count(), 2, "改过预算就该多一份");
+
+    rotate_accounting_prefs_backups(1, true);
+    assert_eq!(count(), 2, "异常体检冻结时一份都不许删");
+    rotate_accounting_prefs_backups(1, false);
+    assert_eq!(count(), 1, "轮转只留最近一份");
+    assert!(
+        snapshot_files(ACCOUNTING_PREFS_PREFIX).unwrap()[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("100003000"),
+        "留下的必须是最新那份"
+    );
+
+    // 坏内容（不是合法 JSON）：照样留档（那些字节就是现场），但必须交一句缺口。
+    std::fs::write(&prefs, "{oops").unwrap();
+    let mut failed: Vec<String> = Vec::new();
+    let mut backed: Vec<std::path::PathBuf> = Vec::new();
+    let note = backup_accounting_prefs_snapshot("20261214_100004000", &mut failed, &mut backed)
+        .expect("坏文件要有一句缺口，不能静默");
+    assert!(note.contains("不是合法 JSON"), "{note}");
+    assert!(
+        failed.is_empty(),
+        "字节已经原样进包了，这不是「没备份出去」: {failed:?}"
+    );
+    assert!(count() >= 1, "坏的那份也要留档");
+}
+
+/// 读不出来的偏好文件要并进 `failed`：回执不许念「完成」而这一份根本没进包。
+#[test]
+fn an_unreadable_prefs_file_makes_the_backup_incomplete() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_prefs_snap_fail");
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+    // 用同名目录占住落点：`read` 必然失败，且不是 NotFound（那才是「新用户」）。
+    std::fs::create_dir_all(crate::accounting::prefs::path()).unwrap();
+
+    let mut failed: Vec<String> = Vec::new();
+    let mut backed: Vec<std::path::PathBuf> = Vec::new();
+    let note = backup_accounting_prefs_snapshot("20261214_100000000", &mut failed, &mut backed);
+    assert!(note.is_some(), "读不出来要给一句缺口");
+    assert_eq!(
+        failed.len(),
+        1,
+        "这一份没进包，回执必须说得出来: {failed:?}"
+    );
+    assert!(
+        failed[0].contains("accounting_prefs"),
+        "失败项要点名是哪一份: {failed:?}"
+    );
+    assert_eq!(snapshot_files(ACCOUNTING_PREFS_PREFIX).unwrap().len(), 0);
+}
+
+/// 接线腿：真跑一轮备份也要带上记账偏好（上面两条只测单步）。
+#[test]
+fn a_backup_round_takes_the_accounting_prefs_along() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_prefs_wired");
+    std::fs::write(
+        crate::accounting::prefs::path(),
+        r#"{"version":1,"last_cat":"餐饮","templates":[],"budget":{"total":3000,"cats":{}}}"#,
+    )
+    .unwrap();
+
+    // 这一轮没有任何库（NothingToDo 也不影响快照：与别名/归类同一条纪律）。
+    let _ = backup_database(5);
+    let snaps = snapshot_files(ACCOUNTING_PREFS_PREFIX).unwrap();
+    assert_eq!(snaps.len(), 1, "备份这一轮没把记账偏好带上: {snaps:?}");
+    let body = std::fs::read_to_string(&snaps[0]).unwrap();
+    assert!(body.contains("餐饮"), "快照内容就是偏好文件本身: {body}");
+}
+
 /// 从没改过名（别名文件不存在）：这一步整个跳过，不留文件也不许把备份判成失败。
 #[test]
 fn missing_alias_file_leaves_no_snapshot() {
@@ -1516,46 +1627,74 @@ fn rotation_and_sweep_clean_sidecars() {
     );
 }
 
-/// 备份失败时不得留下半成品（半成品会占轮转名额、顶掉好备份）。    #[test]
-/// 已停用插件的数据不参与备份（可用 backup_disabled_plugins 强制全量）。
+/// R-05：旧 config 里的 `[plugins] disabled` 不再让内置库退出备份。
 ///
-/// 回归：此前只看文件在不在，插件关掉后其库仍被反复备份、白占轮转名额 ——
-/// 用户看到的现象是「插件都关了，备份里还有番茄钟/定时任务/Edge 历史」。
+/// 回归形状：升级上来的 config.ini 留着 `[plugins] disabled=accounting_plugin,...`，
+/// 页面已经无法把被旧配置"停用"的内置库重新启用，而库仍照常写入 ⇒ 备份循环照旧读
+/// 这个键，`focusflow_accounting.db` 就永久不进包 —— 直到要恢复那天才发现包里没有它。
+///
+/// 两头都钉：候选清单只认盘上的库（签名里没有 config，旧键没有机会参与），
+/// 以及真跑一轮备份时四个内置库各留一份。
 #[test]
-fn disabled_plugin_data_skipped_in_backup() {
-    let disabled = vec![
-        "pomodoro_plugin".to_string(),
-        "scheduler_plugin".to_string(),
-        "edge_history_plugin".to_string(),
-    ];
+fn legacy_disabled_plugin_keys_no_longer_skip_builtin_backups() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("aux_no_skip");
+    // 旧配置照原样留在程序目录：它现在只被"容忍"，不再参与备份判断。
+    std::fs::write(
+        _tmp.path().join("config.ini"),
+        "[plugins]\ndisabled = accounting_plugin,pomodoro_plugin,scheduler_plugin,edge_history_plugin\n\
+         [database]\nbackup_disabled_plugins = false\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+    let data = crate::paths::data_dir();
+    let mut names = Vec::new();
+    for name in ["accounting", "pomodoro", "scheduler", "edge_history"] {
+        // 真的 SQLite 库：`backup_db_file` 走在线备份 API 并做 quick_check，
+        // 拿几个字节冒充 .db 只会在另一条腿上红。
+        let conn = rusqlite::Connection::open(data.join(format!("focusflow_{name}.db"))).unwrap();
+        conn.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+            .unwrap();
+        drop(conn);
+        names.push(name.to_string());
+    }
+    // 候选清单按库名稳定排序（轮转与日志都要能对拍）—— 期望值也要按同一把尺子排。
+    names.sort();
+
+    let (aux_paths, listing_gap) = auxiliary_db_paths();
     assert!(
-        should_backup_aux("accounting_plugin", &disabled, false),
-        "启用中的插件照常备份"
+        listing_gap.is_none(),
+        "目录读得全时不该报条目缺读: {listing_gap:?}"
     );
-    assert!(!should_backup_aux("pomodoro_plugin", &disabled, false));
-    assert!(!should_backup_aux("edge_history_plugin", &disabled, false));
-    assert!(
-        should_backup_aux("pomodoro_plugin", &disabled, true),
-        "backup_disabled_plugins=true 时强制全量"
-    );
-    assert!(
-        should_backup_aux("scheduler_plugin", &[], false),
-        "无停用项时全部备份"
+    assert_eq!(
+        aux_paths.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        names,
+        "旧 disabled 键不许再让任何一个内置库从候选清单里消失"
     );
 
-    // 停用列表解析：逗号分隔 + 空白容错（与 plugins::manager 同语义）
-    // test_app_dir 会切全局 app_dir，所以这里也得持串行锁；目录由它的 Drop 回收
-    // （原来这个用例不碰 app_dir，收尾那行手写 remove_dir_all 在只读连接未放时
-    // 会静默失败，每轮留一个目录）
-    let _lock = crate::paths::test_app_dir_lock();
-    let _tmp = crate::paths::test_app_dir("disabled");
-    let cfg_path = _tmp.path().join("config.ini");
-    std::fs::write(&cfg_path, "[plugins]\ndisabled = a_plugin, b_plugin ,\n").unwrap();
-    let cfg = FocusFlowConfig::load(&cfg_path).unwrap();
-    assert_eq!(
-        disabled_plugin_stems(&cfg),
-        vec!["a_plugin".to_string(), "b_plugin".to_string()]
+    let out = backup_database(5);
+    assert!(
+        matches!(out, BackupOutcome::Done { .. }),
+        "这一轮该有备份产出: {out:?}"
     );
+    for name in ["accounting", "pomodoro", "scheduler", "edge_history"] {
+        let prefix = format!("focusflow_{name}_");
+        let found = std::fs::read_dir(paths::backup_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(&prefix) && n.ends_with(".db"))
+            .count();
+        assert_eq!(
+            found, 1,
+            "{name} 的库没进备份（旧 disabled 键不该再跳过它）"
+        );
+    }
+
+    // 备份回执里也不该出现"没成"：被跳过与没做成本来就是两件事，这里是前者不许再发生。
+    if let BackupOutcome::Done { failed, .. } = &out {
+        assert!(failed.is_empty(), "这一轮不该有失败: {failed:?}");
+    }
 }
 
 /// 附属库靠**发现**而不是靠清单：新出现的库不用改代码就会进备份，年度库不会被重复收。
@@ -1586,7 +1725,7 @@ fn auxiliary_databases_are_discovered_not_listed() {
         listing_gap.is_none(),
         "目录读得全时不该报条目缺读: {listing_gap:?}"
     );
-    let found: Vec<String> = aux_paths.into_iter().map(|(n, _, _)| n).collect();
+    let found: Vec<String> = aux_paths.into_iter().map(|(n, _)| n).collect();
     assert_eq!(
         found,
         vec![
@@ -1602,29 +1741,10 @@ fn auxiliary_databases_are_discovered_not_listed() {
         "顺序不稳 ⇒ 同一份盘两次跑能给出两份清单: {found:?}"
     );
 
-    // 停用跳过认两种写法：库名与插件文件名同名，或插件文件叫 `<库名>_plugin`
-    let disabled = vec!["accounting_plugin".to_string(), "newtool".to_string()];
-    assert!(
-        !should_backup_aux("accounting", &disabled, false),
-        "随包那批的旧写法（插件文件带 _plugin 后缀）必须还能认出停用"
-    );
-    assert!(
-        !should_backup_aux("newtool", &disabled, false),
-        "新插件库与插件同名 ⇒ 停用也要认"
-    );
-    assert!(
-        should_backup_aux("edge_history", &disabled, false),
-        "没停用的照常备份"
-    );
-    assert!(
-        should_backup_aux("accounting", &disabled, true),
-        "backup_disabled_plugins=true 时强制全量"
-    );
-    // 认不出主人的那个库**不许**被跳过：认不出顶多多占一格名额，跳过是丢数据
-    assert!(
-        should_backup_aux("unknown_tool", &disabled, false),
-        "停用列表里没有的名字必须照常备份（不能把认不出折成停用）"
-    );
+    // R-05 之后不再有「按停用跳过」这一层：候选清单只认盘上的库，认不出主人也照常备份。
+    // 这里只钉住清单代数（数量与顺序），跳过规则的缺席由
+    // `legacy_disabled_plugin_keys_no_longer_skip_builtin_backups` 那一条端到端用例负责。
+    assert_eq!(found.len(), 3, "三个库都该在清单里: {found:?}");
 }
 
 /// 随包的四个附属库名字仍然对得上内置页面的 id（改名要在这里红，别静默退化）。
@@ -1639,13 +1759,8 @@ fn aux_db_stems_match_builtin_pages() {
             registry.has(name),
             "附属库 {name} 对应的内置页面不存在（停用跳过那一条会认不出）"
         );
-        // 反向腿：这条判据本身要能被满足 —— 停用那一项必须真能命中这个名字
-        let stem = format!("{name}_plugin");
-        let disabled = vec![stem.clone()];
-        assert!(
-            !should_backup_aux(name, &disabled, false),
-            "停用 {stem} 之后，库 {name} 却没被跳过 ⇒ 两边对不上"
-        );
+        // R-05 之后不再有「停用即跳过」这条反向腿：内置库一律进备份，
+        // 所以这一针只要求 id 与库名继续对得上（改名的症状是备份里认不出主人）。
     }
 }
 
@@ -1670,7 +1785,7 @@ fn a_disabled_plugins_state_still_goes_into_the_backup() {
     )
     .unwrap();
     // 停用列表里明确写着 off_plugin —— 附属库那一头会跳过它，状态这一头不许。
-    let disabled = vec!["off_plugin".to_string()];
+    let disabled = ["off_plugin".to_string()];
     let mut failed: Vec<String> = Vec::new();
     let mut backed: Vec<std::path::PathBuf> = Vec::new();
     let mut gaps: Vec<String> = Vec::new();
@@ -1692,11 +1807,9 @@ fn a_disabled_plugins_state_still_goes_into_the_backup() {
             "备份里那份与源文件不一样"
         );
     }
-    // `disabled` 这一头只用来证明"这里没有读它"：把它交给附属库那条会跳，交给状态这条不跳
-    assert!(
-        !should_backup_aux("off_plugin", &disabled, false),
-        "对照臂失效：附属库那侧现在不认停用了，那这两条规则就没在分开了"
-    );
+    // R-05 之后附属库那一侧也不再读 `[plugins] disabled` —— 这条用例只剩
+    // 「插件状态停用也进包」这一半；`disabled` 仍留着，用来证明这一路确实没读它。
+    assert_eq!(disabled.len(), 1);
 }
 
 /// 备份的范围**只在数据目录**：程序目录那一侧（内置脚本）一份都不进。
@@ -2463,7 +2576,7 @@ fn a_vanished_aux_db_is_named_as_a_failure() {
 fn the_aux_backup_branch_pushes_a_failure_instead_of_folding_it_away() {
     let prod = prod_src();
     let at = prod
-        .find("for (name, stem, src) in aux_paths")
+        .find("for (name, src) in aux_paths")
         .expect("附属库备份循环不见了");
     let window: String = prod[at..].chars().take(320).collect();
     assert!(

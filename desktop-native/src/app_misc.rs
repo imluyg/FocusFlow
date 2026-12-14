@@ -109,6 +109,9 @@ impl App {
             Some(Ctl::SetRow(i)) | Some(Ctl::TableRow(i)) | Some(Ctl::ClipRow(i)) => {
                 Some(i as usize)
             }
+            // 内置页面清单那一列：切换出来之后，行也要跟着指针亮（原生化时漏了这一格，
+            // 症状正是"点得到、却不亮"）。行号与 `builtin_page_rect` 的 i 是同一个。
+            Some(Ctl::PluginPage(i)) => Some(i as usize),
             _ => None,
         };
         if hover != self.hover {

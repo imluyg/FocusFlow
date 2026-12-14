@@ -80,20 +80,28 @@ pub(crate) fn toggle_theme(hwnd: HWND) -> String {
 }
 
 /// 退出：托盘菜单与验收消息共用这一条。顺序有讲究 —— 先收卡片，再停采集并落库
-/// （`collect::shutdown` 里是 flush → stop writer → backup_on_exit），最后才销毁主窗口。
+/// （`collect::shutdown` 里是 flush → stop writer → backup_on_exit），接着把进行中的番茄段落
+/// 写进库，最后才销毁主窗口。
 ///
 /// 收尾还要显式 `logger::shutdown()`：日志走的是 non_blocking 通道，那个 `WorkerGuard`
 /// 躺在 static 里不会自己析构，**退出前最后那几条（数据库已关闭、退出备份成没成）
 /// 过去每次都留在缓冲区里没了**。CLI 那条路早就显式收（`crates/cli/src/main.rs` 里
 /// 写着同样的理由），原生端当时漏了 —— 而排查崩溃与"退出没退干净"靠的正是日志的尾巴。
 pub(crate) fn quit_app(hwnd: HWND) {
-    // P5 拆掉插件运行时之后，退出这一路没有"插件存储去抖落盘"要问了：
-    // 内置页面用的是 SQLite 与 config，采集侧的落库在 `collect::shutdown` 里。
+    // P5 拆掉插件运行时之后，「插件存储去抖落盘」这一问没有了：内置页面用的是 SQLite 与
+    // config，采集侧的落库在 `collect::shutdown` 里；**唯一还要显式收的是进行中的番茄钟**
+    // （见下面那一句：它原先由插件 `cleanup()` 负责）。
     // 最后补一次几何：拖完最后一下马上退出、最大化之后直接退出，都不经过 `WM_EXITSIZEMOVE`。
     save_main_geometry(hwnd);
     clipboard_popup::destroy();
     floating::shutdown();
     collect::shutdown(focusflow_core::config::instance());
+    // 进行中的番茄段落要落库：旧版靠 `PluginManager::drop` 逐个调 Lua `cleanup()`
+    // （番茄钟那边是 `pomodoro_stop` + `pomodoro_shutdown`）把当前这段写进库；插件运行时
+    // 拆掉之后全仓没有任何生产代码调 `pomodoro::runtime::shutdown()`，于是正常退出/重启
+    // 会把已经计时的时间与键鼠数一起丢掉（`stop()`、阶段完成、`shutdown()` 是仅有的三个
+    // 落库点）。次序：排在停采集之后，落库失败那几句日志还能写进文件；关日志之后再收就只剩静默。
+    focusflow_core::pomodoro::runtime::shutdown();
     focusflow_core::logger::shutdown();
     unsafe {
         let _ = DestroyWindow(hwnd);

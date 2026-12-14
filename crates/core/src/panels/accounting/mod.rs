@@ -559,8 +559,13 @@ pub(crate) fn reset_stale_filters(p: &mut AccountingPanel) {
 /// 页面上再插一句多半只是噪声（Lua 也是这么处理的）。
 pub(crate) fn save_last(p: &mut AccountingPanel) {
     p.prefs.last_type = p.draft.rtype.clone();
-    p.prefs.last_cat = p.draft.category.clone();
-    p.prefs.last_sub = p.draft.subcategory.clone();
+    // 分类/子分类只在**真有分类**时更新（旧 Lua 的 `if draft.category ~= "" then`）：
+    // 保存一条「（无）」的记录不该把记住的上次分类清空 —— 下次记一笔是常态，
+    // 而"这次没分类"几乎是刻意的一次性选择。类型与渠道照旧无条件更新。
+    if !p.draft.category.is_empty() {
+        p.prefs.last_cat = p.draft.category.clone();
+        p.prefs.last_sub = p.draft.subcategory.clone();
+    }
     p.prefs.last_store = p.draft.store.clone();
     if let Err(e) = p.prefs.save() {
         tracing::warn!("记账：上次分类/渠道没存下来（不影响记账）：{e}");

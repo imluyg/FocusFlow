@@ -368,3 +368,31 @@ fn an_unreadable_pomodoro_db_is_reported_instead_of_becoming_zero() {
     assert!(gap.is_empty(), "障碍清掉后同一问要立刻恢复说得出来: {gap}");
     assert!(rows.is_empty(), "障碍清掉后表本来是空的（不是读不出来）");
 }
+
+/// 退出路径必须把**进行中的一段**落库。
+///
+/// 旧版这条链是 `PluginManager::drop` → `unload_plugin` → 番茄钟插件 `cleanup()`
+/// （`pomodoro_stop` + `pomodoro_shutdown`）；P5 拆掉插件运行时之后，全仓没有任何生产代码
+/// 调 `pomodoro::runtime::shutdown()` —— 而进行中的段落只在 `stop()`、阶段完成、
+/// `shutdown()` 三处落库，于是正常退出/重启把已计时的时间与键鼠数一起丢掉（屏上、日志里
+/// 都没有痕迹）。这里钉的是 `runtime::shutdown()` 这个出口本身：退出路径调的就是它。
+#[test]
+fn quitting_persists_an_in_progress_pomodoro_session() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_exit_save");
+    runtime::reset_for_test();
+    init_db().expect("番茄钟库该能建起来");
+
+    let t = runtime::timer();
+    t.start_work().expect("计时线程应可用");
+    // 真的推进 42 秒：零秒会话在 take_current 里就被拦掉，绕不开要验的这条路径。
+    tick_once(&t.state, 42, Local::now());
+    runtime::shutdown();
+
+    let (rows, gap) = get_recent_sessions(10);
+    assert!(gap.is_empty(), "读历史不该有缺口：{gap}");
+    assert_eq!(rows.len(), 1, "退出时这一段必须留在库里: {rows:?}");
+    assert_eq!(rows[0].rtype, STATE_WORK);
+    assert_eq!(rows[0].actual_seconds, 42, "已计时的时间要一起落库");
+    runtime::reset_for_test();
+}

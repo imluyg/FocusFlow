@@ -125,3 +125,23 @@ fn the_landing_rows_go_to_the_matching_ranking_page() {
         "看板的 Top 行/查看排行没有接到排行页"
     );
 }
+
+/// R-18：内置页面清单的点击要按同一份几何命中，并把点中的那一页交出去；
+/// 关页/换页要把 `PANEL_CLOSED` 发给**上一**页（清提示与草稿）。
+#[test]
+fn the_builtin_page_list_clicks_and_closes_through_one_path() {
+    let f = flat(&prod());
+    assert!(
+        f.contains("ifhit(builtin_page_rect(w,section_top,i),x,y){tracing_note(&format!(\"点击内置页面{i}at({x:.0},{y:.0})\"));self.open_panel_view(hwnd,entry.id);return;}"),
+        "清单点击没有走 `builtin_page_rect` + `open_panel_view(entry.id)`：画与点会各算一套"
+    );
+    assert!(
+        f.contains("panel.action(focusflow_core::panels::PANEL_CLOSED);"),
+        "换页/关页时没有把 PANEL_CLOSED 发给上一页：提示与草稿会留在下一帧"
+    );
+    // 上一页的收尾只认 `panel_was`，别把刚打开的那一页一起收掉。
+    assert!(
+        f.contains("ifSome(was.clone())!=now_open&&app.panels.has(&was)"),
+        "关页收尾没有限定在「上一页」"
+    );
+}

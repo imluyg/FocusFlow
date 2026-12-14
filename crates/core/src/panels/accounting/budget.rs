@@ -177,6 +177,11 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
         "open_budget" => {
             p.budget_open = true;
             p.tpl_open = false;
+            // 旧 Lua 的 `open_budget` 把其余子页一并清掉（统计/盈亏/分类管理）：
+            // 任何一格留着都会在关掉预算之后把页面落回上一次那个子页。
+            p.stats_open = false;
+            p.pl_open = false;
+            p.manage_open = false;
             p.bud_msg.clear();
             p.bud_sel.clear();
             p.bud_amount.clear();

@@ -351,6 +351,13 @@ impl App {
                 }
             };
 
+            // 内置页面的注册表只建一份：它同时是「应用启动」这一步 —— 调度线程在这里
+            // 无条件拉起，**不能**等用户点开「定时任务」页（旧版是插件加载时 get_view()
+            // 顺带把线程拉起来的；原生化之后只剩页面里的 ensure_owner()，于是重启后没打开
+            // 那一页 ⇒ 每日/一次性/间隔任务一次都不触发）。`--hidden` 也走这条：这一段在
+            // App::new 里无条件执行，与窗口显不显示无关。
+            focusflow_core::panels::scheduler::start_at_app_boot();
+            let panels = focusflow_core::panels::Registry::builtin();
             let board_on = board_on_cfg();
             Ok(Self {
                 d2d,
@@ -413,8 +420,11 @@ impl App {
                 clip_data_gen: clipboard_popup::data_generation(),
                 ops: Arc::new(Mutex::new(Vec::new())),
                 plugin_open: None,
-                panel_entries: focusflow_core::panels::Registry::builtin().entries(),
-                panels: focusflow_core::panels::Registry::builtin(),
+                // 注册表只建一份：原先这里建两次（第一份取完 entries 就丢），将来面板
+                // 构造函数一旦有副作用就会被调两遍。与下面那句启动钩子同一个理由 ——
+                // 「构造内置页面」就是「启动」这一步，不该两份。
+                panel_entries: panels.entries(),
+                panels,
                 panel_was: None,
                 panel_view: None,
                 panel_refreshed_at: std::time::Instant::now(),

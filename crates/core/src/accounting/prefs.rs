@@ -91,6 +91,13 @@ pub struct Prefs {
     pub template_gap: String,
     /// 预算那一半的同款说法。
     pub budget_gap: String,
+    /// 写屏障：读盘/迁移在哪一步失败就记下原因（None = 这份偏好可写回）。
+    ///
+    /// 为什么需要它：旧 plugin_store 读失败后进 Load::Failed，之后每次 set() 都返回错误、
+    /// 一个字节都不写；新写法原先只留两句 *_gap，内存里是默认值而 save() 照样 atomic_write
+    /// 整份 —— 用户坏了一次文件，之后记一笔账或改个预算就把模板、预算、上次分类一起覆盖成
+    /// 默认值，连旧 state.json 也不会再触发迁移（新文件已经存在了）。
+    pub write_blocked: Option<String>,
 }
 
 impl Default for Prefs {
@@ -104,6 +111,7 @@ impl Default for Prefs {
             budget: Budget::default(),
             template_gap: String::new(),
             budget_gap: String::new(),
+            write_blocked: None,
         }
     }
 }
@@ -115,7 +123,7 @@ pub fn load() -> Prefs {
     let p = path();
     match std::fs::read_to_string(&p) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(v) => from_value(&v),
+            Ok(v) => from_value(&v, &p),
             Err(e) => unreadable(&p, &e.to_string()),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => migrate(),
@@ -129,6 +137,14 @@ impl Prefs {
     /// 失败只交回原因，由页面拼成「模板没存下来：…」这种句子：
     /// 一句悄悄丢掉的话，第二天就会变成「我没设过预算吗」。
     pub fn save(&self) -> Result<(), String> {
+        // 写屏障：读盘失败之后内存里这份是默认值，落盘就等于用空模板/空预算/空上次分类
+        // 覆盖用户那份。用户要能自己修回来（改好或删掉文件后重启），所以这里只拒绝、不修。
+        if let Some(why) = &self.write_blocked {
+            return Err(format!(
+                "{why}；为避免把模板、预算和上次分类覆盖成默认值，这次没有写盘。\
+                 修好或删掉它之后重启程序再保存"
+            ));
+        }
         let disk = Disk {
             version: VERSION,
             last_type: &self.last_type,
@@ -152,7 +168,17 @@ fn migrate() -> Prefs {
     match std::fs::read_to_string(&legacy) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(v) => {
-                let prefs = from_value(&v);
+                let prefs = from_value(&v, &legacy);
+                // 旧文件读不懂（根不是对象）：不拿默认值生成新文件。生成了就等于「迁移已完成」，
+                // 旧文件从此再也不会被读 —— 用户那份还在，却再也用不上。
+                if prefs.write_blocked.is_some() {
+                    tracing::warn!(
+                        "记账偏好没有迁移：旧 {} 读不懂（{}）；旧文件保留，下一轮再试",
+                        legacy.display(),
+                        prefs.write_blocked.as_deref().unwrap_or("")
+                    );
+                    return prefs;
+                }
                 match prefs.save() {
                     Ok(()) => tracing::info!(
                         "记账偏好已从插件 state.json 迁到 {}（旧文件保留）",
@@ -177,19 +203,41 @@ fn migrate() -> Prefs {
 /// 读不动的统一出口：默认值 + 模板/预算各一句（与 Lua 的 store 失败同款两句话）。
 fn unreadable(where_path: &std::path::Path, why: &str) -> Prefs {
     tracing::warn!("记账偏好读不出来（{}）：{why}", where_path.display());
+    blocked(where_path, why)
+}
+
+/// 读不动时造的那份偏好：默认值 + 两句 gap + 写屏障。
+///
+/// 写屏障里带读不动的**位置与原因**：页面只能把 save() 交回的这一句拼在「模板没存下来：」
+/// 后面，读不到具体原因的话，用户就只剩下「存不进去」这一条无从修起的提示。
+fn blocked(where_path: &std::path::Path, why: &str) -> Prefs {
     Prefs {
         template_gap: format!("模板这次没读出来：{why}"),
         budget_gap: format!("预算这次没读出来：{why}"),
+        write_blocked: Some(format!("{} 这次读不出来（{why}）", where_path.display())),
         ..Prefs::default()
     }
 }
 
 /// 把一份 JSON 值按 Lua 的口径读成偏好（迁移与日常读盘共用）。
-fn from_value(v: &Value) -> Prefs {
+fn from_value(v: &Value, where_path: &std::path::Path) -> Prefs {
     let mut prefs = Prefs::default();
     let Some(obj) = v.as_object() else {
-        // 不是对象：等价于 Lua 里 `type(v) ~= "table"` 的那几支，一律按没存过来处理。
-        return prefs;
+        // 不是对象：旧 plugin_store 判成读取失败（Lua 里 type(v) ~= "table" 的那几支）。
+        // 原先静默返回默认值 —— 而「文件里是一份 JSON、只是形状不对」恰恰是下一次保存会覆盖掉它的形状。
+        let kind = match v {
+            Value::Null => "null",
+            Value::Bool(_) => "布尔值",
+            Value::Number(_) => "数字",
+            Value::String(_) => "字符串",
+            Value::Array(_) => "数组",
+            Value::Object(_) => "对象",
+        };
+        tracing::warn!(
+            "记账偏好内容不是一个对象（{}）：读到{kind}",
+            where_path.display()
+        );
+        return blocked(where_path, &format!("内容不是 JSON 对象（读到{kind}）"));
     };
     if let Some(t @ ("支出" | "收入")) = obj.get("last_type").and_then(Value::as_str) {
         prefs.last_type = t.to_string();

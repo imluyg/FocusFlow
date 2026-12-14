@@ -859,23 +859,22 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
     }
     // 附属库同样纳入备份与轮转（命名沿用 focusflow_{组名}_{时间戳}.db，
     // rotate_backups 按**整段库名**分组，"edge_history" 这种带下划线的名字各自成组）。
-    // 已停用插件的数据默认跳过：其库不再被写入，备份它只会白占轮转名额。
+    //
+    // **不再按旧 `[plugins] disabled` 跳过内置库**（R-05）：P5 之后没有插件运行时，
+    // 页面无法再把一个被旧配置"停用"的内置库重新启用，而那些库仍照常在写 —— 跳过就是
+    // 永久不备份，用户直到要恢复那天才发现包里没有那一份。旧 `[plugins] disabled` 与
+    // `[database] backup_disabled_plugins` 因此都不再参与这一条路：盘上有几个
+    // `focusflow_*.db` 就备份几个（该键与段落在 config.ini 里继续被容忍、不改不删）。
     let config = crate::config::instance();
-    let disabled = disabled_plugin_stems(config);
-    let force_aux = config.get_bool("database", "backup_disabled_plugins", false);
     let (aux_paths, aux_gap) = auxiliary_db_paths();
     listing_gaps.extend(aux_gap);
-    for (name, stem, src) in aux_paths {
+    for (name, src) in aux_paths {
         if !src.exists() {
             // 名单来自目录枚举：进不了名单的才叫"没建过库"。列出来之后消失，这一轮
             // 就真的没备份到它，回执不能念「完成」。
             let note = aux_missing_note(&name);
             tracing::error!("{note}（{}）", src.display());
             failed.push(note);
-            continue;
-        }
-        if !should_backup_aux(&stem, &disabled, force_aux) {
-            tracing::debug!("跳过已停用插件的数据备份: {name}（{stem}）");
             continue;
         }
         let dst = paths::backup_dir().join(format!("focusflow_{name}_{timestamp}.db"));
@@ -922,6 +921,10 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
     // 应用归类（F-3）与别名同族：一条条点出来的用户数据，库里没有第二份。
     backup_categories_snapshot(&timestamp);
     rotate_categories_backups(max_backups.max(1) as usize, alias_frozen);
+    // 记账偏好（R-04）：模板/预算/上次分类是库外唯一一份；迁移后旧 state.json 不再更新，
+    // 不单独快照就等于这份用户数据没有任何副本。失败并入 `failed`（回执不许念「完成」）。
+    let _ = backup_accounting_prefs_snapshot(&timestamp, &mut failed, &mut backed_up);
+    rotate_accounting_prefs_backups(max_backups.max(1) as usize, alias_frozen);
     rotate_state_backups(max_backups.max(1) as usize, alias_frozen);
     if !backed_up.is_empty() {
         let mut policy = RetentionPolicy::from_config(config);
@@ -1104,6 +1107,92 @@ pub(crate) fn backup_categories_snapshot(timestamp: &str) {
     );
 }
 
+/// `backup/` 里记账偏好快照的文件名前缀。
+pub(crate) const ACCOUNTING_PREFS_PREFIX: &str = "focusflow_accounting_prefs_";
+
+/// 给 `data/accounting_prefs.json` 留一份快照（R-04）：模板、预算、上次分类是库外唯一的一份。
+///
+/// 为什么要单独一条：偏好从 `data/plugins/state/accounting_plugin/state.json` 搬到了数据目录
+/// 根上，原先那条「插件状态整目录逐文件快照」因此再也扫不到它 —— 迁移之后旧文件不再更新，
+/// 备份里只剩迁移前那份旧值，而新文件一个备份都没有。
+///
+/// 四种结局分开（与别名/归类同口径）：新用户没有这份文件（静默）、内容与最新一份逐字节相同
+/// （静默）、**读不出来 / 写不进去 / 校验不过**（error + 并入 `failed`，回执不许念「完成」）、
+/// 内容不是合法 JSON（**照样留档** —— 那是现场，删了就没法对账 —— 但记一句 error）。
+///
+/// 返回值只给用例看「这一轮有没有缺口」；日志与 `failed` 都已经在里面写过了。
+pub(crate) fn backup_accounting_prefs_snapshot(
+    timestamp: &str,
+    failed: &mut Vec<String>,
+    backed_up: &mut Vec<std::path::PathBuf>,
+) -> Option<String> {
+    let src = crate::accounting::prefs::path();
+    let bytes = match std::fs::read(&src) {
+        Ok(b) => b,
+        // 没用过记账就没有这份文件：这不是缺口。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            let note = format!(
+                "记账偏好（{}）这次读不出来（{e}）—— 这一份没进本次备份",
+                src.display()
+            );
+            tracing::error!("{note}");
+            failed.push("记账偏好（accounting_prefs.json）".to_string());
+            return Some(note);
+        }
+    };
+    match prev_snapshot(&bytes, ACCOUNTING_PREFS_PREFIX) {
+        PrevAlias::Same => return None,
+        // 结论不变（照样留一份，宁可重复也不丢掉这次改动），要修的只是「它得说一声」。
+        PrevAlias::Unreadable(why) => {
+            tracing::warn!("记账偏好快照：{why}，这次按「内容变了」处理，可能多留一份相同的快照")
+        }
+        PrevAlias::Absent | PrevAlias::Changed => {}
+    }
+    let dst = paths::backup_dir().join(format!("{ACCOUNTING_PREFS_PREFIX}{timestamp}.json"));
+    if let Err(e) = std::fs::write(&dst, &bytes) {
+        let note = format!("记账偏好快照写入失败（{}）: {e}", dst.display());
+        tracing::error!("{note}");
+        failed.push("记账偏好（accounting_prefs.json）".to_string());
+        return Some(note);
+    }
+    // 与插件状态那一族同一手：写出去的是半截时（盘满、同步盘插队），读回来比一次是唯一的发现途径。
+    match std::fs::read(&dst) {
+        Ok(back) if back == bytes => {
+            backed_up.push(dst);
+            if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+                let note = format!(
+                    "记账偏好内容不是合法 JSON（{}）：坏的那份仍原样留在备份包里，可人工对账",
+                    src.display()
+                );
+                tracing::error!("{note}");
+                return Some(note);
+            }
+            None
+        }
+        Ok(_) => {
+            let _ = remove_backup(&dst);
+            let note = format!(
+                "记账偏好快照校验不过（{}）：读回来与源文件不一样，那份坏备份已删掉",
+                dst.display()
+            );
+            tracing::error!("{note}");
+            failed.push("记账偏好（accounting_prefs.json）".to_string());
+            Some(note)
+        }
+        Err(e) => {
+            let _ = remove_backup(&dst);
+            let note = format!(
+                "记账偏好快照校验没做成（{}）: {e}，那份没能验的备份已删掉",
+                dst.display()
+            );
+            tracing::error!("{note}");
+            failed.push("记账偏好（accounting_prefs.json）".to_string());
+            Some(note)
+        }
+    }
+}
+
 fn backup_json_snapshot(src: &std::path::Path, prefix: &str, label: &str, timestamp: &str) {
     let bytes = match std::fs::read(src) {
         Ok(b) => b,
@@ -1143,6 +1232,11 @@ pub(crate) fn rotate_alias_backups(keep: usize, freeze: bool) {
 /// 应用归类快照的轮转：与别名同口径（按内容去重，留最近 N 份）。
 pub(crate) fn rotate_categories_backups(keep: usize, freeze: bool) {
     rotate_json_backups("focusflow_categories_", "应用归类", keep, freeze);
+}
+
+/// 记账偏好快照的轮转：与别名/归类同口径（按内容去重、留最近 N 份；异常体检冻结时一份都不删）。
+pub(crate) fn rotate_accounting_prefs_backups(keep: usize, freeze: bool) {
+    rotate_json_backups(ACCOUNTING_PREFS_PREFIX, "记账偏好", keep, freeze);
 }
 
 fn rotate_json_backups(prefix: &str, label: &str, keep: usize, freeze: bool) {

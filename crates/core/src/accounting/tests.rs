@@ -36,6 +36,36 @@ fn normalize_date_filter_pads_and_rejects_junk() {
     assert_eq!(norm("2026-2-30"), None, "数字都对但日子不存在");
     assert_eq!(norm("昨天"), None, "认不出来必须报出来");
 }
+
+/// R-13：分隔符口径照旧 Lua 的 `^(%d+)%D+(%d+)%D+(%d+)$` —— 中间任意非数字都算分隔。
+///
+/// 原生化时只认 `-`/`/`/`.`，于是用户手写的 `2026 9 1`、`2026年9月1`、`2026--09--01`
+/// 一律「认不出来」：筛选与盈亏范围静默不筛、快速记账的 `@日期` 直接拒绝。
+#[test]
+fn dates_with_free_separators_match_the_old_parser() {
+    let norm = |s: &str| super::normalize_date_filter(s);
+    for raw in [
+        "2026 9 1",
+        "2026年9月1",
+        "2026--09--01",
+        "2026.9.1",
+        "2026/9/1",
+        "2026-9-1",
+    ] {
+        assert_eq!(
+            norm(raw).as_deref(),
+            Some("2026-09-01"),
+            "{raw} 要归一到补零形态"
+        );
+    }
+    // 首尾必须是数字：旧正则锚到两端，`-2026-9-1` / `2026-9-1x` / `2026年9月1日` 都不认。
+    assert_eq!(norm("-2026-9-1"), None);
+    assert_eq!(norm("2026-9-1x"), None);
+    assert_eq!(norm("2026年9月1日"), None);
+    // 日历校验照旧把着：数字段都对但日子不存在 / 月份越界仍然拒绝。
+    assert_eq!(norm("2026 13 1"), None);
+    assert_eq!(norm("2026 2 30"), None);
+}
 use super::schema::*;
 use super::*;
 

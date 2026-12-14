@@ -111,6 +111,82 @@ fn a_broken_prefs_file_is_reported_and_not_overwritten() {
     );
 }
 
+/// 坏文件读完还要能拦住下一次保存：旧 plugin_store 的 Load::Failed 是同一个口径。
+///
+/// 没有这道闸时的症状：文件坏一次之后，用户记一笔账（save_last）或改个预算，默认值
+/// 整份盖回去 —— 模板、预算、上次分类全没了，而屏上只说「已记一笔」，一句提示都没有。
+#[test]
+fn a_corrupt_prefs_file_is_not_overwritten_by_a_later_save() {
+    let (_lock, _tmp) = isolated("acc_prefs_barrier");
+    std::fs::write(path(), "{oops").unwrap();
+    let mut prefs = load();
+    assert!(
+        prefs.write_blocked.is_some(),
+        "读失败必须留下写屏障，否则后面每一次 save 都会覆盖它"
+    );
+
+    prefs.last_cat = "餐饮".to_string();
+    prefs.budget.total = 500.0;
+    let err = prefs.save().expect_err("读失败之后必须拒绝写盘");
+    assert!(
+        err.contains("没有写盘"),
+        "拒绝的话要说清是「没有写盘」，页面直接拼在「模板没存下来：」后面：{err}"
+    );
+    assert!(
+        err.contains("重启程序"),
+        "还要说清怎么恢复（修好或删掉文件后重启）：{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path()).unwrap(),
+        "{oops",
+        "坏文件一个字节都不许被这次保存动到"
+    );
+}
+
+/// 旧 state.json 读不动（不是「本来就没有」）：既不迁移、也不生成新文件。
+///
+/// 生成新文件就等价于「迁移已完成」：旧文件从此再也不会被读，用户那份还在却再也用不上；
+/// 而新文件里是默认值，之后任何一次保存都落在一份假的偏好上。
+#[test]
+fn a_failed_legacy_read_blocks_migration_write() {
+    let (_lock, _tmp) = isolated("acc_prefs_legacy_fail");
+    // 用同名目录占住这一格：read_to_string 必然失败，且不是 NotFound（那才是「新用户」）。
+    std::fs::create_dir_all(legacy_path()).unwrap();
+    let prefs = load();
+    assert!(prefs.write_blocked.is_some(), "旧文件读不动也要挡写");
+    assert!(
+        !path().exists(),
+        "旧文件读不动时不许生成一份含默认值的新偏好文件"
+    );
+    assert!(prefs.save().is_err());
+    assert!(!path().exists(), "被拒绝的保存更不能把文件造出来");
+}
+
+/// 合法 JSON 但根不是对象：旧 store 判成读取失败，新写法不许当成「没存过」。
+#[test]
+fn a_non_object_prefs_file_is_reported_as_unreadable() {
+    let (_lock, _tmp) = isolated("acc_prefs_not_object");
+    std::fs::write(path(), "[]").unwrap();
+    let prefs = load();
+    assert!(
+        prefs.template_gap.contains("模板这次没读出来"),
+        "{}",
+        prefs.template_gap
+    );
+    assert!(
+        prefs.budget_gap.contains("预算这次没读出来"),
+        "{}",
+        prefs.budget_gap
+    );
+    assert!(prefs.write_blocked.is_some());
+    assert!(prefs.save().is_err());
+    assert_eq!(
+        std::fs::read_to_string(path()).unwrap(),
+        "[]",
+        "形状不对的文件同样不许被覆盖"
+    );
+}
+
 /// 模板逐条校验 + 20 条上限：收下的都能一键记账。
 #[test]
 fn templates_need_name_item_amount_and_type_and_stop_at_twenty() {

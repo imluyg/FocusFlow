@@ -44,6 +44,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\accept\accept-instal
 | `accept-floating.ps1` | 落点=配置 / 默认 104×48 / **搬动没落定时也要扛得住那一拍**（等过 1 秒重画周期再投 `WM_EXITSIZEMOVE`，两条腿：矩形还在 1300,300、配置也写回 1300,300）/ 重启位置还在 / 存 4000 被夹回 1900 / **放在任务栏那一条上的位置不许被抬走**（底边按整屏算，卡片贴到屏幕最底）/ **压在任务栏之上**（z-order 现量，另带一条"尺子自己得排得对"的对照：任务栏要在地面之上）/ 双击唤回收起的主窗 | 15 项 |
 | `accept-theme.ps1` | 深色 24 张 + 浅色 24 张逐视图截图（八个视图含看板与剪贴板）/ 设置页「主题」行当场切换 / 行内 `EDIT` 背景色随主题（取主色，浅色 246,249,255、深色 31,40,59） | 11 项 |
 | `accept-ui.ps1` | 不透明档卡片有落影、卡内没被染灰 / 深色不画阴影但有顶部高光 / 空闲药丸悬停变色 / 药丸与页签是手型、空白是箭头 / 下划线宽度跟文字（四字页签 53 px vs 两字 26 px）/ **自绘标题栏**：标题带 `HTCAPTION`、关闭键 `HTCLIENT` 且悬停变红、左边缘 `HTLEFT`、最大化后客户区变大、还原回 1200×860、最小化/恢复 | 25 项 |
+| `accept-pages.ps1` | 内置页面真窗口：清单四行逐一点开各自那一页（日志 `<id> view_open=1`）/ 每页的「← 返回」回到清单（`<id> reason=back`）/ Esc 也回清单（`<id> reason=esc`）/ 无 error 日志；带 `FOCUSFLOW_INSTANCE_SUFFIX`，可与已安装实例并存 | 12 项 |
 | `accept-board.ps1` | 看板页默认关闭的隐藏布局：夹具 `show_board=false` 时槽 6 打开设置（日志 `点击视图 7`）/ 设置页「看板页」行写回 `show_board=true` 后槽 6 才是设置（第 7 格是「内置页面」） / 再点一次写回 `false` 并回到七格。其余脚本由 `New-AppDir` 钉住显示，按视图下标点击 | 9 项 |
 | `accept-keyboard.ps1` | 键盘焦点框 / Enter 打开设备详情 / Esc 先关弹层、再撤焦点且不藏进托盘 / Ctrl+F 真的叫出并聚焦搜索框 / 停在被截断的设备别名上出一格全文提示 / **右键把那一格的全文写进剪贴板** | 9 项 |
 | `accept-collect.ps1` | 点 5 下 → 今日 +5、速度 >0 / 暂停后不再涨、速度归 0 / 继续再 +5 / 退出 flush + 退出备份 / core 日志「数据库已关闭」 | 14 项 |
@@ -67,10 +68,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\accept\accept-instal
 > 还有一条同源的坑：新版默认在采集，占着的实例会把脚本注入的点击记进**它自己的库**。
 > 所以 GUI 套件要跑在"这台机器只有一个实例"的前提下 —— 这是产品行为，不是量具的毛病。
 
+> **跑 `accept-installer.ps1` 要用系统默认 `TEMP`**：别按 cargo 的习惯把 `TEMP/TMP` 指到工作区 `tmp\tt`。
+> 实测那样做时 NSIS 卸载器自拷贝出的 worker（`$TEMP\~nsuN.tmp\Un.exe`）不执行 —— 13 条 FAIL 而安装目录/注册表原样留着；
+> 同一份安装包改回默认 TEMP 后 33 项全绿。
+>
 > **2026-12-14（P5 + P6）之后**：插件运行时、插件页的安装/授权/详情、`focusflow-plugin` 工具都已删掉，
 > 验它们的那四份脚本（`accept-plugins` / `accept-plugsel` / `accept-install` / `accept-plugclip`）连同本节对应行
 > 一并不再维护；`accept-keyboard.ps1` 的截断提示改用**设备别名**那一格，`accept-board.ps1` 的第七格措辞改成
-> 「内置页面」。四个内置页的真窗口验收改由 `accept-smoke` / `accept-ui` 与 `docs/plugin-native-baseline/shots/native-p5-*.png` 承担。
+> 「内置页面」。四个内置页分两层覆盖：
+> 页面逻辑、关面板清态与字段回写由 core 的 `panels::tests`（`every_builtin_page_renders_closes_and_echoes_its_fields` 等）钉住；
+> 桌面端接线由 `tests/view_wiring_tests.rs` / `tests/plugin_view_lifecycle_tests.rs` 的源码守卫钉住；
+> 真窗口的「清单四行点开各自那一页、返回/Esc 回清单」由 `accept-pages.ps1` 承担（2026-12-14 本机 12 项全过）。
 
 `accept-hotkey.ps1` 断言的也是日志里的 ASCII 片段（`toggle_window = ctrl+alt+7` 这类）：
 注入的键盘到不了低级钩子（下面坑 1），按不出热键，所以它验的是「真正注册的那把 ==
