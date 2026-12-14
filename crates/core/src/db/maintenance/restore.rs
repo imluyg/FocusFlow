@@ -22,6 +22,47 @@ use std::path::{Path, PathBuf};
 /// 正在被写线程打开的库，只留标记，下次启动早期执行。
 pub const PENDING_RESTORE_FILE: &str = "restore.pending";
 
+/// 同目录临时文件 → 目标的原子替换（恢复备份用；原先与插件安装共用一份）。
+///
+/// 目标在 ⇒ `ReplaceFileW`（目标那一份要么原样、要么整个换成新的，没有中间态）；
+/// 目标不在 ⇒ `rename`。Windows 上 rename 到已存在的文件会失败，所以两条都要。
+fn replace_file(tmp: &Path, target: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+
+        let wide = |path: &Path| -> Vec<u16> {
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        if target.exists() {
+            let target_wide = wide(target);
+            let tmp_wide = wide(tmp);
+            unsafe {
+                ReplaceFileW(
+                    PCWSTR(target_wide.as_ptr()),
+                    PCWSTR(tmp_wide.as_ptr()),
+                    PCWSTR(std::ptr::null()),
+                    REPLACE_FILE_FLAGS(0),
+                    None,
+                    None,
+                )
+            }
+            .map_err(|e| format!("{} 原子替换失败：{e}", target.display()))
+        } else {
+            std::fs::rename(tmp, target).map_err(|e| format!("{} 换名失败：{e}", target.display()))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, target).map_err(|e| format!("{} 换名失败：{e}", target.display()))
+    }
+}
+
 /// 备份目录里的一份库。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupFile {
@@ -276,7 +317,7 @@ pub fn restore_set(stamp: &str) -> std::result::Result<RestoreReport, String> {
                 snapshot_state(&snapshot)
             ));
         }
-        if let Err(e) = crate::plugins::install::replace_file(&tmp, &target) {
+        if let Err(e) = replace_file(&tmp, &target) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!(
                 "{name} 没换成（{e}）；已换了 {restored:?}；{}",

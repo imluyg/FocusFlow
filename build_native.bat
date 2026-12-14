@@ -33,7 +33,6 @@ REM reusing it would ship those leftovers inside the zip and the installer.)
 set DIST=%ROOT%dist\FocusFlow-%VERSION%
 if exist "%DIST%" rmdir /s /q "%DIST%"
 mkdir "%DIST%"
-mkdir "%DIST%\plugins\builtin"
 mkdir "%DIST%\data"
 copy /y "%ROOT%target\release\FocusFlow.exe" "%DIST%\FocusFlow.exe" >nul
 REM No assets\ in the package: build.rs embeds assets\focusflow.ico into the exe as its
@@ -42,10 +41,8 @@ REM files again only duplicated the icon (and a .png no code reads) inside the z
 REM No config.ini in the package: the repo-root one is gitignored and is the developer's
 REM local file, so it drifts from default_config() (e.g. scroll_burst_window 0.8 vs 0.25).
 REM The app writes the code defaults on first run, which is what a fresh install should get.
-REM Builtin modules ship under plugins\builtin\ (read-only-as-shipped, never backed up);
-REM user-installed scripts live in the data dir (data\plugins\). The flat plugins\ is only
-REM a migration source now, so the app never has to write into Program Files to load a plugin.
-copy /y "%ROOT%crates\core\plugins\*.lua" "%DIST%\plugins\builtin\" >nul
+REM P5 之后没有任何 .lua 要随包发了：内置页面编在 exe 里。安装目录不留 plugins\；
+REM 用户的 data\plugins\（旧脚本、旧 state）既不删也不读，只跟着数据目录走。
 
 echo [3/5] Packing portable zip...
 set ZIP=%ROOT%dist\FocusFlow-%VERSION%-win64.zip

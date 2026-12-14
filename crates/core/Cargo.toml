@@ -36,7 +36,7 @@ winreg = "0.56"
 rdev = "0.5"
 
 # Lua 脚本（插件系统）
-mlua = { version = "0.10", features = ["lua54", "vendored"] }
+
 
 # 截图的 PNG 编码。只用编码器，不引 image 那种全家桶。
 # 版本已在依赖图里（经 tray-icon/muda 传递），加直接依赖不引入新的 crate 集合。

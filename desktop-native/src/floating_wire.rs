@@ -87,18 +87,8 @@ pub(crate) fn toggle_theme(hwnd: HWND) -> String {
 /// 过去每次都留在缓冲区里没了**。CLI 那条路早就显式收（`crates/cli/src/main.rs` 里
 /// 写着同样的理由），原生端当时漏了 —— 而排查崩溃与"退出没退干净"靠的正是日志的尾巴。
 pub(crate) fn quit_app(hwnd: HWND) {
-    // 插件存储是按 300ms 去抖落盘的：最后一次改动可能还停在内存里。退出前先把它们问一次，
-    // 顺序不能反 —— 后面那句退出备份要把盘上的那份收进包里，内存里有而盘上没有，
-    // 收进去的就是旧的那一份（用户看到的症状是"刚存的一条没了"）。
-    for why in focusflow_core::plugins::plugin_store::flush_all() {
-        tracing_note(&format!("退出前插件存储没落盘：{why}"));
-    }
-    // 台账那份同一个理由：常驻插件退出时不走卸载那条路，而 `health.json` 就是为了
-    // "重启之后还查得到这一场跑了什么、坏在哪"。也要排在退出备份之前 —— `plugins/state/`
-    // 会一起收进备份包，内存里有而盘上没有的，收进去的就是旧的那一份。
-    for why in focusflow_core::plugins::plugin_health::flush_all() {
-        tracing_note(&format!("退出前插件台账没落盘：{why}"));
-    }
+    // P5 拆掉插件运行时之后，退出这一路没有"插件存储去抖落盘"要问了：
+    // 内置页面用的是 SQLite 与 config，采集侧的落库在 `collect::shutdown` 里。
     // 最后补一次几何：拖完最后一下马上退出、最大化之后直接退出，都不经过 `WM_EXITSIZEMOVE`。
     save_main_geometry(hwnd);
     clipboard_popup::destroy();

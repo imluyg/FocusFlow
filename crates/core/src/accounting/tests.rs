@@ -358,23 +358,25 @@ fn the_records_column_does_not_void_what_the_declared_one_read() {
 
 /// 接线守卫：这个"原因"必须一路走到那句印在屏上的话。
 ///
-/// 宿主只交清单、或插件接不住，Rust 侧上面那两条照样全绿，而面板继续把
+/// 宿主只交清单、或页面接不住，Rust 侧上面那两条照样全绿，而面板继续把
 /// "没读到"印成"暂无子分类" —— 这一族的病状从来都在最后一环，不在判据里。
+/// P5 之后这一环是 panels/accounting：「分类管理」必须接住 subs_readout 交回的
+/// 第二个返回值，读不全时不许照印「暂无子分类」。
 #[test]
 fn the_gap_reaches_the_panel_that_prints_the_claim() {
-    let wired = include_str!("../plugins/host/mod.rs").replace("\r\n", "\n");
+    let panel = include_str!("../panels/accounting/manage.rs").replace("\r\n", "\n");
     assert!(
-        wired.contains("accounting::subcategories_readout(&cat)"),
-        "插件那一路又回到只拿清单、丢掉原因的 get_subcategories"
-    );
-    let lua = include_str!("../../plugins/accounting_plugin.lua");
-    assert!(
-        lua.contains("local all_subs, sub_gap = subs(m_cat)"),
+        panel.contains("let (subs, sub_gap) = subs_readout("),
         "「分类管理」那一页没接住原因"
     );
     assert!(
-        lua.contains(r#"if sub_gap ~= "" then"#),
+        panel.contains("if !sub_gap.is_empty()"),
         "没读全时那句「暂无子分类」又照印不误"
+    );
+    let mod_src = include_str!("../panels/accounting/mod.rs").replace("\r\n", "\n");
+    assert!(
+        mod_src.contains("crate::accounting::subcategories_readout(cat)"),
+        "页面那一路又回到只拿清单、丢掉原因的接口"
     );
 }
 
@@ -759,21 +761,22 @@ fn the_category_type_says_which_question_it_answered() {
         "这一轮的错要出声，而且要说清是打不开导致的读不出来: {logs:?}"
     );
 
-    // 形状腿：宿主给插件的那条通道必须把原因一起交出去（只回一个字符串就等于又折一次）
-    let src = include_str!("../plugins/host/mod.rs").replace("\r\n", "\n");
-    let at = src
-        .find("let acc_cat_type = lua.create_function")
-        .expect("accounting_category_type 的注册处找不到了（判据要跟着改）");
-    let body = &src[at..at + src[at..].find("})?;").expect("这个注册块切不出来")];
+    // 形状腿：页面那一层必须把三种结局分开（只留一个字符串就等于又折一次）
+    let panel = include_str!("../panels/accounting/manage.rs").replace("\r\n", "\n");
     assert!(
-        body.contains("Unreadable(why) => (String::new(), why)"),
-        "读不出来的那条必须把原因放进第二个返回值，插件才有两种结局可分"
+        panel.contains("CategoryType::Unreadable(why) =>"),
+        "读不出来的那条没把原因接住，页面就没有两种结局可分"
     );
-    assert_eq!(
-        body.matches("accounting::CategoryType::").count(),
-        3,
-        "三种结局各有一条映射，少一条就是又被折起来了"
-    );
+    for arm in [
+        "CategoryType::Unreadable(why) =>",
+        "CategoryType::Value(t) =>",
+        "CategoryType::Absent =>",
+    ] {
+        assert!(
+            panel.contains(arm),
+            "三种结局各要有一条映射，缺了这一条就是又被折起来了：{arm}"
+        );
+    }
 }
 
 /// 「距今多久」答不上来时要说是**哪一条、为什么**，不许一行都不拼。

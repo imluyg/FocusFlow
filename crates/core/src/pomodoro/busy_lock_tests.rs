@@ -305,7 +305,7 @@ fn keys_are_counted_before_the_writer_flushes_or_the_plugin_pumps() {
     let _dir = crate::paths::test_app_dir("pomo_key_tail");
     init_db().unwrap();
     let timer = PomodoroTimer::new();
-    crate::plugins::host::set_pomodoro_for_test(timer.clone());
+    crate::pomodoro::runtime::set_for_test(timer.clone());
     timer.start_work().expect("计时线程应可用");
     tick_once(&timer.state, 5, Local::now());
 
@@ -321,7 +321,7 @@ fn keys_are_counted_before_the_writer_flushes_or_the_plugin_pumps() {
 
     writer.stop_and_wait();
     timer.shutdown();
-    crate::plugins::host::reset_pomodoro_for_test();
+    crate::pomodoro::runtime::reset_for_test();
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn keys_after_auto_break_do_not_move_back_into_the_finished_work_session() {
     let _dir = crate::paths::test_app_dir("pomo_key_phase");
     init_db().unwrap();
     let timer = PomodoroTimer::new();
-    crate::plugins::host::set_pomodoro_for_test(timer.clone());
+    crate::pomodoro::runtime::set_for_test(timer.clone());
     timer.start_work().expect("计时线程应可用");
     tick_once(&timer.state, 5, Local::now());
     let writer = crate::db::DbWriter::start(std::time::Duration::from_secs(3600)).unwrap();
@@ -350,7 +350,7 @@ fn keys_after_auto_break_do_not_move_back_into_the_finished_work_session() {
     assert_eq!(rest.key_count, 0, "休息阶段按键不能记回已完成的工作段");
     writer.stop_and_wait();
     timer.shutdown();
-    crate::plugins::host::reset_pomodoro_for_test();
+    crate::pomodoro::runtime::reset_for_test();
 }
 
 /// 落库失败要留下原因给面板，并且下一次成功落库后清掉这条旧账。

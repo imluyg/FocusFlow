@@ -79,7 +79,7 @@ pub fn record_key(key_name: &str) {
 
 /// 拆掉当前番茄会话：落盘进行中的阶段并结束计时线程（重新启用会再起）。
 ///
-/// 与「谁在用」那一侧分开：本函数只管计时器本体，名册在 `plugins::host`。
+/// 只计时器本体：谁在用它由调用方自己记账。
 pub fn shutdown() {
     let timer = TIMER.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(t) = timer {

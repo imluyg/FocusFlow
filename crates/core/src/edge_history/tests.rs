@@ -786,27 +786,25 @@ fn the_two_edge_failures_are_told_apart_in_the_state_channel() {
     reset_slot();
 }
 
-/// 跨语言契约：内置挂件对每个要提示的状态都得有句话。
+/// 页面契约：四种状态各说一句，少一条的症状只是"面板上什么都不说"。
 ///
-/// 少一条不报错，症状只是"面板上什么都不说" —— 那正是这一族缺陷的形状。
-/// 顺带钉住 `write_fail` 那句话不许叫用户去关 Edge。
+/// P5 之后这句话的落点是 panels/edge.rs（原先在随包 .lua 里）。顺带钉住
+/// `write_fail` 那一支不许叫用户去关 Edge，`no_source` 也不许复用 `fail` 的话术。
 #[test]
 fn the_bundled_widget_has_a_line_for_each_failing_state() {
-    let lua = include_str!("../../plugins/edge_history_plugin.lua");
+    let src = include_str!("../panels/edge.rs").replace("\r\n", "\n");
     for state in ["running", "fail", "write_fail", "no_source"] {
-        let needle = format!("state == \"{state}\"");
+        let needle = format!("\"{state}\" => Some(");
         assert!(
-            lua.contains(&needle),
-            "挂件没有处理 `edge_refresh_state` 交出的 {state}：{needle}"
+            src.contains(&needle),
+            "页面没有处理 `edge_refresh_state` 交出的 {state}：{needle}"
         );
     }
-    let at = lua
-        .find("state == \"write_fail\"")
-        .expect("上一轮已经确认有了");
-    // 只取这一支（到下一个 `elseif` 之前）：下一支 `fail` 的提示里正好有
-    // "Edge 后台进程" 那句，整段去比会把两支混成一支
-    let rest = &lua[at..];
-    let chunk = &rest[..rest.find("elseif").unwrap_or(rest.len())];
+    let at = src
+        .find("\"write_fail\" => Some(")
+        .expect("上面已经确认有了");
+    let rest = &src[at..];
+    let chunk = &rest[..rest.find("\"fail\" =>").unwrap_or(rest.len())];
     assert!(
         !chunk.contains("Edge 后台进程"),
         "写不进自己缓存那一支不该叫用户去关 Edge：{chunk}"
@@ -816,13 +814,13 @@ fn the_bundled_widget_has_a_line_for_each_failing_state() {
         "要把问题指到本程序的统计目录上：{chunk}"
     );
 
-    // no_source 那一支不许复用 `fail` 的话术：路径是写死的 `User Data\Default`，
+    // no_source 那一支不许复用 fail 的话术：路径是写死的 User Data\Default，
     // 没装 Edge / 别的 Profile / 便携版都会走到这里，而"关掉 Edge 再试"对它们没用。
-    let ns_at = lua
-        .find("state == \"no_source\"")
-        .expect("挂件没有 no_source 这一支");
-    let ns_rest = &lua[ns_at..];
-    let ns_chunk = &ns_rest[..ns_rest.find("end").expect("这一支没有收尾")];
+    let ns_at = src
+        .find("\"no_source\" => Some(")
+        .expect("页面没有 no_source 这一支");
+    let ns_rest = &src[ns_at..];
+    let ns_chunk = &ns_rest[..ns_rest.find("};").expect("这一支没有收尾")];
     assert!(
         !ns_chunk.contains("请稍后重试") && !ns_chunk.contains("Edge 后台进程"),
         "没找到库那一支不该叫用户去关 Edge、再试一次: {ns_chunk}"

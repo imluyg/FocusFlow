@@ -21,7 +21,6 @@ pub mod logger;
 pub mod migration;
 pub mod panels;
 pub mod paths;
-pub mod plugins;
 pub mod pomodoro;
 pub mod rest;
 pub mod reveal;

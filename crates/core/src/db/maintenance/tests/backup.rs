@@ -1627,20 +1627,20 @@ fn auxiliary_databases_are_discovered_not_listed() {
     );
 }
 
-/// 随包的四个附属库名字仍然对得上盘上的插件文件（改名要在这里红，别静默退化）。
+/// 随包的四个附属库名字仍然对得上内置页面的 id（改名要在这里红，别静默退化）。
+///
+/// P5 之前这一针对的是盘上的 `.lua` 文件名；插件运行时拆掉之后，附属库的主人就是
+/// 内置页面，所以改对 `panels::Registry::builtin()` 的 id 清单。
 #[test]
-fn aux_db_plugin_stems_match_plugin_files() {
+fn aux_db_stems_match_builtin_pages() {
+    let registry = crate::panels::Registry::builtin();
     for name in ["accounting", "pomodoro", "scheduler", "edge_history"] {
-        let stem = format!("{name}_plugin");
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("plugins")
-            .join(format!("{stem}.lua"));
         assert!(
-            path.exists(),
-            "附属库 {name} 对应的插件文件不存在: {}（改名后停用跳过这一条会认不出）",
-            path.display()
+            registry.has(name),
+            "附属库 {name} 对应的内置页面不存在（停用跳过那一条会认不出）"
         );
         // 反向腿：这条判据本身要能被满足 —— 停用那一项必须真能命中这个名字
+        let stem = format!("{name}_plugin");
         let disabled = vec![stem.clone()];
         assert!(
             !should_backup_aux(name, &disabled, false),

@@ -113,7 +113,8 @@ Section "Uninstall"
     Delete "$INSTDIR\focusflow.log"
     Delete "$INSTDIR\focusflow.log.1"
     Delete "$INSTDIR\uninstall.exe"
-    RMDir /r "$INSTDIR\plugins"
+    ; P5 之后安装目录里不再有 plugins\（内置页面编在 exe 里），这一条也一并撤掉：
+    ; 用户若自己往里放过东西，卸载的"保留资料"那一档不该替他删。
     RMDir /r "$INSTDIR\logs"
     RMDir "$INSTDIR"
 
