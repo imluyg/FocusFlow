@@ -76,6 +76,15 @@ pub(crate) fn board_on_cfg() -> bool {
     focusflow_core::config::instance().get_bool("gui", "show_board", false)
 }
 
+/// 内置页面清单的用户顺序（逗号分隔的页面 id）；缺省按注册顺序。
+pub(crate) fn panel_order_cfg() -> String {
+    focusflow_core::config::instance().get_or(
+        "gui",
+        "panel_order",
+        "pomodoro,scheduler,accounting,edge_history",
+    )
+}
+
 /// 页签那一排的顶边。所有页面同一位置：统计卡只在部分页出现，页签不跟着上下跳。
 pub(crate) const TAB_ROW_TOP: f32 = 84.0;
 /// 五张统计卡的顶边与高度（120..198），只在排行与活跃分析页画。

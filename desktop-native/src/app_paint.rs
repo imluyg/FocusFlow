@@ -358,6 +358,7 @@ impl App {
             // App::new 里无条件执行，与窗口显不显示无关。
             focusflow_core::panels::scheduler::start_at_app_boot();
             let panels = focusflow_core::panels::Registry::builtin();
+            let panel_entries = panels.entries_with_order(&panel_order_cfg());
             let board_on = board_on_cfg();
             Ok(Self {
                 d2d,
@@ -423,7 +424,7 @@ impl App {
                 // 注册表只建一份：原先这里建两次（第一份取完 entries 就丢），将来面板
                 // 构造函数一旦有副作用就会被调两遍。与下面那句启动钩子同一个理由 ——
                 // 「构造内置页面」就是「启动」这一步，不该两份。
-                panel_entries: panels.entries(),
+                panel_entries,
                 panels,
                 panel_was: None,
                 panel_view: None,

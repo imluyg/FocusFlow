@@ -309,6 +309,21 @@ impl App {
             let section_top = content_top(V_PLUGINS) + 44.0;
             for (i, entry) in self.panel_entries.iter().enumerate() {
                 if hit(builtin_page_rect(w, section_top, i), x, y) {
+                    let actions = builtin_page_actions(w, section_top, i);
+                    let len = self.panel_entries.len();
+                    let target = if hit(actions.pin, x, y) {
+                        Some(0)
+                    } else if hit(actions.up, x, y) {
+                        Some(i.saturating_sub(1))
+                    } else if hit(actions.down, x, y) {
+                        Some((i + 1).min(len.saturating_sub(1)))
+                    } else {
+                        None
+                    };
+                    if let Some(to) = target {
+                        self.move_panel_entry(hwnd, i, to);
+                        return;
+                    }
                     tracing_note(&format!("点击内置页面 {i} at ({x:.0},{y:.0})"));
                     self.open_panel_view(hwnd, entry.id);
                     return;

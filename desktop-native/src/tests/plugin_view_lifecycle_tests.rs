@@ -49,6 +49,31 @@ fn the_builtin_page_rows_hover_and_click_the_same_rect() {
     );
 }
 
+/// 清单行右侧的 置顶/上移/下移 三颗按钮必须在自己的行内、互不重叠，
+/// 也不能压到行尾的「打开」那一格。
+#[test]
+fn the_builtin_page_reorder_buttons_stay_inside_their_row() {
+    let w = 1200.0;
+    let top = crate::content_top(crate::V_PLUGINS) + 44.0;
+    let r = crate::builtin_page_rect(w, top, 0);
+    let a = crate::builtin_page_actions(w, top, 0);
+    for (name, b) in [("pin", a.pin), ("up", a.up), ("down", a.down)] {
+        assert!(
+            b.left >= r.left && b.right <= r.right && b.top >= r.top && b.bottom <= r.bottom,
+            "{name} 按钮越出了行矩形: {b:?} vs {r:?}"
+        );
+    }
+    assert!(
+        a.pin.right < a.up.left && a.up.right < a.down.left,
+        "排序按钮互相重叠"
+    );
+    assert!(
+        a.down.right <= r.right - 60.0,
+        "排序按钮压到了行尾的「打开」那一格"
+    );
+    assert_eq!(a.pin, crate::builtin_page_actions(w, top, 0).pin);
+}
+
 /// R-15：`refresh_ms() == 0` 是「不按时间自刷」，不是「每 0ms 到期」。
 ///
 /// 旧 `Cadence::due` 对 0 答 false；原生化后写成 `elapsed >= ms`，将来任何一页把

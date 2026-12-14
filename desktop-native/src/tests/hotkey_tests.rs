@@ -103,8 +103,8 @@ fn a_config_write_that_failed_is_said_out_loud() {
     );
     assert_eq!(
         flat.matches("set_now(").count(),
-        13,
-        "写点没都换成能问出结局的那一条调用，实得 {}",
+        14,
+        "写点没都换成能问出结局的那一条调用（含内置页面排序的 gui.panel_order），实得 {}",
         flat.matches("set_now(").count()
     );
 }

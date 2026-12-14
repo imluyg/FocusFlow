@@ -11,6 +11,26 @@ pub(crate) fn builtin_page_rect(w: f32, top: f32, i: usize) -> D2D_RECT_F {
     rect(32.0, top + 24.0 + i as f32 * 46.0, w - 64.0, 42.0)
 }
 
+/// 内置页面清单行右侧的排序按钮：置顶 / 上移 / 下移。
+/// 画、悬停、点击都从这一份几何取矩形（行尾的「打开」仍占最右那一格）。
+pub(crate) struct BuiltinPageActions {
+    pub(crate) pin: D2D_RECT_F,
+    pub(crate) up: D2D_RECT_F,
+    pub(crate) down: D2D_RECT_F,
+}
+
+pub(crate) fn builtin_page_actions(w: f32, top: f32, i: usize) -> BuiltinPageActions {
+    let r = builtin_page_rect(w, top, i);
+    let bw = 44.0;
+    let gap = 6.0;
+    let y = r.top + 9.0;
+    // 「打开」文字占 r.right-60 .. r.right-12，按钮排在它左边。
+    let down = rect(r.right - 60.0 - 8.0 - bw, y, bw, 24.0);
+    let up = rect(down.left - gap - bw, y, bw, 24.0);
+    let pin = rect(up.left - gap - bw, y, bw, 24.0);
+    BuiltinPageActions { pin, up, down }
+}
+
 /// 左表的几何：画图与命中测试共用同一份，避免两处各算一套坐标。
 ///
 /// 数字列一律给**右沿**、按右对齐画：这块 UI 不按矩形裁切（`NO_WRAP` 且不设

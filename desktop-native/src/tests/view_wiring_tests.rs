@@ -132,7 +132,10 @@ fn the_landing_rows_go_to_the_matching_ranking_page() {
 fn the_builtin_page_list_clicks_and_closes_through_one_path() {
     let f = flat(&prod());
     assert!(
-        f.contains("ifhit(builtin_page_rect(w,section_top,i),x,y){tracing_note(&format!(\"点击内置页面{i}at({x:.0},{y:.0})\"));self.open_panel_view(hwnd,entry.id);return;}"),
+        f.contains("ifhit(builtin_page_rect(w,section_top,i),x,y){")
+            && f.contains("letactions=builtin_page_actions(w,section_top,i);")
+            && f.contains("self.move_panel_entry(hwnd,i,to);")
+            && f.contains("self.open_panel_view(hwnd,entry.id);"),
         "清单点击没有走 `builtin_page_rect` + `open_panel_view(entry.id)`：画与点会各算一套"
     );
     assert!(

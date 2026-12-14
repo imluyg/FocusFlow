@@ -83,6 +83,27 @@ impl Registry {
             .collect()
     }
 
+    /// 按用户保存的顺序出清单（`gui.panel_order`，逗号分隔的页面 id）。
+    /// 不认识的 id、重复项一律忽略；清单里没写到的页面按注册顺序补在后面 ——
+    /// 以后新增内置页时老配置不会把它藏掉。
+    pub fn entries_with_order(&self, order: &str) -> Vec<PanelEntry> {
+        let all = self.entries();
+        let mut out: Vec<PanelEntry> = Vec::new();
+        for id in order.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(entry) = all.iter().find(|e| e.id == id) {
+                if !out.iter().any(|e| e.id == entry.id) {
+                    out.push(*entry);
+                }
+            }
+        }
+        for entry in all {
+            if !out.iter().any(|e| e.id == entry.id) {
+                out.push(entry);
+            }
+        }
+        out
+    }
+
     /// 这个页面画在标题条上的名字；没注册过返回 None。
     ///
     /// 与 id 分开：id 是给动作分发与状态用的稳定键（pomodoro），标题是给人看的

@@ -580,6 +580,30 @@ fn the_registry_lists_the_four_builtin_pages() {
     assert_eq!(reg.titles().len(), 4);
 }
 
+/// 内置页面顺序：保存的 id 清单排前面，缺失/重复/不认识的 id 不许把页面弄丢或弄重。
+#[test]
+fn the_registry_orders_entries_by_saved_ids_and_keeps_missing_ones() {
+    let reg = Registry::builtin();
+    let ids = |v: Vec<crate::panels::PanelEntry>| {
+        v.into_iter().map(|e| e.id.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(reg.entries_with_order("accounting,pomodoro")),
+        vec!["accounting", "pomodoro", "scheduler", "edge_history"]
+    );
+    assert_eq!(
+        ids(reg.entries_with_order(" accounting , nope , accounting ,")),
+        vec!["accounting", "pomodoro", "scheduler", "edge_history"]
+    );
+    assert_eq!(
+        ids(reg.entries_with_order("")),
+        reg.ids()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    );
+}
+
 /// 面板本体：id / 标题 / 自刷节拍与插件的 `PLUGIN_REFRESH_MS` 一致。
 #[test]
 fn the_pomodoro_panel_declares_its_id_title_and_cadence() {

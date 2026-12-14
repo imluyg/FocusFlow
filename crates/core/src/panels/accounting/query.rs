@@ -9,7 +9,7 @@ use crate::ui_model::{FormField, PluginView, Widget};
 use super::{
     btn, budget_progress_text, cats_readout, date_add, fmt2, fmt_net, modal_btn, month_bounds,
     norm_date, save_last, sel_btn, shift_month, subs_readout, today, AccountingPanel, PendingDel,
-    PAGE_SIZE, UNCLASSIFIED,
+    PAGE_SIZE, RANGE_ALL, RANGE_CUSTOM, UNCLASSIFIED,
 };
 
 // ===== 读数 =====
@@ -105,6 +105,9 @@ pub(crate) fn ensure_defaults(p: &mut AccountingPanel) {
         return;
     }
     p.prefs_loaded = true;
+    if p.f_range.is_empty() {
+        p.f_range = RANGE_ALL.to_string();
+    }
     p.prefs = crate::accounting::prefs::load();
     // 记住的那一套要过同一把尺子：分类被删了还预填它，下一次保存就会写进一个
     // 不存在的分类（弹窗上看不出来，因为下拉会退回第一项）。
@@ -401,30 +404,25 @@ pub(crate) fn build_view(p: &mut AccountingPanel) -> PluginView {
                 label: "关键词".to_string(),
                 value: p.f_kw.clone(),
             },
-            Widget::TextInput {
-                field: "f_from".to_string(),
-                label: "从".to_string(),
-                value: p.f_from.clone(),
-            },
-            Widget::TextInput {
-                field: "f_to".to_string(),
-                label: "到".to_string(),
-                value: p.f_to.clone(),
-            },
+            select("f_range", "日期范围", &p.f_range, range_opts(), true),
             btn("do_query", "查询"),
             btn("reset_query", "重置"),
         ],
     });
-    widgets.push(Widget::Row {
-        children: vec![
-            btn("range_month", "本月"),
-            btn("range_last_month", "上月"),
-            btn("range_7d", "近 7 天"),
-            btn("range_30d", "近 30 天"),
-            btn("range_year", "今年"),
-            btn("range_all", "全部时间"),
-        ],
-    });
+    // 当前生效的日期范围写出来：下拉里显示的是档名，自定义档要把起止日期摆明。
+    if !p.f_from.is_empty() || !p.f_to.is_empty() {
+        let from = if p.f_from.is_empty() {
+            "不限"
+        } else {
+            p.f_from.as_str()
+        };
+        let to = if p.f_to.is_empty() {
+            "不限"
+        } else {
+            p.f_to.as_str()
+        };
+        widgets.push(Widget::Label(format!("日期范围：{from} ~ {to}（含当天）")));
+    }
     // 日期是自由文本框：认不出来的写法必须点名说「这一条没生效」。
     for (label, raw) in [("从", &p.f_from), ("到", &p.f_to)] {
         if !raw.is_empty() && norm_date(raw).is_none() {
@@ -505,6 +503,37 @@ pub(crate) fn build_view(p: &mut AccountingPanel) -> PluginView {
         widgets: Vec::new(),
     });
 
+    // 自定义日期范围：点「自定义日期…」打开，两个日期字段走原生日期选择器（不手输）。
+    widgets.push(Widget::ModalForm {
+        id: "range_modal".to_string(),
+        title: "自定义日期范围".to_string(),
+        submit: "apply_range".to_string(),
+        submit_text: "确定".to_string(),
+        cancel: "cancel_range".to_string(),
+        content: "点击日期打开日历选择起止日期（都包含当天）；可只填一端，留空表示不限".to_string(),
+        open: p.range_custom_open,
+        fields: vec![
+            FormField {
+                kind: "date".to_string(),
+                field: "r_from".to_string(),
+                label: "从".to_string(),
+                value: p.r_from.clone(),
+                options: Vec::new(),
+                refresh: false,
+            },
+            FormField {
+                kind: "date".to_string(),
+                field: "r_to".to_string(),
+                label: "到".to_string(),
+                value: p.r_to.clone(),
+                options: Vec::new(),
+                refresh: false,
+            },
+        ],
+        buttons: Vec::new(),
+        widgets: Vec::new(),
+    });
+
     // 统计结果的弹窗（月度汇总 / 距今多久）。**每个自绘页都要把这一份放进 widgets**：
     // 原生端只扫 view.widgets（find_modal），漏一个就等于按钮按了没反应。
     widgets.push(Widget::ModalForm {
@@ -530,6 +559,96 @@ pub(crate) fn build_view(p: &mut AccountingPanel) -> PluginView {
         title: "记账本".to_string(),
         widgets,
     }
+}
+
+// ===== 日期范围 =====
+
+/// 日期范围下拉的全部档位：展示文字即 `value`（原生下拉画的就是 value，菜单高亮也按它比）。
+fn range_opts() -> Vec<(String, String)> {
+    [
+        RANGE_ALL,
+        "本月",
+        "上月",
+        "近 7 天",
+        "近 30 天",
+        "今年",
+        RANGE_CUSTOM,
+    ]
+    .iter()
+    .map(|s| (s.to_string(), s.to_string()))
+    .collect()
+}
+
+/// 选了某一档日期范围：预设档直接算好起止日期；自定义档打开弹窗（日期用原生选择器挑）。
+fn apply_range_key(p: &mut AccountingPanel, key: &str) {
+    match key {
+        RANGE_ALL => {
+            p.f_range = RANGE_ALL.to_string();
+            p.f_from.clear();
+            p.f_to.clear();
+            p.page = 1;
+        }
+        "本月" | "上月" => {
+            let this = chrono::Local::now().format("%Y-%m").to_string();
+            let ym = if key == "本月" {
+                this
+            } else {
+                shift_month(&this, -1)
+            };
+            let (from, to) = month_bounds(&ym);
+            p.f_range = key.to_string();
+            p.f_from = from;
+            p.f_to = to;
+            p.page = 1;
+        }
+        "近 7 天" | "近 30 天" => {
+            let n = if key == "近 7 天" { 7 } else { 30 };
+            p.f_range = key.to_string();
+            p.f_from = date_add(&today(), -(n - 1));
+            p.f_to = today();
+            p.page = 1;
+        }
+        "今年" => {
+            let y = chrono::Local::now().format("%Y").to_string();
+            p.f_range = key.to_string();
+            p.f_from = format!("{y}-01-01");
+            p.f_to = format!("{y}-12-31");
+            p.page = 1;
+        }
+        RANGE_CUSTOM => {
+            if p.f_range != RANGE_CUSTOM {
+                p.range_prev = p.f_range.clone();
+            }
+            p.f_range = RANGE_CUSTOM.to_string();
+            p.r_from = p.f_from.clone();
+            p.r_to = p.f_to.clone();
+            p.range_custom_open = true;
+        }
+        _ => {}
+    }
+}
+
+/// 自定义范围弹窗点「确定」：把草稿写进筛选；两端都空就退回「全部时间」。
+fn apply_range(p: &mut AccountingPanel) {
+    p.f_from = norm_date(&p.r_from).unwrap_or_else(|| p.r_from.trim().to_string());
+    p.f_to = norm_date(&p.r_to).unwrap_or_else(|| p.r_to.trim().to_string());
+    p.range_custom_open = false;
+    p.f_range = if p.f_from.is_empty() && p.f_to.is_empty() {
+        RANGE_ALL.to_string()
+    } else {
+        RANGE_CUSTOM.to_string()
+    };
+    p.r_from.clear();
+    p.r_to.clear();
+    p.page = 1;
+}
+
+/// 自定义范围弹窗点「取消」/✕：还原打开前选中的范围。
+fn cancel_range(p: &mut AccountingPanel) {
+    p.range_custom_open = false;
+    p.r_from.clear();
+    p.r_to.clear();
+    p.f_range = p.range_prev.clone();
 }
 
 // ===== 动作 =====
@@ -562,6 +681,11 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
         p.f_kw.clear();
         p.f_from.clear();
         p.f_to.clear();
+        p.f_range = RANGE_ALL.to_string();
+        p.range_prev = RANGE_ALL.to_string();
+        p.range_custom_open = false;
+        p.r_from.clear();
+        p.r_to.clear();
         p.f_type = "全部".to_string();
         p.f_sort = "date_desc".to_string();
         p.page = 1;
@@ -578,31 +702,20 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
     } else if id == "cancel_edit" {
         p.editing_id = None;
         p.edit_msg.clear();
-    } else if id == "range_month" || id == "range_last_month" {
-        let this = chrono::Local::now().format("%Y-%m").to_string();
-        let ym = if id == "range_month" {
-            this
-        } else {
-            shift_month(&this, -1)
-        };
-        let (from, to) = month_bounds(&ym);
-        p.f_from = from;
-        p.f_to = to;
-        p.page = 1;
-    } else if id == "range_7d" || id == "range_30d" {
-        let n = if id == "range_7d" { 7 } else { 30 };
-        p.f_from = date_add(&today(), -(n - 1));
-        p.f_to = today();
-        p.page = 1;
-    } else if id == "range_year" {
-        let y = chrono::Local::now().format("%Y").to_string();
-        p.f_from = format!("{y}-01-01");
-        p.f_to = format!("{y}-12-31");
-        p.page = 1;
-    } else if id == "range_all" {
-        p.f_from.clear();
-        p.f_to.clear();
-        p.page = 1;
+    } else if id == "apply_range" {
+        apply_range(p);
+    } else if id == "cancel_range" {
+        cancel_range(p);
+    } else if let Some(key) = match id {
+        "range_month" => Some("本月"),
+        "range_last_month" => Some("上月"),
+        "range_7d" => Some("近 7 天"),
+        "range_30d" => Some("近 30 天"),
+        "range_year" => Some("今年"),
+        "range_all" => Some(RANGE_ALL),
+        _ => None,
+    } {
+        apply_range_key(p, key);
     } else if id == "clear_result" {
         // 标题也要复位（旧 Lua 的 `clear_result` 同样把 `result_title` 收回「统计结果」）：
         // 月度汇总之后打开「距今多久」，上面还顶着「月度汇总 2026-12」那张标题。
@@ -933,6 +1046,15 @@ pub(crate) fn set_field(p: &mut AccountingPanel, field: &str, value: &str) {
         "f_sort" => {
             p.f_sort = value.to_string();
             p.page = 1;
+        }
+        "f_range" => apply_range_key(p, value),
+        "r_from" | "r_to" => {
+            let v = norm_date(value).unwrap_or_else(|| value.to_string());
+            if field == "r_from" {
+                p.r_from = v;
+            } else {
+                p.r_to = v;
+            }
         }
         "q_input" => p.q_input = value.to_string(),
         "f_kw" => {

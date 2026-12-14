@@ -130,6 +130,42 @@ impl App {
         tracing_note(&format!("关闭内置页面：{id} reason={why}"));
     }
 
+    /// 内置页面清单里调整顺序（置顶 / 上移 / 下移）：改内存里的清单并写进 `gui.panel_order`。
+    /// 写盘失败不回滚这次移动，只在状态行说明「本次有效但没写进配置」。
+    pub(crate) fn move_panel_entry(&mut self, hwnd: HWND, from: usize, to: usize) {
+        let len = self.panel_entries.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        let entry = self.panel_entries.remove(from);
+        self.panel_entries.insert(to, entry);
+        let order = self
+            .panel_entries
+            .iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>()
+            .join(",");
+        let names = self
+            .panel_entries
+            .iter()
+            .map(|e| e.title)
+            .collect::<Vec<_>>()
+            .join(" → ");
+        self.status = Some(
+            match focusflow_core::config::instance().set_now("gui", "panel_order", &order) {
+                Ok(()) => format!("内置页面顺序已保存：{names}"),
+                Err(e) => format!("内置页面顺序本次有效，但没写进配置：{e}"),
+            },
+        );
+        tracing_note(&format!("内置页面顺序：{order}"));
+        self.hover = None;
+        self.ctl = None;
+        self.pv_hover = None;
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
     /// 打开一个内置页面：出这一帧的视图，再把"开着哪一页"记成页面 id。
     pub(crate) fn open_panel_view(&mut self, hwnd: HWND, id: &'static str) {
         self.reset_plugin_view_state();

@@ -7,12 +7,12 @@ use crate::ui::widgets::{
     line_tick_value, plot_width, rect, thousands,
 };
 use crate::{
-    builtin_page_rect, cleanup_prompt_geometry, clip_text_lines, content_card, content_top,
-    draw_vscroll, empty_select_note, modal_content_cap, modal_field_box, modal_geom, note_tooltip,
-    plugin_chart_plan, plugin_content_clip, plugin_scroll_visible, plugin_view_ops,
-    plugin_view_title_rect, pv_field_value_rect_w, pv_table_row_rect, select_menu_geom,
-    select_value_rect_w, widgets_ops, ModalRef, POp, PvSelect, ViewState, P, PV_TABLE_HEAD_H,
-    PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
+    builtin_page_actions, builtin_page_rect, cleanup_prompt_geometry, clip_text_lines,
+    content_card, content_top, draw_vscroll, empty_select_note, modal_content_cap, modal_field_box,
+    modal_geom, note_tooltip, plugin_chart_plan, plugin_content_clip, plugin_scroll_visible,
+    plugin_view_ops, plugin_view_title_rect, pv_field_value_rect_w, pv_table_row_rect,
+    select_menu_geom, select_value_rect_w, widgets_ops, ModalRef, POp, PvSelect, ViewState, P,
+    PV_TABLE_HEAD_H, PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
 };
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -41,7 +41,7 @@ pub(crate) fn draw_plugins(
     );
     p.text(
         &p.clip(
-            "这四个页面是程序本身的一部分；插件运行时已移除，不再需要安装或授权。",
+            "这四个页面是程序本身的一部分；点行打开，右侧 置顶 / 上移 / 下移 可调整顺序（会记住）。",
             &p.fmt.caption,
             card.right - card.left - 32.0,
         ),
@@ -63,12 +63,29 @@ pub(crate) fn draw_plugins(
             // 那一格 —— 画、命中、点击三处读的是同一个函数。
             p.round(r, R_CONTROL, &p.br.accent_soft, Some(&p.br.accent));
         }
+        let actions = builtin_page_actions(w, top, i);
+        let title_w = (actions.pin.left - (r.left + 12.0) - 8.0).max(0.0);
         p.text(
-            entry.title,
-            rect(r.left + 12.0, r.top + 11.0, r.right - r.left - 96.0, 20.0),
+            &p.clip(entry.title, &p.fmt.body, title_w),
+            rect(r.left + 12.0, r.top + 11.0, title_w, 20.0),
             &p.fmt.body,
             &p.br.fg,
         );
+        // 排序按钮：首行的「置顶/上移」、末行的「下移」画成禁用态，点它们不生效。
+        let last = i + 1 == pages.len();
+        for (br, label, enabled) in [
+            (actions.pin, "置顶", i > 0),
+            (actions.up, "上移", i > 0),
+            (actions.down, "下移", !last),
+        ] {
+            let (bg, fg) = if enabled {
+                (&p.br.header, &p.br.fg)
+            } else {
+                (&p.br.grid, &p.br.muted)
+            };
+            p.round(br, R_CONTROL, bg, Some(&p.br.border));
+            p.text(label, br, &p.fmt.center_small, fg);
+        }
         p.text(
             "打开",
             rect(r.right - 60.0, r.top + 11.0, 48.0, 20.0),

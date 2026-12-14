@@ -461,6 +461,67 @@ fn quick_ranges_fill_both_ends() {
     assert!(p.f_from.is_empty() && p.f_to.is_empty());
 }
 
+/// 日期范围下拉：选预设档直接算好起止；选「自定义」打开弹窗，日期字段走原生日期选择器。
+#[test]
+fn the_date_range_dropdown_opens_a_picker_modal_for_custom_dates() {
+    let (_lock, _tmp) = setup("acc_panel_date_range_select");
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.set_field("f_range", "本月");
+    let this = chrono::Local::now().format("%Y-%m").to_string();
+    let (from, to) = super::month_bounds(&this);
+    assert_eq!(
+        (p.f_from.as_str(), p.f_to.as_str()),
+        (from.as_str(), to.as_str())
+    );
+    assert_eq!(p.f_range, "本月");
+
+    p.set_field("f_range", super::RANGE_CUSTOM);
+    assert!(p.range_custom_open, "选自定义要打开日期弹窗");
+    let v = p.view();
+    let (title, _, _, open) = modal_parts(modal(&v, "range_modal"));
+    assert_eq!(title, "自定义日期范围");
+    assert!(open);
+    match modal(&v, "range_modal") {
+        Widget::ModalForm { fields, .. } => {
+            assert_eq!(fields.len(), 2);
+            assert!(
+                fields.iter().all(|f| f.kind == "date"),
+                "起止日期都要用日期选择器"
+            );
+            assert_eq!(fields[0].field, "r_from");
+            assert_eq!(fields[1].field, "r_to");
+        }
+        _ => unreachable!(),
+    }
+
+    // 取消：还原打开前列选中的档，不能留在「自定义」上。
+    p.action("cancel_range");
+    assert!(!p.range_custom_open);
+    assert_eq!(p.f_range, "本月");
+
+    // 自定义：从日期选择器回写到草稿，点确定才进筛选。
+    p.set_field("f_range", super::RANGE_CUSTOM);
+    p.set_field("r_from", "2026-9-1");
+    p.set_field("r_to", "2026-09-30");
+    assert_eq!(p.f_from, from, "草稿阶段还不改筛选");
+    p.action("apply_range");
+    assert!(!p.range_custom_open);
+    assert_eq!(
+        (p.f_from.as_str(), p.f_to.as_str()),
+        ("2026-09-01", "2026-09-30")
+    );
+    assert_eq!(p.f_range, super::RANGE_CUSTOM);
+
+    // 两端都清空 → 自动退回「全部时间」。
+    p.set_field("f_range", super::RANGE_CUSTOM);
+    p.set_field("r_from", "");
+    p.set_field("r_to", "");
+    p.action("apply_range");
+    assert_eq!(p.f_range, super::RANGE_ALL);
+    assert!(p.f_from.is_empty() && p.f_to.is_empty());
+}
+
 /// 「距今多久」：今天的账就是「距今 0 天」，结果进弹窗。
 #[test]
 fn days_since_writes_the_result_modal() {

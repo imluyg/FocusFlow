@@ -27,6 +27,10 @@ pub(crate) const PAGE_SIZE: i64 = 10;
 /// 「未分类」在筛选栏里是一个常驻选项：SQL 侧那一档是 `COALESCE(NULLIF(category,''), '(未分类)')`。
 pub(crate) const UNCLASSIFIED: &str = "(未分类)";
 
+/// 日期范围下拉的两个特殊档：默认与「自定义」（弹窗里用日期选择器挑起止）。
+pub(crate) const RANGE_ALL: &str = "全部时间";
+pub(crate) const RANGE_CUSTOM: &str = "自定义日期…";
+
 /// 弹窗草稿：新增与编辑共用（Lua 的 `draft`）。
 #[derive(Debug, Clone)]
 pub(crate) struct Draft {
@@ -88,6 +92,15 @@ pub struct AccountingPanel {
     pub(crate) f_kw: String,
     pub(crate) f_from: String,
     pub(crate) f_to: String,
+    /// 日期范围下拉当前选中的那一项（展示文字，同时是下拉选项的 value）。
+    pub(crate) f_range: String,
+    /// 自定义日期范围弹窗开着没有。
+    pub(crate) range_custom_open: bool,
+    /// 打开自定义弹窗前选中的范围，取消时还原。
+    pub(crate) range_prev: String,
+    /// 自定义弹窗里的草稿：点「确定」才写进 f_from/f_to。
+    pub(crate) r_from: String,
+    pub(crate) r_to: String,
     pub(crate) page: i64,
     /// 上一次动作的结果（成功与被拒都要有一句，见 Lua 顶部那段注释）。
     pub(crate) list_msg: String,
@@ -153,6 +166,11 @@ impl AccountingPanel {
             f_kw: String::new(),
             f_from: String::new(),
             f_to: String::new(),
+            f_range: RANGE_ALL.to_string(),
+            range_custom_open: false,
+            range_prev: RANGE_ALL.to_string(),
+            r_from: String::new(),
+            r_to: String::new(),
             page: 1,
             list_msg: String::new(),
             edit_msg: String::new(),
@@ -501,6 +519,12 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.tpl_msg.clear();
     p.tpl_name.clear();
     p.tpl_syntax.clear();
+    p.range_custom_open = false;
+    p.r_from.clear();
+    p.r_to.clear();
+    if p.f_range == RANGE_CUSTOM {
+        p.f_range = p.range_prev.clone();
+    }
 }
 
 /// 分类/子分类被改名或删除之后，筛选条件与草稿里存的还是老名字：校正回来。
