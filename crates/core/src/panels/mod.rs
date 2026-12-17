@@ -7,7 +7,7 @@
 //! 为什么放 core 而不是 desktop：这些页面全是「读库 + 拼字符串」，放这里能直接跑单测
 //! （与 `accounting::tests`、`scheduler` 同一套），比起一个窗口快一个量级。
 //!
-//! 与插件系统的关系：P5 之后 Lua 运行时已删除，四个页面全部由这里出图；`data/plugins` 只保留不读取。
+//! 与插件系统的关系：P5 之后 Lua 运行时已删除，内置页面全部由这里出图；`data/plugins` 只保留不读取。
 
 use crate::ui_model::PluginView;
 
@@ -15,6 +15,7 @@ pub mod accounting;
 pub mod edge;
 pub mod pomodoro;
 pub mod scheduler;
+pub mod scripts;
 
 /// 「面板已关闭」：前端在关闭路径上发给页面，让页面清掉上一次的提示与草稿。
 ///
@@ -49,7 +50,7 @@ pub struct PanelEntry {
 
 /// 内置页面注册表：启动时建一份，渲染与动作按 `id` 找回去。
 ///
-/// 顺序就是页面选择区的顺序（内置四页：番茄钟、定时任务、记账本、Edge 历史记录）。
+/// 顺序就是页面选择区的顺序（内置五页：番茄钟、定时任务、记账本、Edge 历史记录、脚本）。
 pub struct Registry {
     panels: Vec<Box<dyn Panel>>,
 }
@@ -63,6 +64,7 @@ impl Registry {
                 Box::new(scheduler::SchedulerPanel::new()),
                 Box::new(accounting::AccountingPanel::new()),
                 Box::new(edge::EdgePanel::new()),
+                Box::new(scripts::ScriptsPanel::new()),
             ],
         }
     }

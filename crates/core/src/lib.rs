@@ -26,6 +26,7 @@ pub mod rest;
 pub mod reveal;
 pub mod scheduler;
 pub mod screenshots;
+pub mod script_launcher;
 pub mod startup;
 pub mod stats;
 pub mod ui_model;

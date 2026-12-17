@@ -456,7 +456,7 @@ pub(crate) fn draw_screen(
         V_BOARD => draw_board_page(p, w, h, snap, vs),
         V_KEYS..=V_DEVICES => draw_dashboard(p, w, h, snap, vs, tip),
         V_ANALYTICS => draw_analytics(p, w, h, snap, vs),
-        // 内置页面：开着某一页就画那一页，否则画清单（四颗药丸）。
+        // 内置页面：开着某一页就画那一页，否则画清单（每页一行）。
         V_PLUGINS => match plugin_view {
             Some((_id, title, view)) => {
                 draw_plugin_view(p, w, h, title, view, pv_scroll, plugin_sel, vs, tip);

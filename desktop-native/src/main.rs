@@ -438,7 +438,7 @@ struct App {
     clip_data_gen: u64,
     /// 后台操作把结果行塞这里，再投 `WM_OP_DONE` 让界面来取。
     ops: Arc<Mutex<Vec<String>>>,
-    /// 正在看哪一页内置页面（None = 停在四颗药丸那张清单上）。
+    /// 正在看哪一页内置页面（None = 停在内置页清单上）。
     plugin_open: Option<String>,
     /// 内置页面注册表（P2 起由 core 的 `panels` 提供，页面逻辑全在那一侧）。
     panels: focusflow_core::panels::Registry,

@@ -744,7 +744,7 @@ pub(crate) unsafe extern "system" fn wndproc(
             // 是把记账本那一页的库查询每秒往主线程挖一次。判断只在 `App::panel_view_due`
             // 一处（`refresh_ms()==0` 明确表示不自刷），这一头只管跑与记。
             // 旧插件宿主的慢熔断/耗时台账按**有意简化**保留在文档里（R-19），没有搬过来：
-            // 内置四页的 p95 都在预算内，为它恢复整套插件 health 系统不划算。
+            // 内置页的 p95 都在预算内，为它恢复整套插件 health 系统不划算。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
                 if app.panel_view_due() {
                     app.refresh_panel_view();
@@ -1153,7 +1153,7 @@ pub(crate) unsafe extern "system" fn wndproc(
                         }
                         return LRESULT(0);
                     }
-                    // 清单页没有可滚的内容（只有四颗药丸）。
+                    // 清单页没有可滚的内容（只有内置页列表）。
                     return LRESULT(0);
                 }
                 let (cw, ch) = app.client_dip(hwnd);

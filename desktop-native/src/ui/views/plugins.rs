@@ -1,6 +1,6 @@
 //! 内置页面的绘制（原「插件页」那一格，O1.1 从 `main.rs` 拆出）。
 //!
-//! 两档：清单（四颗药丸）与某一页的视图（`ui_model::View` 的渲染）。
+//! 两档：内置页清单（每页一行）与某一页的视图（`ui_model::View` 的渲染）。
 use crate::ui::theme::with_alpha;
 use crate::ui::widgets::{
     chart_label_at, chart_label_index, chart_label_rect, line_grid_y, line_point_x, line_point_y,
@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows_numerics::Vector2;
 
-/// 「内置页面」那一页：四颗药丸排成一列，点开各自的原生页面。
+/// 「内置页面」那一页：每个内置页一行，点开各自的原生页面。
 ///
 /// 插件运行时拆掉（P5）之后这里只剩这一件事：清单、安装、授权、详情、卸载都没有了，
 /// 页面本身在 core 的 `panels::Registry` 里注册，这一页只负责把它们列出来。
@@ -41,7 +41,7 @@ pub(crate) fn draw_plugins(
     );
     p.text(
         &p.clip(
-            "这四个页面是程序本身的一部分；点行打开，右侧 置顶 / 上移 / 下移 可调整顺序（会记住）。",
+            "这些页面是程序本身的一部分；点行打开，右侧 置顶 / 上移 / 下移 可调整顺序（会记住）。",
             &p.fmt.caption,
             card.right - card.left - 32.0,
         ),

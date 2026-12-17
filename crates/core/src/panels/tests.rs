@@ -233,7 +233,13 @@ fn the_registry_lists_the_native_pages() {
     let mut reg = Registry::builtin();
     assert_eq!(
         reg.ids(),
-        vec!["pomodoro", "scheduler", "accounting", "edge_history"]
+        vec![
+            "pomodoro",
+            "scheduler",
+            "accounting",
+            "edge_history",
+            "scripts"
+        ]
     );
     let pomo = reg.get("pomodoro").expect("注册表里没有番茄钟");
     assert_eq!(pomo.title(), "番茄工作法");
@@ -570,14 +576,16 @@ fn the_duration_drafts_are_echoed_into_the_inputs() {
 }
 
 /// 面板本体：id / 标题 / 自刷节拍与插件的 `PLUGIN_REFRESH_MS` 一致。
-/// 注册表：四个内置页都在，按 id/标题找得回。
+/// 注册表：全部内置页都在，按 id/标题找得回。
 #[test]
-fn the_registry_lists_the_four_builtin_pages() {
+fn the_registry_lists_all_builtin_pages() {
     let reg = Registry::builtin();
     assert!(reg.has("pomodoro"));
+    assert!(reg.has("scripts"));
     assert!(!reg.has("nope"));
     assert_eq!(reg.refresh_ms("edge_history"), Some(1000));
-    assert_eq!(reg.titles().len(), 4);
+    assert_eq!(reg.refresh_ms("scripts"), Some(500));
+    assert_eq!(reg.titles().len(), 5);
 }
 
 /// 内置页面顺序：保存的 id 清单排前面，缺失/重复/不认识的 id 不许把页面弄丢或弄重。
@@ -589,11 +597,23 @@ fn the_registry_orders_entries_by_saved_ids_and_keeps_missing_ones() {
     };
     assert_eq!(
         ids(reg.entries_with_order("accounting,pomodoro")),
-        vec!["accounting", "pomodoro", "scheduler", "edge_history"]
+        vec![
+            "accounting",
+            "pomodoro",
+            "scheduler",
+            "edge_history",
+            "scripts"
+        ]
     );
     assert_eq!(
         ids(reg.entries_with_order(" accounting , nope , accounting ,")),
-        vec!["accounting", "pomodoro", "scheduler", "edge_history"]
+        vec![
+            "accounting",
+            "pomodoro",
+            "scheduler",
+            "edge_history",
+            "scripts"
+        ]
     );
     assert_eq!(
         ids(reg.entries_with_order("")),
@@ -925,7 +945,7 @@ fn a_rejected_scheduler_edit_keeps_the_prefix_in_the_modal() {
     crate::scheduler::runtime::shutdown();
 }
 
-/// R-18：四个内置页面都要能出图、能收「页面已关闭」、字段回写要上屏。
+/// R-18：每个内置页面都要能出图、能收「页面已关闭」、字段回写要上屏。
 ///
 /// 原来那批插件页交互用例随插件运行时一起删掉了，这里补一份页面级的最小交互网：
 /// 缺了它，页面接线回归（标题不对、关面板不清态、输入框不回显）可以全绿漏过。
@@ -934,7 +954,13 @@ fn every_builtin_page_renders_closes_and_echoes_its_fields() {
     let _lock = crate::paths::test_app_dir_lock();
     let _dir = crate::paths::test_app_dir("panels_interaction");
     let mut reg = Registry::builtin();
-    for id in ["pomodoro", "scheduler", "accounting", "edge_history"] {
+    for id in [
+        "pomodoro",
+        "scheduler",
+        "accounting",
+        "edge_history",
+        "scripts",
+    ] {
         let panel = reg.get(id).expect("注册表里没有这一页");
         let title = panel.title();
         let view = panel.view();
