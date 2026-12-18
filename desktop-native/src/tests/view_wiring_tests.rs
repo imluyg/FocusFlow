@@ -18,7 +18,7 @@ fn flat(s: &str) -> String {
 fn the_tabs_are_declared_drawn_and_dispatched() {
     let p = prod();
     let start = p
-        .find("const VIEWS: [&str; 8]")
+        .find("const VIEWS: [&str; 9]")
         .expect("页签标签表找不到了");
     // 按字符取前缀：按字节切会落在中文中间（本仓踩过一次）。
     let block: String = p[start..].chars().take(400).collect();
@@ -50,12 +50,12 @@ fn the_tabs_are_declared_drawn_and_dispatched() {
 }
 
 /// 页签顺序：总览在前、配置在最后。顺序一变，命中、快捷键与验收脚本
-/// 都会跟着错位，所以这里把八格的先后钉死。
+/// 都会跟着错位，所以这里把九格的先后钉死。
 #[test]
 fn the_tab_order_starts_with_the_board_and_ends_with_settings() {
     let p = prod();
     let start = p
-        .find("const VIEWS: [&str; 8]")
+        .find("const VIEWS: [&str; 9]")
         .expect("页签标签表找不到了");
     // 按字符取前缀：按字节切会落在中文中间（本仓踩过一次）。
     let block: String = p[start..].chars().take(400).collect();
@@ -65,6 +65,7 @@ fn the_tab_order_starts_with_the_board_and_ends_with_settings() {
         "\"应用排行\"",
         "\"设备排行\"",
         "\"活跃分析\"",
+        "\"汉字统计\"",
         "\"剪贴板\"",
         "\"内置页面\"",
         "\"设置\"",

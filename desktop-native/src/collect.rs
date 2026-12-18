@@ -296,6 +296,11 @@ pub fn start(cfg: &'static FocusFlowConfig) -> Result<(), String> {
         db.shutdown(cfg);
         return Err(format!("键鼠监听起不来：{e}"));
     }
+    // 3) 汉字上屏统计（仅 Windows；旁路，不参与活跃次数）。与键鼠共用同一份暂停位；
+    //    起不来只记一条警告并让页面显示不可用，不让主采集链路失败。
+    if let Err(e) = focusflow_core::hanzi::start(Arc::clone(&paused)) {
+        crate::tracing_note(&format!("汉字上屏统计未启动：{e}（键鼠统计不受影响）"));
+    }
     if let Ok(mut g) = slot().lock() {
         *g = Some(Runtime {
             db,
@@ -399,6 +404,9 @@ pub fn shutdown(cfg: &'static FocusFlowConfig) {
     if let Some(w) = rt.db.writer() {
         w.reset_active_anchor();
     }
+    // 汉字采集线程停掉并关连接，再关主库/做退出备份：让退出备份扫描辅助库时采集已停。
+    // （每次上屏的计数已即时提交，不依赖这里刷盘；这里只保证不再有并发写入。）
+    focusflow_core::hanzi::shutdown();
     rt.db.shutdown(cfg);
 }
 

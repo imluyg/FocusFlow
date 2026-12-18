@@ -20,11 +20,11 @@ fn esc_and_the_back_button_share_one_plugin_view_cleanup() {
         4,
         "关页面的入口数目变了：返回 + Esc + 视图取不出来时点击，三处都该走同一份清理"
     );
-    // 3 = 打开某一页那一处（进入时先清上一次的滚动/下拉/弹窗/选中） + `close_panel_view` 的两支
-    // （有页可关的那一支；以及本来就没开页、仍要清掉陈旧视图状态的那一支）。
+    // 5 = 开内置页、进一级汉字统计页各一处 + 离开汉字统计页一处
+    // + `close_panel_view` 的两支（有页可关；以及本来就没开页、仍要清陈旧视图状态）。
     assert_eq!(
         flat.matches("reset_plugin_view_state()").count(),
-        3,
+        5,
         "清理要么被手抄成几份、要么少了一处：实得 {}",
         flat.matches("reset_plugin_view_state()").count()
     );

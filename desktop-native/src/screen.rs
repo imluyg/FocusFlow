@@ -67,9 +67,10 @@ pub(crate) const V_KEYS: usize = 1;
 pub(crate) const V_APPS: usize = 2;
 pub(crate) const V_DEVICES: usize = 3;
 pub(crate) const V_ANALYTICS: usize = 4;
-pub(crate) const V_CLIPBOARD: usize = 5;
-pub(crate) const V_PLUGINS: usize = 6;
-pub(crate) const V_SETTINGS: usize = 7;
+pub(crate) const V_HANZI: usize = 5;
+pub(crate) const V_CLIPBOARD: usize = 6;
+pub(crate) const V_PLUGINS: usize = 7;
+pub(crate) const V_SETTINGS: usize = 8;
 
 /// 看板页开不开（`[gui] show_board`）。默认关：新装用户第一屏落在键鼠排行。
 pub(crate) fn board_on_cfg() -> bool {
@@ -81,7 +82,7 @@ pub(crate) fn panel_order_cfg() -> String {
     focusflow_core::config::instance().get_or(
         "gui",
         "panel_order",
-        "pomodoro,scheduler,accounting,edge_history",
+        "pomodoro,scheduler,accounting,edge_history,scripts",
     )
 }
 
@@ -456,6 +457,13 @@ pub(crate) fn draw_screen(
         V_BOARD => draw_board_page(p, w, h, snap, vs),
         V_KEYS..=V_DEVICES => draw_dashboard(p, w, h, snap, vs, tip),
         V_ANALYTICS => draw_analytics(p, w, h, snap, vs),
+        // 汉字统计是一级页签：同一套原生控件树铺在主页面里，没有“返回内置清单”。
+        V_HANZI => match plugin_view {
+            Some((_id, title, view)) => {
+                draw_top_panel_view(p, w, h, title, view, pv_scroll, plugin_sel, vs, tip);
+            }
+            None => draw_placeholder(p, w, h, V_HANZI),
+        },
         // 内置页面：开着某一页就画那一页，否则画清单（每页一行）。
         V_PLUGINS => match plugin_view {
             Some((_id, title, view)) => {
@@ -542,12 +550,13 @@ pub(crate) fn note_tooltip(
     }
 }
 
-pub(crate) const VIEWS: [&str; 8] = [
+pub(crate) const VIEWS: [&str; 9] = [
     "看板",
     "键鼠排行",
     "应用排行",
     "设备排行",
     "活跃分析",
+    "汉字统计",
     "剪贴板",
     "内置页面",
     "设置",

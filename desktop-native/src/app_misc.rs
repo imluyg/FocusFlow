@@ -124,9 +124,9 @@ impl App {
         } else {
             match ctl {
                 Some(Ctl::Pv) => {
-                    let card = content_card(w, h, content_top(V_PLUGINS));
+                    let card = content_card(w, h, content_top(self.view));
                     let back = rect(card.left + 16.0, card.top + 12.0, 64.0, 24.0);
-                    if hit(back, x, y) {
+                    if self.view == V_PLUGINS && hit(back, x, y) {
                         Some(PvTarget {
                             rect: back,
                             row: false,

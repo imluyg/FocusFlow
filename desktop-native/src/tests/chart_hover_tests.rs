@@ -50,6 +50,26 @@ fn the_hourly_bars_answer_and_the_gap_between_them_does_not() {
     assert_eq!(slot_nearest(p, 0, HOURLY_GAP, 10.0, 25.0), None);
 }
 
+#[test]
+fn plugin_bars_are_inset_so_edge_bars_stay_inside_the_plot() {
+    let p = plot(); // 100 x 50
+                    // 5 根：槽宽 20，柱宽 12；内缩 6 后首柱左缘 0、末柱右缘 100。
+    let (inner, bw) = plugin_bar_plot(p, 5);
+    assert_eq!(bw, 12.0);
+    assert_eq!(inner.left, 6.0);
+    assert_eq!(inner.right, 94.0);
+    assert_eq!(line_point_x(inner, 5, 0) - bw / 2.0, 0.0);
+    assert_eq!(line_point_x(inner, 5, 4) + bw / 2.0, 100.0);
+    // 只有一根时也不许画成整块墙：柱宽封顶 56，仍居中。
+    let (one, bw1) = plugin_bar_plot(p, 1);
+    assert_eq!(bw1, 56.0);
+    assert_eq!(line_point_x(one, 1, 0), 50.0);
+    assert!(line_point_x(one, 1, 0) - bw1 / 2.0 >= p.left);
+    assert!(line_point_x(one, 1, 0) + bw1 / 2.0 <= p.right);
+    // 空序列不除零，原样交回。
+    assert_eq!(plugin_bar_plot(p, 0), (p, 0.0));
+}
+
 /// 接线腿：这个下标真的走到了画图那两处，而且每一处"这一屏没有图"的分支都撤了它。
 /// 漏撤的那一屏会亮着一格谁都没指的读数 —— 那比没有读数更糟。
 #[test]

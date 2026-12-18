@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-  Built-in pages on a real window: the four list rows open their own page, and both the
-  back button and Esc return to the list.
+  Built-in pages on a real window: the five list rows open their own page, and both the
+  back button and Esc return to the list. The top-level Hanzi tab opens directly.
 
 .DESCRIPTION
   P5 removed the Lua runtime together with the plugin-page acceptance suites. Page logic is
@@ -50,7 +50,10 @@ function Log-Count([string]$Path, [string]$Needle) {
 }
 
 Stop-App $Exe
-New-AppDir $app @('[collector]', 'enabled = false', '[floating]', 'enabled = false')
+# This suite does not exercise hotkeys. Turn them off so it can coexist with an installed
+# instance without competing for the same global combinations (whose failure lines would
+# otherwise trip the final no-error check as a false red).
+New-AppDir $app @('[collector]', 'enabled = false', '[floating]', 'enabled = false', '[hotkey]', 'enabled = false')
 Remove-Item $logPath -ErrorAction SilentlyContinue
 
 $p = Start-App $Exe $app $WorkDir @{ 'FOCUSFLOW_NO_GLASS' = '1'; 'FOCUSFLOW_INSTANCE_SUFFIX' = 'acceptpages' }
@@ -62,7 +65,7 @@ Start-Sleep -Milliseconds 1200
 Click-ViewTab $h $VIEW_PLUGINS
 Start-Sleep -Milliseconds 400
 
-$ids = @('pomodoro', 'scheduler', 'accounting', 'edge_history')
+$ids = @('pomodoro', 'scheduler', 'accounting', 'edge_history', 'scripts')
 for ($i = 0; $i -lt $ids.Count; $i++) {
     $id = $ids[$i]
     $openBefore = Log-Count $logPath "$id view_open=1"
@@ -86,6 +89,11 @@ Check 'reopening a page from the list works' ((Log-Count $logPath 'scheduler vie
 [void][FF]::PostMessage($h, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
 Start-Sleep -Milliseconds 500
 Check 'Esc returns to the list' ((Log-Count $logPath 'scheduler reason=esc') -gt $escBefore) ''
+
+# Hanzi is no longer a row in the built-in list: it is a primary top tab (view 5).
+$hanziBefore = Log-Count $logPath '5 at (476,97)'
+Click-ViewTab $h $VIEW_HANZI
+Check 'top-level Hanzi tab opens directly' ((Log-Count $logPath '5 at (476,97)') -gt $hanziBefore) ''
 
 [void][FF]::PostMessage($h, 0x8009, [IntPtr]::Zero, [IntPtr]::Zero)
 $sw = [Diagnostics.Stopwatch]::StartNew()

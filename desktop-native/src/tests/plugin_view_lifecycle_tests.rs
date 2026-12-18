@@ -96,3 +96,26 @@ fn a_zero_refresh_interval_never_becomes_every_tick() {
         "`panel_view_due` 没走这同一句（自己再写一遍就漏了 0 这一档）"
     );
 }
+
+/// 汉字统计已经升为顶部一级页签：切换视图时要装入同一份页面状态，离开时收掉，
+/// 菜单/滚动/下拉读的仍是 `plugin_open` + `panel_view` 这一套，不再靠内置清单行进入。
+#[test]
+fn the_hanzi_primary_tab_opens_and_closes_shared_panel_state() {
+    let flat = prod();
+    for needle in [
+        "ifself.view==V_HANZI&&i!=V_HANZI{self.close_top_tab_panel();}",
+        "ifi==V_HANZI{self.open_hanzi_tab();}",
+        "V_PLUGINS|V_HANZI=>",
+        "V_HANZI=>matchplugin_view{Some((_id,title,view))=>{draw_top_panel_view(p,w,h,title,view,pv_scroll,plugin_sel,vs,tip);}",
+    ] {
+        assert!(
+            flat.contains(needle),
+            "一级汉字统计页的接线缺了一段：{needle}"
+        );
+    }
+    assert_eq!(
+        flat.matches("V_PLUGINS|V_HANZI=>").count(),
+        3,
+        "命中、滚轮与盘键目标三路都要认汉字统计页（与内置页面共用）"
+    );
+}

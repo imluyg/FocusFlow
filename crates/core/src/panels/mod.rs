@@ -13,6 +13,7 @@ use crate::ui_model::PluginView;
 
 pub mod accounting;
 pub mod edge;
+pub mod hanzi;
 pub mod pomodoro;
 pub mod scheduler;
 pub mod scripts;
@@ -31,6 +32,11 @@ pub trait Panel {
     fn id(&self) -> &'static str;
     /// 标题：画在卡片标题条上，与原来的 `PluginView::title` 同一处。
     fn title(&self) -> &'static str;
+    /// 这一页是不是主界面顶部的一级页签（而不是内置页面清单里的一行）。
+    /// 注册表仍保留它以便统一刷新与字段回写，但清单只列 `false` 的页面。
+    fn top_level(&self) -> bool {
+        false
+    }
     /// 自刷间隔（毫秒，0 = 只在动作/字段变更后重画）。等价于插件的 `PLUGIN_REFRESH_MS`。
     fn refresh_ms(&self) -> u32;
     /// 出这一帧的视图。
@@ -48,9 +54,10 @@ pub struct PanelEntry {
     pub title: &'static str,
 }
 
-/// 内置页面注册表：启动时建一份，渲染与动作按 `id` 找回去。
+/// 页面注册表：启动时建一份，渲染与动作按 `id` 找回去。
 ///
-/// 顺序就是页面选择区的顺序（内置五页：番茄钟、定时任务、记账本、Edge 历史记录、脚本）。
+/// 顺序就是内置清单的顺序（五页：番茄钟、定时任务、记账本、Edge 历史记录、脚本）；
+/// 汉字统计也在这里持有状态与刷新节奏，但它 `top_level()`，直接画在主界面顶部页签。
 pub struct Registry {
     panels: Vec<Box<dyn Panel>>,
 }
@@ -65,6 +72,7 @@ impl Registry {
                 Box::new(accounting::AccountingPanel::new()),
                 Box::new(edge::EdgePanel::new()),
                 Box::new(scripts::ScriptsPanel::new()),
+                Box::new(hanzi::HanziPanel::new()),
             ],
         }
     }
@@ -75,9 +83,11 @@ impl Registry {
     }
 
     /// 清单要的那几格：顺序即展示顺序。
+    /// 只列内置页面；顶级页（汉字统计）不占清单行。
     pub fn entries(&self) -> Vec<PanelEntry> {
         self.panels
             .iter()
+            .filter(|p| !p.top_level())
             .map(|p| PanelEntry {
                 id: p.id(),
                 title: p.title(),

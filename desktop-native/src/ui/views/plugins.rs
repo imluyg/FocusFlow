@@ -4,7 +4,7 @@
 use crate::ui::theme::with_alpha;
 use crate::ui::widgets::{
     chart_label_at, chart_label_index, chart_label_rect, line_grid_y, line_point_x, line_point_y,
-    line_tick_value, plot_width, rect, thousands,
+    line_tick_value, plot_width, plugin_bar_plot, rect, thousands,
 };
 use crate::{
     builtin_page_actions, builtin_page_rect, cleanup_prompt_geometry, clip_text_lines,
@@ -108,15 +108,50 @@ pub(crate) fn draw_plugin_view(
     vs: ViewState,
     tip: &mut Option<(String, D2D_RECT_F)>,
 ) -> D2D_RECT_F {
+    draw_panel_view(p, w, h, name, view, scroll, plugin_sel, vs, tip, true)
+}
+
+/// 画主界面顶部的一级统计页（汉字统计）：与内置页面共用同一套控件排版、裁剪、
+/// 滚动条与图表画法，但它是主页面，没有「← 返回」，标题从卡片左边起。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_top_panel_view(
+    p: &P<'_>,
+    w: f32,
+    h: f32,
+    name: &str,
+    view: &focusflow_core::ui_model::PluginView,
+    scroll: i32,
+    plugin_sel: &HashMap<String, Vec<String>>,
+    vs: ViewState,
+    tip: &mut Option<(String, D2D_RECT_F)>,
+) {
+    let _ = draw_panel_view(p, w, h, name, view, scroll, plugin_sel, vs, tip, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_panel_view(
+    p: &P<'_>,
+    w: f32,
+    h: f32,
+    name: &str,
+    view: &focusflow_core::ui_model::PluginView,
+    scroll: i32,
+    plugin_sel: &HashMap<String, Vec<String>>,
+    vs: ViewState,
+    tip: &mut Option<(String, D2D_RECT_F)>,
+    with_back: bool,
+) -> D2D_RECT_F {
     let card = content_card(w, h, content_top(V_PLUGINS));
     p.card(card, R_CARD);
 
     let back = rect(card.left + 16.0, card.top + 12.0, 64.0, 24.0);
-    p.round(back, R_CONTROL, &p.br.header, Some(&p.br.border));
-    if vs.pv_hover.is_some_and(|h| h.rect == back) {
-        p.round(back, R_CONTROL, &p.br.hover, None);
+    if with_back {
+        p.round(back, R_CONTROL, &p.br.header, Some(&p.br.border));
+        if vs.pv_hover.is_some_and(|h| h.rect == back) {
+            p.round(back, R_CONTROL, &p.br.hover, None);
+        }
+        p.text("← 返回", back, &p.fmt.center_small, &p.br.fg);
     }
-    p.text("← 返回", back, &p.fmt.center_small, &p.br.fg);
 
     let title = if view.title.is_empty() || view.title == name {
         name.to_string()
@@ -125,7 +160,16 @@ pub(crate) fn draw_plugin_view(
     };
     // 标题与插件名都是插件写的，而这块 UI 不按矩形裁切：从前写死 420 宽、文本原样
     // 画出去，长标题会越到卡片右边（甚至窗口外）。按卡片剩下的那一格夹。
-    let title_rect = plugin_view_title_rect(card, back);
+    let title_rect = if with_back {
+        plugin_view_title_rect(card, back)
+    } else {
+        rect(
+            card.left + 16.0,
+            card.top + 12.0,
+            card.right - card.left - 32.0,
+            20.0,
+        )
+    };
     p.text(
         &p.clip(&title, &p.fmt.body, title_rect.right - title_rect.left),
         title_rect,
@@ -181,13 +225,21 @@ pub(crate) fn draw_plugin_view(
 
     if ops.is_empty() {
         p.text(
-            "这个插件没有可显示的视图（可能未启用、加载失败，或 get_view 返回空）",
+            if with_back {
+                "这个插件没有可显示的视图（可能未启用、加载失败，或 get_view 返回空）"
+            } else {
+                "这个页面没有可显示的视图"
+            },
             rect(card.left, card.top + 120.0, card.right - card.left, 20.0),
             &p.fmt.center_small,
             &p.br.muted,
         );
     }
-    back
+    if with_back {
+        back
+    } else {
+        rect(0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 /// 画一棵排好的插件控件树（正文与弹窗内嵌 widgets 共用这一份画法）。
@@ -584,14 +636,18 @@ pub(crate) fn draw_plugin_chart(
         );
     }
     let n = points.len();
+    // 柱状图单独用内缩后的横轴几何：轴刻度仍读原 plot，柱子不再压住纵轴数字/被卡边裁掉。
+    let (x_plot, bar_w) = if plan.bars {
+        plugin_bar_plot(plot, n)
+    } else {
+        (plot, 0.0)
+    };
     if plan.bars {
-        let slot = plot_width(plot) / n.max(1) as f32;
-        let bw = (slot * 0.6).max(2.0);
         for (i, v) in points.iter().enumerate() {
-            let cx = line_point_x(plot, n, i);
+            let cx = line_point_x(x_plot, n, i);
             let y = line_point_y(plot, plan.top, (*v).max(0));
             p.round(
-                rect(cx - bw / 2.0, y, bw, (plot.bottom - y).max(1.0)),
+                rect(cx - bar_w / 2.0, y, bar_w, (plot.bottom - y).max(1.0)),
                 R_MICRO,
                 &p.br.accent,
                 None,
@@ -623,14 +679,14 @@ pub(crate) fn draw_plugin_chart(
     }
     // 横轴：一格给 `slot × step` 宽（最后一格靠右、按右对齐收），文本自己带长度上界 ——
     // 这块 UI 不按矩形裁切，画得下与否取决于传进去几格宽。
-    let slot = plot_width(plot) / n.max(1) as f32;
+    let slot = plot_width(x_plot) / n.max(1) as f32;
     let cell_w = (slot * plan.label_step as f32).clamp(28.0, 90.0);
     for (j, text) in labels.iter().enumerate() {
         let i = chart_label_index(n, labels.len(), j);
         if !chart_label_at(n, plan.label_step, i) {
             continue;
         }
-        let cx = line_point_x(plot, n, i);
+        let cx = line_point_x(x_plot, n, i);
         let last = i + 1 == n;
         p.text(
             &p.clip(text, &p.fmt.caption, cell_w),

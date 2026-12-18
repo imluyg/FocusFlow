@@ -178,6 +178,22 @@ impl App {
         }
     }
 
+    /// 切到顶部「汉字统计」页：把它作为当前唯一的页面视图装入既有下拉/滚动/自刷通路，
+    /// 但页面本身不是内置清单里的一行（注册表里 `top_level()`，无返回按钮）。
+    pub(crate) fn open_hanzi_tab(&mut self) {
+        self.reset_plugin_view_state();
+        let id = focusflow_core::panels::hanzi::PANEL_ID;
+        self.panel_view = self.panels.get(id).map(|p| (id.to_string(), p.view()));
+        self.panel_refreshed_at = std::time::Instant::now();
+        self.plugin_open = Some(id.to_string());
+    }
+
+    /// 离开顶部汉字统计页时收掉它的页面视图，别让「内置页面」清单回来时误以为某页开着。
+    pub(crate) fn close_top_tab_panel(&mut self) {
+        self.plugin_open.take();
+        self.reset_plugin_view_state();
+    }
+
     /// 重算当前打开的内置页面那一帧（自刷节拍与动作之后都走这里）。
     pub(crate) fn refresh_panel_view(&mut self) {
         let Some(id) = self

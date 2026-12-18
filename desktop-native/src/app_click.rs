@@ -161,11 +161,11 @@ impl App {
             }
             return;
         }
-        if self.view == V_PLUGINS {
-            tracing_note(&format!("点击插件页 at ({x:.0},{y:.0})"));
+        if self.view == V_PLUGINS || self.view == V_HANZI {
+            tracing_note(&format!("点击页面区 at ({x:.0},{y:.0})"));
             // 某一页开着时：弹窗/下拉 → 返回 → 视图里的控件。
             if let Some(name) = self.plugin_open.clone() {
-                let card = content_card(w, h, content_top(V_PLUGINS));
+                let card = content_card(w, h, content_top(self.view));
                 let pv = self.open_view();
                 let Some((n, view)) = pv else {
                     // 视图取不出来。屏上这一拍画的是**清单**，而点击还按"视图开着"处理就会
@@ -277,7 +277,7 @@ impl App {
                 }
                 // 3) 返回按钮
                 let back = rect(card.left + 16.0, card.top + 12.0, 64.0, 24.0);
-                if hit(back, x, y) {
+                if self.view == V_PLUGINS && hit(back, x, y) {
                     self.close_panel_view("back");
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -304,6 +304,9 @@ impl App {
                     return;
                 };
                 self.click_plugin_op(hwnd, &n, op, x, y);
+                return;
+            }
+            if self.view == V_HANZI {
                 return;
             }
             let section_top = content_top(V_PLUGINS) + 44.0;

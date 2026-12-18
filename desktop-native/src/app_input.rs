@@ -94,16 +94,19 @@ impl App {
                     }
                 }
             }
-            V_PLUGINS => {
-                let card = content_card(w, h, content_top(V_PLUGINS));
+            V_PLUGINS | V_HANZI => {
+                let card = content_card(w, h, content_top(self.view));
                 let back = rect(card.left + 16.0, card.top + 12.0, 64.0, 24.0);
                 if self.plugin_open.is_some() {
-                    if hit(back, x, y) {
+                    if self.view == V_PLUGINS && hit(back, x, y) {
                         return Some(Ctl::Pv);
                     }
                     let clip = plugin_content_clip(card);
                     let targets = self.pv_targets_update(w, h)?;
                     return pv_target_on(targets, clip, x, y).map(|_| Ctl::Pv);
+                }
+                if self.view == V_HANZI {
+                    return None;
                 }
                 let section_top = content_top(V_PLUGINS) + 44.0;
                 for (i, _) in self.panel_entries.iter().enumerate() {
@@ -238,7 +241,7 @@ impl App {
                 );
                 Some((ScrollLane::Table, track, total, g.max_rows, self.scroll))
             }
-            V_PLUGINS => {
+            V_PLUGINS | V_HANZI => {
                 let view = self.open_view()?.1;
                 let area = plugin_scroll_area(w, h);
                 let visible = plugin_scroll_visible(h);
@@ -371,9 +374,9 @@ impl App {
                     page(r, None);
                 }
             }
-            V_PLUGINS => {
+            V_PLUGINS | V_HANZI => {
                 if self.plugin_open.is_some() {
-                    let card = content_card(w, h, content_top(V_PLUGINS));
+                    let card = content_card(w, h, content_top(self.view));
                     let clip = plugin_content_clip(card);
                     let view = self.open_view().map(|(_, v)| v);
                     if let Some(view) = view.as_ref() {
@@ -552,6 +555,9 @@ impl App {
 
     /// 切到第 `i` 个视图：鼠标点页签与键盘左右键共用这一份。
     pub(crate) fn switch_view(&mut self, hwnd: HWND, i: usize) {
+        if self.view == V_HANZI && i != V_HANZI {
+            self.close_top_tab_panel();
+        }
         self.view = i;
         self.scroll = 0;
         self.sel = None;
@@ -571,6 +577,9 @@ impl App {
         // 提示画在设置页那一格里 —— 换页之后提示看不见、按键照旧被吞，
         // 用户只会觉得"这个键怎么没反应了"。
         self.capturing = None;
+        if i == V_HANZI {
+            self.open_hanzi_tab();
+        }
         if i == V_SETTINGS {
             self.place_search_edit(hwnd);
             // 有待恢复标记时进设置页就把那句话放回状态行：这条标记只在下次启动才兑现，

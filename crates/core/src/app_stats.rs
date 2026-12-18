@@ -181,6 +181,18 @@ fn register_failure(cache: &mut SnapshotCache, reason: &'static str) -> bool {
     cache.failures == 1
 }
 
+/// 给汉字上屏统计（`crate::hanzi`）复用同一个「进程 → exe 名」入口：
+/// UIA 焦点元素自带 PID，直接归属到那个进程比事后再取 `GetForegroundWindow()` 更准
+/// （用户在 UIA 读文本期间切窗也不会记到新窗口头上）。名称与主应用统计同源同写法。
+pub fn process_name(pid: u32, force_refresh: bool) -> Option<String> {
+    collect::process_name(pid, force_refresh)
+}
+
+/// 焦点元素的 PID 取不到时的兜底：按前台窗口归属（与主应用统计同一入口）。
+pub fn foreground_app(last_hwnd: isize) -> Option<(isize, String)> {
+    collect::foreground_app(last_hwnd)
+}
+
 /// 启动前台应用识别线程（非 Windows 平台恒返回 None，等同于不归属）。
 ///
 /// 返回自检结论（B15）：线程创建失败（机器长时间运行、句柄压力）只该少掉
@@ -350,6 +362,12 @@ mod collect {
         })
     }
 
+    /// 对外只暴露查询，不暴露线程本地缓存本体。
+    #[cfg(windows)]
+    pub fn process_name(pid: u32, force_refresh: bool) -> Option<String> {
+        pid_to_name(pid, force_refresh)
+    }
+
     /// 解析决策本体（快照来源可注入，便于钉住"窗口变了必须重建"这条）。
     #[cfg(windows)]
     pub(super) fn pid_to_name_with<F>(
@@ -449,6 +467,12 @@ mod collect {
             let _ = CloseHandle(handle);
         }
         Ok(map)
+    }
+
+    /// 非 Windows 平台：没有进程名快照，无法归属。
+    #[cfg(not(windows))]
+    pub fn process_name(_pid: u32, _force_refresh: bool) -> Option<String> {
+        None
     }
 
     /// 非 Windows 平台：暂不支持前台应用统计。

@@ -66,7 +66,7 @@ fn the_period_pills_only_show_where_they_are_read() {
     for view in [V_BOARD, V_KEYS, V_APPS, V_DEVICES, V_ANALYTICS] {
         assert!(period_pills_visible(view), "view={view} 应当显示周期药丸");
     }
-    for view in [V_CLIPBOARD, V_PLUGINS, V_SETTINGS] {
+    for view in [V_HANZI, V_CLIPBOARD, V_PLUGINS, V_SETTINGS] {
         assert!(
             !period_pills_visible(view),
             "view={view} 不读全局周期，不该画出可点的药丸"

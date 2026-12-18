@@ -1090,7 +1090,10 @@ pub(crate) unsafe extern "system" fn wndproc(
                 // 弹窗打开时滚动归弹窗（它自己没内容可滚，直接吞掉）；
                 // 分析/插件的图表页没有可滚动的列表。
                 if app.detail.is_some()
-                    || !matches!(app.view, V_KEYS..=V_DEVICES | V_PLUGINS | V_SETTINGS)
+                    || !matches!(
+                        app.view,
+                        V_KEYS..=V_DEVICES | V_HANZI | V_PLUGINS | V_SETTINGS
+                    )
                 {
                     return LRESULT(0);
                 }
@@ -1114,7 +1117,7 @@ pub(crate) unsafe extern "system" fn wndproc(
                     return LRESULT(0);
                 }
                 // 某一页开着时：滚的是视图内容，不是清单
-                if app.view == V_PLUGINS {
+                if app.view == V_PLUGINS || app.view == V_HANZI {
                     if app.plugin_open.is_some() {
                         let (cw, ch) = app.client_dip(hwnd);
                         let view = app.open_view().map(|(_, v)| v);
@@ -1275,7 +1278,9 @@ pub(crate) unsafe extern "system" fn wndproc(
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
-                    } else if let Some(name) = app.plugin_open.clone() {
+                    } else if let Some(name) =
+                        app.plugin_open.clone().filter(|_| app.view != V_HANZI)
+                    {
                         let view = app.open_view().map(|(_, v)| v);
                         let mut handled = false;
                         if let Some(v) = view.as_ref() {

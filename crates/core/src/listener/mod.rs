@@ -520,6 +520,10 @@ impl InputListener {
         if self.paused.swap(paused, Ordering::SeqCst) == paused {
             return;
         }
+        if paused {
+            // 汉字上屏旁路信号也用的修饰键状态：暂停时清掉，恢复后不会带着假按住的 Ctrl/Shift。
+            crate::hanzi::input::clear_modifiers();
+        }
         // 两个沿都要清锚点，不能只在「进入暂停」那一侧清。
         //
         // 去重锚点是在 `is_new_press` / `is_new_scroll_burst` 里被消费的，而那两处都调在
@@ -622,6 +626,14 @@ impl InputListener {
     /// 处理一个事件（供监听线程调用）。
     fn process_event(&self, db: &Database, event: &Event) {
         use std::sync::atomic::Ordering::Relaxed;
+        // 汉字上屏旁路：先喂原始按下/抬起（早于下文任何过滤）。只记时刻、代号与
+        // 粘贴手势的时刻，不存键名序列，也不改变活跃次数/设备计数的既有口径。
+        match &event.event_type {
+            EventType::KeyPress(raw_key) => crate::hanzi::input::note_press(raw_key),
+            EventType::KeyRelease(raw_key) => crate::hanzi::input::note_release(raw_key),
+            EventType::ButtonPress(_) => crate::hanzi::input::note_pointer_press(),
+            _ => {}
+        }
         // 配置读取走原子快照：热路径零锁（每个事件原本要锁全局配置 4-6 次）
         let mouse_enabled = self.cfg.mouse_enabled.load(Relaxed);
         let ignore_key_repeat = self.cfg.ignore_key_repeat.load(Relaxed);

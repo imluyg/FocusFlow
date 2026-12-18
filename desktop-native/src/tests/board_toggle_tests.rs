@@ -18,18 +18,20 @@ fn the_shipped_default_hides_the_board() {
 #[test]
 fn hiding_the_board_drops_one_tab_and_shifts_the_rest_left() {
     let shown = visible_tabs(true);
-    assert_eq!(shown.len(), 8);
+    assert_eq!(shown.len(), 9);
     assert_eq!(shown[0].0, V_BOARD);
     assert_eq!(shown[0].1.left, 16.0);
     assert_eq!(shown[1].0, V_KEYS);
     assert_eq!(shown[1].1.left, 100.0);
 
     let hidden = visible_tabs(false);
-    assert_eq!(hidden.len(), 7);
+    assert_eq!(hidden.len(), 8);
     assert_eq!(hidden[0].0, V_KEYS);
     assert_eq!(hidden[0].1.left, 16.0);
-    assert_eq!(hidden[6].0, V_SETTINGS);
-    assert_eq!(hidden[6].1.left, 16.0 + 6.0 * 84.0);
+    assert_eq!(hidden[7].0, V_SETTINGS);
+    assert_eq!(hidden[7].1.left, 16.0 + 7.0 * 84.0);
+    assert_eq!(hidden[3].0, V_ANALYTICS);
+    assert_eq!(hidden[4].0, V_HANZI, "汉字统计紧跟分析页，是一级页签");
     assert!(
         hidden.iter().all(|(view, _)| *view != V_BOARD),
         "看板关了还留在页签表里"

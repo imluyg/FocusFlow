@@ -1747,14 +1747,20 @@ fn auxiliary_databases_are_discovered_not_listed() {
     assert_eq!(found.len(), 3, "三个库都该在清单里: {found:?}");
 }
 
-/// 随包的四个附属库名字仍然对得上内置页面的 id（改名要在这里红，别静默退化）。
+/// 随包的五个附属库名字仍然对得上内置页面的 id（改名要在这里红，别静默退化）。
 ///
 /// P5 之前这一针对的是盘上的 `.lua` 文件名；插件运行时拆掉之后，附属库的主人就是
 /// 内置页面，所以改对 `panels::Registry::builtin()` 的 id 清单。
 #[test]
 fn aux_db_stems_match_builtin_pages() {
     let registry = crate::panels::Registry::builtin();
-    for name in ["accounting", "pomodoro", "scheduler", "edge_history"] {
+    for name in [
+        "accounting",
+        "pomodoro",
+        "scheduler",
+        "edge_history",
+        "hanzi",
+    ] {
         assert!(
             registry.has(name),
             "附属库 {name} 对应的内置页面不存在（停用跳过那一条会认不出）"

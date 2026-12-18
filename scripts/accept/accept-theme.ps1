@@ -33,8 +33,8 @@ if ($h -eq [IntPtr]::Zero) { Stop-App; Show-Summary }
 Start-Sleep -Milliseconds 1500
 
 # --- dark walk -------------------------------------------------------------------
-# Eight views now (board and clipboard were added after this loop was written at six).
-for ($i = 0; $i -lt 8; $i++) { Click-ViewTab $h $i; Save-WindowShot $h (Join-Path $WorkDir "dark-view$i.png") | Out-Null }
+# Nine views now (board, clipboard and the top-level Hanzi page were added over time).
+for ($i = 0; $i -lt 9; $i++) { Click-ViewTab $h $i; Save-WindowShot $h (Join-Path $WorkDir "dark-view$i.png") | Out-Null }
 Click-ViewTab $h $VIEW_ANALYTICS
 for ($j = 0; $j -lt 4; $j++) { Click-ATab $h $j; Save-WindowShot $h (Join-Path $WorkDir "dark-atab$j.png") | Out-Null }
 Check 'dark screenshots written' ((Get-ChildItem $WorkDir -Filter 'dark-*.png').Count -ge 12) ''
@@ -96,7 +96,7 @@ if ($palLight -ne [IntPtr]::Zero) {
 }
 
 # --- light walk ------------------------------------------------------------------
-for ($i = 0; $i -lt 8; $i++) { Click-ViewTab $h $i; Save-WindowShot $h (Join-Path $WorkDir "light-view$i.png") | Out-Null }
+for ($i = 0; $i -lt 9; $i++) { Click-ViewTab $h $i; Save-WindowShot $h (Join-Path $WorkDir "light-view$i.png") | Out-Null }
 Click-ViewTab $h $VIEW_ANALYTICS
 for ($j = 0; $j -lt 4; $j++) { Click-ATab $h $j; Save-WindowShot $h (Join-Path $WorkDir "light-atab$j.png") | Out-Null }
 Check 'light screenshots written' ((Get-ChildItem $WorkDir -Filter 'light-*.png').Count -ge 12) ''

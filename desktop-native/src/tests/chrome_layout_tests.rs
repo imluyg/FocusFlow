@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn stats_cards_only_show_on_ranking_and_analytics_pages() {
-    for v in [V_BOARD, V_CLIPBOARD, V_PLUGINS, V_SETTINGS] {
+    for v in [V_BOARD, V_HANZI, V_CLIPBOARD, V_PLUGINS, V_SETTINGS] {
         assert!(!cards_shown(v), "第 {v} 页不该画统计卡");
         assert_eq!(content_top(v), CONTENT_TOP_BARE);
     }
@@ -26,7 +26,7 @@ fn the_tab_row_is_fixed_and_the_cards_fit_above_content() {
     for v in [V_BOARD, V_KEYS, V_APPS, V_DEVICES, V_ANALYTICS] {
         assert!(period_pills_visible(v), "第 {v} 页该有周期药丸");
     }
-    for v in [V_CLIPBOARD, V_PLUGINS, V_SETTINGS] {
+    for v in [V_HANZI, V_CLIPBOARD, V_PLUGINS, V_SETTINGS] {
         assert!(!period_pills_visible(v), "第 {v} 页没有周期数据");
     }
 }
@@ -34,7 +34,7 @@ fn the_tab_row_is_fixed_and_the_cards_fit_above_content() {
 /// 键盘焦点表只收画得出来的药丸：没有周期数据的页不许留 6 个空白焦点格。
 #[test]
 fn keyboard_focus_skips_period_pills_that_are_not_drawn() {
-    for v in [V_CLIPBOARD, V_PLUGINS, V_SETTINGS] {
+    for v in [V_HANZI, V_CLIPBOARD, V_PLUGINS, V_SETTINGS] {
         assert!(
             nav_period_pills(v).is_empty(),
             "第 {v} 页不画周期药丸，焦点表里却还有 {} 格",

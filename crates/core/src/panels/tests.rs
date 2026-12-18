@@ -238,7 +238,8 @@ fn the_registry_lists_the_native_pages() {
             "scheduler",
             "accounting",
             "edge_history",
-            "scripts"
+            "scripts",
+            "hanzi"
         ]
     );
     let pomo = reg.get("pomodoro").expect("注册表里没有番茄钟");
@@ -582,16 +583,17 @@ fn the_registry_lists_all_builtin_pages() {
     let reg = Registry::builtin();
     assert!(reg.has("pomodoro"));
     assert!(reg.has("scripts"));
+    assert!(reg.has("hanzi"));
     assert!(!reg.has("nope"));
     assert_eq!(reg.refresh_ms("edge_history"), Some(1000));
     assert_eq!(reg.refresh_ms("scripts"), Some(500));
-    assert_eq!(reg.titles().len(), 5);
+    assert_eq!(reg.titles().len(), 6);
 }
 
 /// 内置页面顺序：保存的 id 清单排前面，缺失/重复/不认识的 id 不许把页面弄丢或弄重。
 #[test]
 fn the_registry_orders_entries_by_saved_ids_and_keeps_missing_ones() {
-    let reg = Registry::builtin();
+    let mut reg = Registry::builtin();
     let ids = |v: Vec<crate::panels::PanelEntry>| {
         v.into_iter().map(|e| e.id.to_string()).collect::<Vec<_>>()
     };
@@ -617,10 +619,21 @@ fn the_registry_orders_entries_by_saved_ids_and_keeps_missing_ones() {
     );
     assert_eq!(
         ids(reg.entries_with_order("")),
-        reg.ids()
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
+        vec![
+            "pomodoro",
+            "scheduler",
+            "accounting",
+            "edge_history",
+            "scripts"
+        ]
+    );
+    // 汉字统计已经升为顶部一级页签：仍注册、能取、能刷新，但不占内置清单行。
+    let hanzi = reg.get("hanzi").expect("汉字统计仍应由注册表持有状态");
+    assert!(hanzi.top_level());
+    assert_eq!(hanzi.refresh_ms(), 1000);
+    assert!(
+        !reg.entries().iter().any(|e| e.id == "hanzi"),
+        "汉字统计不该继续出现在内置页面清单里"
     );
 }
 
@@ -960,6 +973,7 @@ fn every_builtin_page_renders_closes_and_echoes_its_fields() {
         "accounting",
         "edge_history",
         "scripts",
+        "hanzi",
     ] {
         let panel = reg.get(id).expect("注册表里没有这一页");
         let title = panel.title();

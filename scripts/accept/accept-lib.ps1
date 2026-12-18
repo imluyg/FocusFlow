@@ -484,18 +484,20 @@ function Read-AppLog([string]$WorkDir) {
 
 # Viewer-tab / settings-row helpers (client coordinates, 100% DPI, 1184x821 client).
 # Slots are counted left to right on screen: 0 board, 1 keys, 2 apps, 3 devices,
-# 4 analytics, 5 clipboard, 6 builtin pages (the old plugin tab), 7 settings. Slot == view index only while the board
-# tab is shown, and New-AppDir pins [gui] show_board = true for exactly that reason. A suite
-# that hides the board must click by SLOT (settings = slot 6), not by view index.
+# 4 analytics, 5 hanzi, 6 clipboard, 7 builtin pages, 8 settings. Slot == view index only
+# while the board tab is shown, and New-AppDir pins [gui] show_board = true for exactly
+# that reason. A suite that hides the board must click by SLOT (settings = slot 7), not
+# by view index.
 $VIEW_BOARD = 0
 $VIEW_KEYS = 1
 $VIEW_APPS = 2
 $VIEW_DEVICES = 3
 $VIEW_ANALYTICS = 4
-$VIEW_CLIPBOARD = 5
-# The seventh tab: built-in pages (the plugin tab before P5).
-$VIEW_PLUGINS = 6
-$VIEW_SETTINGS = 7
+$VIEW_HANZI = 5
+$VIEW_CLIPBOARD = 6
+# Built-in pages (the plugin tab before P5).
+$VIEW_PLUGINS = 7
+$VIEW_SETTINGS = 8
 # Period pills: 16 + 66 + i*60, 48, 54x26 -> centre (109 + i*60, 61)
 #   0 today, 1 7d, 2 15d, 3 30d, 4 1y, 5 all
 function Click-PeriodPill([IntPtr]$Hwnd, [int]$Index) { [FF]::ClickWindow($Hwnd, 109 + $Index * 60, 61, 1); Start-Sleep -Milliseconds 500 }
@@ -671,5 +673,4 @@ function Invoke-Setup([string]$SetupPath, [string]$InstallDir = '') {
     if ($InstallDir) { $argList += "/D=$InstallDir" }
     (Start-Process -FilePath $SetupPath -ArgumentList $argList -Wait -PassThru).ExitCode
 }
-
 

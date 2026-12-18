@@ -20,8 +20,12 @@ fn the_plugin_view_title_is_clipped_to_the_card_not_a_fixed_420() {
     // 画那一处已经搬到 `ui/views/plugins.rs`（O1.1）：扫生产码要用 `prod_src()`。
     let prod = crate::src_scan_util::prod_src();
     assert!(
-        prod.contains("let title_rect = plugin_view_title_rect(card, back);"),
-        "标题格没抽成共用的那一份"
+        prod.contains("plugin_view_title_rect(card, back)"),
+        "带返回钮的标题格没走共用的那一份"
+    );
+    assert!(
+        prod.contains("card.right - card.left - 32.0"),
+        "一级页标题没有按卡宽夹住"
     );
     assert!(
         prod.contains("&p.clip(&title, &p.fmt.body, title_rect.right - title_rect.left)"),

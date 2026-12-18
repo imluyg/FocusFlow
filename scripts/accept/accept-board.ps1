@@ -1,12 +1,12 @@
 # Board visibility: the board tab is off by default, and the settings row is the only entry.
 #
 # This suite deliberately starts with [gui] show_board = false (the shipped default), then
-# proves the tab strip really has seven slots and that toggling the row rewrites the config
-# and restores the eighth slot. The other suites keep the board visible (see New-AppDir in
+# proves the tab strip really has eight slots and that toggling the row rewrites the config
+# and restores the ninth slot. The other suites keep the board visible (see New-AppDir in
 # accept-lib.ps1), because they click tabs by view index.
 #
 # Slot vs view index (client coords, 100% DPI, 1184x821 client):
-#   hidden: slot 6 = settings (view 7); shown: slot 6 = builtin pages (view 6), slot 7 = settings.
+#   hidden: slot 7 = settings (view 8); shown: slot 7 = builtin pages (view 7), slot 8 = settings.
 # The app logs every tab click as "<n> at (x,y)", so the digit before "at" is the view that
 # was actually opened -- no OCR needed.
 #
@@ -52,10 +52,10 @@ Start-Sleep -Milliseconds 1200
 $startsHidden = Get-ConfigValueNormalized $app 'gui' 'show_board'
 Check 'fixture starts with the board hidden' ($startsHidden -eq 'false') "show_board=$startsHidden"
 
-# Hidden layout: seven slots, settings sits in slot 6 (x = 56 + 6*84 = 560).
-Click-ViewTab $h 6
+# Hidden layout: eight slots, settings sits in slot 7 (x = 56 + 7*84 = 644).
+Click-ViewTab $h 7
 Start-Sleep -Milliseconds 400
-Check 'hidden: slot 6 opens settings (view 7)' ((Get-LastViewClick $WorkDir) -eq 7) "view=$(Get-LastViewClick $WorkDir)"
+Check 'hidden: slot 7 opens settings (view 8)' ((Get-LastViewClick $WorkDir) -eq 8) "view=$(Get-LastViewClick $WorkDir)"
 
 # The board row is the 5th row of the regular category (autostart, collector, pause,
 # theme, board): centre y = 194 + 4*44 = 370.
@@ -64,22 +64,22 @@ Start-Sleep -Milliseconds 700
 $shown = Get-ConfigValueNormalized $app 'gui' 'show_board'
 Check 'the board row writes show_board = true' ($shown -eq 'true') "show_board=$shown"
 
-# Shown layout: eight slots, so slot 6 is plugins (view 6) and slot 7 is settings (view 7).
-Click-ViewTab $h 6
-Start-Sleep -Milliseconds 400
-Check 'shown: slot 6 opens plugins (view 6)' ((Get-LastViewClick $WorkDir) -eq 6) "view=$(Get-LastViewClick $WorkDir)"
+# Shown layout: nine slots, so slot 7 is plugins (view 7) and slot 8 is settings (view 8).
 Click-ViewTab $h 7
 Start-Sleep -Milliseconds 400
-Check 'shown: slot 7 opens settings (view 7)' ((Get-LastViewClick $WorkDir) -eq 7) "view=$(Get-LastViewClick $WorkDir)"
+Check 'shown: slot 7 opens plugins (view 7)' ((Get-LastViewClick $WorkDir) -eq 7) "view=$(Get-LastViewClick $WorkDir)"
+Click-ViewTab $h 8
+Start-Sleep -Milliseconds 400
+Check 'shown: slot 8 opens settings (view 8)' ((Get-LastViewClick $WorkDir) -eq 8) "view=$(Get-LastViewClick $WorkDir)"
 
 # Toggle it back off and prove the strip shrinks again.
 Click-BasicRow $h 4
 Start-Sleep -Milliseconds 700
 $hidden = Get-ConfigValueNormalized $app 'gui' 'show_board'
 Check 'the board row writes show_board = false' ($hidden -eq 'false') "show_board=$hidden"
-Click-ViewTab $h 6
+Click-ViewTab $h 7
 Start-Sleep -Milliseconds 400
-Check 'hidden again: slot 6 opens settings (view 7)' ((Get-LastViewClick $WorkDir) -eq 7) "view=$(Get-LastViewClick $WorkDir)"
+Check 'hidden again: slot 7 opens settings (view 8)' ((Get-LastViewClick $WorkDir) -eq 8) "view=$(Get-LastViewClick $WorkDir)"
 
 [void][FF]::PostMessage($h, 0x8009, [IntPtr]::Zero, [IntPtr]::Zero)
 $sw = [Diagnostics.Stopwatch]::StartNew()

@@ -1,6 +1,6 @@
 use super::{
     hotkey_status_line, status_is_warning, topbar_status_line, win_buttons, V_ANALYTICS, V_APPS,
-    V_BOARD, V_CLIPBOARD, V_DEVICES, V_KEYS, V_PLUGINS, V_SETTINGS,
+    V_BOARD, V_CLIPBOARD, V_DEVICES, V_HANZI, V_KEYS, V_PLUGINS, V_SETTINGS,
 };
 
 fn item(
@@ -157,7 +157,15 @@ fn the_top_bar_shows_warnings_on_every_page_and_receipts_on_the_plugin_page() {
         "全空白的回执不算话"
     );
     // 非插件页：警告要看得见，普通成功回执不许占地方。
-    for view in [V_BOARD, V_KEYS, V_APPS, V_DEVICES, V_ANALYTICS, V_CLIPBOARD] {
+    for view in [
+        V_BOARD,
+        V_KEYS,
+        V_APPS,
+        V_DEVICES,
+        V_ANALYTICS,
+        V_HANZI,
+        V_CLIPBOARD,
+    ] {
         let (line, warn, _) =
             topbar_status_line(view, Some("备份失败：磁盘已满"), w).expect("警告要上顶栏");
         assert_eq!(line, "备份失败：磁盘已满");

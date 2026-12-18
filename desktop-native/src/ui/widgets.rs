@@ -28,6 +28,24 @@ pub(crate) fn line_point_x(plot: D2D_RECT_F, n: usize, i: usize) -> f32 {
     plot.left + (i as f32 / (n - 1) as f32) * plot_width(plot)
 }
 
+/// 插件柱状图的内缩绘图区与柱宽：两端柱子不许伸出绘图区（柱心在 `inner` 的端点，
+/// 一半柱宽由内缩量让出来）。槽位太少时旧画法把 60% 槽宽当柱宽，首尾会压到纵轴数字
+/// 上、末根还会被卡边截掉；这里同时给柱宽设上限，少点时是清楚的柱，不是一整块色墙。
+pub(crate) fn plugin_bar_plot(plot: D2D_RECT_F, n: usize) -> (D2D_RECT_F, f32) {
+    if n == 0 {
+        return (plot, 0.0);
+    }
+    let usable = plot_width(plot).max(0.0);
+    let bw = ((usable / n as f32) * 0.6).clamp(2.0, 56.0).min(usable);
+    let inner = rect(
+        plot.left + bw / 2.0,
+        plot.top,
+        (usable - bw).max(0.0),
+        plot_height(plot),
+    );
+    (inner, bw)
+}
+
 /// 小时图的绘图区。
 pub(crate) fn hourly_plot(card: D2D_RECT_F) -> D2D_RECT_F {
     let pad = 12.0;

@@ -128,7 +128,10 @@ pub fn default_config() -> HashMap<String, HashMap<String, String>> {
             ("show_board", "false"),
             // 内置页面清单的展示顺序（逗号分隔的页面 id）。用户在清单行点 置顶/上移/下移
             // 时写这里；读点是 `Registry::entries_with_order`，缺项按注册顺序补在后面。
-            ("panel_order", "pomodoro,scheduler,accounting,edge_history"),
+            (
+                "panel_order",
+                "pomodoro,scheduler,accounting,edge_history,scripts",
+            ),
             // 悬浮窗显示口径：times / duration / both（原生端有读点：`desktop-native/src/floating.rs`
             // 取出来交给 `floating_render::metric_from`，别的值一律当 times）
             ("floating_metric", "times"),

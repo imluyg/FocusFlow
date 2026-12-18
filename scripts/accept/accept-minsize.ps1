@@ -34,7 +34,7 @@ $cl = Get-Client $h
 Check 'window reaches 960x480 DIP' ($cl.W -eq $wantW -and $cl.H -eq $wantH) "$($cl.W)x$($cl.H) want=${wantW}x${wantH}"
 
 # Click every top tab. Coordinates come from the same helper the other suites use.
-for ($i = 0; $i -lt 8; $i++) {
+for ($i = 0; $i -lt 9; $i++) {
     Click-ViewTab $h $i
     Start-Sleep -Milliseconds 350
     $shot = Join-Path $WorkDir ("min-view-$i.png")
