@@ -242,20 +242,14 @@ pub fn cleanup_old_data(keep_days: i64) -> CleanupReport {
                             }
                         }
                         Err(e) => {
-                            let why = format!(
-                                "汉字统计库（{}）清理失败：{e}",
-                                path.display()
-                            );
+                            let why = format!("汉字统计库（{}）清理失败：{e}", path.display());
                             tracing::error!("{why}");
                             report.failed_aux.push(why);
                         }
                     }
                 }
                 Err(e) => {
-                    let why = format!(
-                        "汉字统计库（{}）探测失败，本轮未清理：{e}",
-                        path.display()
-                    );
+                    let why = format!("汉字统计库（{}）探测失败，本轮未清理：{e}", path.display());
                     tracing::error!("{why}");
                     report.failed_aux.push(why);
                 }

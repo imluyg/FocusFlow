@@ -1350,7 +1350,6 @@ fn streaks_count_calendar_days_and_allow_today_to_be_empty_so_far() {
     assert_eq!(streaks(d("2027-01-01"), &days), (3, 3));
 }
 
-
 #[test]
 fn store_clear_before_and_clear_all_respect_the_boundary_and_keep_the_file() {
     use super::store::{
@@ -1375,11 +1374,16 @@ fn store_clear_before_and_clear_all_respect_the_boundary_and_keep_the_file() {
     record_count(&path, "2026-12-19", 10, "obsidian.exe", 3).unwrap();
 
     assert!(has_rows_before(&path, "2026-12-01").unwrap());
-    assert!(!has_rows_before(&path, "2026-11-30").unwrap(), "等于边界的行不算过期");
+    assert!(
+        !has_rows_before(&path, "2026-11-30").unwrap(),
+        "等于边界的行不算过期"
+    );
 
     // 只删严格早于边界那一天的行。
     assert_eq!(clear_before(&path, "2026-12-01").unwrap(), 1);
-    let left = query_period(&path, None, "2026-12-19", 10).unwrap().unwrap();
+    let left = query_period(&path, None, "2026-12-19", 10)
+        .unwrap()
+        .unwrap();
     assert_eq!(left.total, 19);
     assert_eq!(
         left.daily,
@@ -1392,17 +1396,31 @@ fn store_clear_before_and_clear_all_respect_the_boundary_and_keep_the_file() {
     // 清理之后同一路径继续记（采集线程手里的连接不会因清理失效）。
     record_count(&path, "2026-12-19", 11, "chrome.exe", 1).unwrap();
     assert_eq!(
-        query_period(&path, None, "2026-12-19", 10).unwrap().unwrap().total,
+        query_period(&path, None, "2026-12-19", 10)
+            .unwrap()
+            .unwrap()
+            .total,
         20
     );
-    assert_eq!(clear_before(&path, "2026-12-01").unwrap(), 0, "重复清理是 0 行");
+    assert_eq!(
+        clear_before(&path, "2026-12-01").unwrap(),
+        0,
+        "重复清理是 0 行"
+    );
 
     // clear_all 清空全部行但保留库文件，之后还能接着写。
-    assert_eq!(clear_all(&path).unwrap(), 4, "12-01、12-19 三行、以及清理后新写的 1 行");
+    assert_eq!(
+        clear_all(&path).unwrap(),
+        4,
+        "12-01、12-19 三行、以及清理后新写的 1 行"
+    );
     assert_eq!(clear_all(&path).unwrap(), 0);
     assert!(path.exists(), "只清行、不删库文件");
     assert_eq!(
-        query_period(&path, None, "2026-12-19", 10).unwrap().unwrap().total,
+        query_period(&path, None, "2026-12-19", 10)
+            .unwrap()
+            .unwrap()
+            .total,
         0
     );
     record_count(&path, "2026-12-19", 12, "chrome.exe", 2).unwrap();
@@ -1444,7 +1462,10 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
     };
     assert!(trusted_observed(false, &active, &read_ok, now));
     let line = health_line(&active, &read_ok, now).unwrap();
-    assert!(line.contains("3 秒前") && line.contains("还没有计到过汉字"), "line={line}");
+    assert!(
+        line.contains("3 秒前") && line.contains("还没有计到过汉字"),
+        "line={line}"
+    );
 
     let counted = CaptureHealth {
         last_counted_ms: Some(now - 1_000),
@@ -1487,7 +1508,10 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
     };
     assert!(!trusted_observed(false, &active, &stuck, now));
     let line = health_line(&active, &stuck, now).unwrap();
-    assert!(line.contains("没有响应") && line.contains("2 秒"), "line={line}");
+    assert!(
+        line.contains("没有响应") && line.contains("2 秒"),
+        "line={line}"
+    );
     assert!(capture_hint(&active, &stuck, now).contains("没有响应"));
     // 有历史可读时，仍保留历史读数，不受当前心跳影响。
     assert!(trusted_observed(true, &active, &stuck, now));
@@ -1499,14 +1523,18 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
         CaptureStatus::Unavailable("x".to_string()),
     ] {
         assert!(health_line(&st, &counted, now).is_none(), "status={st:?}");
-        assert!(!trusted_observed(false, &st, &counted, now), "status={st:?}");
+        assert!(
+            !trusted_observed(false, &st, &counted, now),
+            "status={st:?}"
+        );
     }
 
     // 没有读成功也没有历史时，五张卡全部写「—」+ 同一个原因，没有 0 字/0 天。
     use crate::hanzi::store::PeriodStats;
     let today = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
     let hint = capture_hint(&active, &never, now);
-    let cards = crate::panels::hanzi::overview_cards(today, 0, &PeriodStats::default(), false, &hint);
+    let cards =
+        crate::panels::hanzi::overview_cards(today, 0, &PeriodStats::default(), false, &hint);
     assert_eq!(cards.len(), 5);
     for c in &cards {
         assert_eq!(c.value, "—", "{} 不该显示 0", c.label);

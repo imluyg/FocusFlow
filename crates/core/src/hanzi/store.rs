@@ -105,7 +105,11 @@ fn clear_rows(path: &Path, sql: &str, cutoff_day: Option<&str>) -> rusqlite::Res
 /// 只动行、不删库文件：采集线程手里的连接保持可用，清理之后继续输入照常计数。
 /// 返回真正删掉的行数；库文件尚未生成时是 0，也不会顺手建出一个空库。
 pub fn clear_before(path: &Path, cutoff_day: &str) -> rusqlite::Result<usize> {
-    clear_rows(path, "DELETE FROM hanzi_counts WHERE day < ?1", Some(cutoff_day))
+    clear_rows(
+        path,
+        "DELETE FROM hanzi_counts WHERE day < ?1",
+        Some(cutoff_day),
+    )
 }
 
 /// 清空全部汉字计数行（"重置统计"用）。同样只删行、不删库文件；返回删掉的行数。

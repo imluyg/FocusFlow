@@ -12,9 +12,7 @@ use chrono::{Datelike, Duration, Local, NaiveDate};
 
 use super::Panel;
 use crate::hanzi::store::{self, PeriodStats};
-use crate::hanzi::{
-    capture_health, capture_status, CaptureHealth, CaptureSkip, CaptureStatus,
-};
+use crate::hanzi::{capture_health, capture_status, CaptureHealth, CaptureSkip, CaptureStatus};
 use crate::ui_model::{HeatCell, HeatGrid, HeatMonth, PluginView, StatCard, Widget};
 
 /// 内置页 id。
@@ -347,9 +345,7 @@ pub(crate) fn capture_hint(status: &CaptureStatus, health: &CaptureHealth, now_m
             Some(CaptureSkip::UnsupportedControl) => {
                 "当前控件不支持文本读取，这个应用不会计数".to_string()
             }
-            Some(CaptureSkip::ParagraphTooLong) => {
-                "当前段落超过读取上限，这一拍未计数".to_string()
-            }
+            Some(CaptureSkip::ParagraphTooLong) => "当前段落超过读取上限，这一拍未计数".to_string(),
             Some(CaptureSkip::UiaError) => "读取焦点文本失败，这一拍未计数".to_string(),
             None if health.last_read_ok_ms.is_some() => String::new(),
             None => "尚未成功读取到可统计的文本".to_string(),
@@ -711,7 +707,11 @@ fn avg_text(total: u64, days: u32) -> String {
 fn empty_note(period: Period, status: &CaptureStatus, trusted: bool, hint: &str) -> String {
     match status {
         CaptureStatus::Active if !trusted => {
-            format!("{}暂无记录；{}。", period.label(), hint.trim_end_matches('。'))
+            format!(
+                "{}暂无记录；{}。",
+                period.label(),
+                hint.trim_end_matches('。')
+            )
         }
         CaptureStatus::Active => format!(
             "{}还没有记录。在支持文本读取的编辑框里用键盘输入中文，上屏后会计入；\
