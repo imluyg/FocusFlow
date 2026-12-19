@@ -134,10 +134,14 @@ pub(crate) fn note_press(key: &Key) {
         PressEffect::PasteGuard { until_ms } => {
             PASTE_GUARD_GEN.fetch_max(TYPING_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
             PASTE_UNTIL_MS.fetch_max(until_ms, Ordering::Relaxed);
+            // 让采集线程立刻进入粘贴守卫的活跃窗口，而不是等空闲超时。
+            super::wake();
         }
         PressEffect::Typing => {
             TYPING_GEN.fetch_add(1, Ordering::SeqCst);
             LAST_TYPING_MS.store(now.max(1), Ordering::SeqCst);
+            // 空闲时采集线程睡在事件上：这一下把它叫醒，下一拍（可早于 60ms）读到最新文本。
+            super::wake();
         }
         PressEffect::None => {}
     }

@@ -524,6 +524,8 @@ impl InputListener {
             // 汉字上屏旁路信号也用的修饰键状态：暂停时清掉，恢复后不会带着假按住的 Ctrl/Shift。
             crate::hanzi::input::clear_modifiers();
         }
+        // 汉字采集线程空闲时睡在事件上：暂停/恢复都要立刻叫醒它，状态与基线才能及时更新。
+        crate::hanzi::wake();
         // 两个沿都要清锚点，不能只在「进入暂停」那一侧清。
         //
         // 去重锚点是在 `is_new_press` / `is_new_scroll_burst` 里被消费的，而那两处都调在

@@ -429,6 +429,9 @@ unsafe extern "system" fn watcher_proc(
 ) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
+            // 汉字采集有空闲时长；剪贴板一变就叫它一声，让“序号变过”的时刻仍按当下记，
+            // 不因空闲等待把普通复制后的第一次键入误挡在守卫之外。
+            crate::hanzi::wake();
             capture_once();
             LRESULT(0)
         }

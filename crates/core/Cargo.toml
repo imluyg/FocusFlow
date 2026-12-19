@@ -58,6 +58,9 @@ windows = { version = "0.61", features = [
     "Win32_UI_Accessibility",
     # 上面这条 COM 接口的线程初始化与 CoCreateInstance
     "Win32_System_Com",
+    # 汉字采集线程用 auto-reset 事件 + MsgWaitForMultipleObjectsEx 等输入/暂停/退出叫醒
+    "Win32_Security",
+    "Win32_System_Threading",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",

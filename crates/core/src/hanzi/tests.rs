@@ -1524,3 +1524,57 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
         assert_ne!(c.value, "—", "{} 已可信，不该再占位", c.label);
     }
 }
+
+// ---------- 空闲等待：输入叫醒与超时兜底（Windows 事件原语） ----------
+
+#[cfg(windows)]
+#[test]
+fn a_wake_signal_returns_from_idle_wait_before_the_timeout() {
+    use super::capture::{new_wake_event, wait_on_event};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::SetEvent;
+
+    let event = new_wake_event().expect("创建叫醒事件");
+    let raw = event.0 as isize;
+    let signaler = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        // HANDLE 不要求跨线程 Send：测试只把它的原值搬过去，在另一条线程上 signal。
+        unsafe { SetEvent(HANDLE(raw as *mut core::ffi::c_void)).expect("SetEvent") };
+    });
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    wait_on_event(Duration::from_secs(3), &stop, Some(event));
+    let waited = start.elapsed();
+    signaler.join().expect("signal 线程正常结束");
+    let _ = unsafe { CloseHandle(event) };
+    assert!(
+        waited < Duration::from_millis(1_000),
+        "事件到了就该醒，不能睡满 3 秒超时：实际等了 {waited:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unsignaled_idle_wait_still_times_out() {
+    use super::capture::{new_wake_event, wait_on_event};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::CloseHandle;
+
+    let event = new_wake_event().expect("创建叫醒事件");
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    wait_on_event(Duration::from_millis(120), &stop, Some(event));
+    let waited = start.elapsed();
+    let _ = unsafe { CloseHandle(event) };
+    assert!(
+        waited >= Duration::from_millis(80),
+        "没有 signal 时不能提前返回：实际等了 {waited:?}"
+    );
+    assert!(
+        waited < Duration::from_secs(2),
+        "没有 signal 时也必须在超时后返回：实际等了 {waited:?}"
+    );
+}

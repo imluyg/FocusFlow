@@ -8,9 +8,11 @@
 //! 差分出新增汉字数之后立刻丢掉；落库（store::record_count）只收整数。
 //!
 //! 轮询节奏：有普通键入键活动（或粘贴/剪贴板刚动过）时约 60ms 一拍；
-//! 空闲时约 120ms 一拍，但空闲拍只在「焦点控件换了」或「距上次读文本 1 秒」时
-//! 才真的去 UIA 读段落（GetFocusedElement + CompareElements 仍每拍一次，
-//! 这样切到新编辑框时能先立基线）。
+//! 空闲时不再定频轮询 UIA —— 等待被键入/粘贴手势（`input::note_press`）、
+//! 剪贴板变化（`clipboard/win.rs`）与暂停/恢复（`listener::set_paused`）叫醒，
+//! 心跳最长 500ms 刷一次；焦点/文本/跳过原因的空闲复查是每 3 秒一次，
+//! 页面上的「最近一次成功读取」不会停更，也不拿旧状态冒充当前状态。
+//! 活跃窗口由 `input::snapshot` 的按键时刻决定，叫醒只影响响应速度、不改变计数口径。
 //!
 //! 权限提醒：调用方的进程完整性级别不能低于目标应用，否则 UIA 只会返回 HWND 代理树、
 //! 读不到 TextPattern，表现就是状态 Active 但永远 0 字。正式安装的 FocusFlow 以普通
@@ -21,19 +23,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationTextPattern2, IUIAutomationTextRange, TextPatternRangeEndpoint_Start,
     TextUnit_Paragraph, UIA_TextPattern2Id, UIA_TextPatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
 };
 
 use super::gate::{KeySignals, ParagraphTracker};
@@ -56,13 +61,36 @@ const ACTIVE_WINDOW_MS: u64 = 3_000;
 /// 剪贴板序号变过多久内仍按「刚动过剪贴板」对待（粘贴判定用）。
 const CLIPBOARD_PASTE_WINDOW_MS: u64 = 1_000;
 
-/// 空闲拍刷新段落文本的最长间隔（焦点没换时）。
-const IDLE_TEXT_REFRESH_MS: u64 = 1_000;
+/// 空闲时复查焦点/段落/跳过原因的最长间隔。
+/// 心跳不跟它绑定：下面 `IDLE_TICK` 更短，健康度仍每 500ms 刷新，不会误报卡住。
+const IDLE_TEXT_REFRESH_MS: u64 = 3_000;
 
 /// 活跃 / 空闲两档轮询间隔。
 const ACTIVE_TICK: Duration = Duration::from_millis(60);
-const IDLE_TICK: Duration = Duration::from_millis(120);
+/// 空闲时只等事件或到点：到点先刷心跳；只有 `read_due` 到期的拍才碰 UIA。
+const IDLE_TICK: Duration = Duration::from_millis(500);
 const PAUSED_TICK: Duration = Duration::from_millis(120);
+
+/// 新建一个 auto-reset 的唤醒事件。失败返回 `None`，等待侧退回只看消息队列的超时等待。
+pub(super) fn new_wake_event() -> Option<HANDLE> {
+    unsafe { CreateEventW(None, false, false, PCWSTR::null()).ok() }
+}
+
+/// 进程内唯一的事件句柄。存成 isize 过 `OnceLock`，避免 HANDLE 的线程约束。
+fn global_wake_event() -> Option<HANDLE> {
+    static EVENT: OnceLock<isize> = OnceLock::new();
+    let raw = *EVENT.get_or_init(|| new_wake_event().map_or(0, |h| h.0 as isize));
+    (raw != 0).then_some(HANDLE(raw as *mut core::ffi::c_void))
+}
+
+/// 叫醒汉字采集线程：键入 / 粘贴手势 / 剪贴板变化 / 暂停恢复 / 退出时调用。
+///
+/// 只 signal 一个事件，不保存任何按键或文本；采集线程醒来后照旧读原子信号决定口径。
+pub(crate) fn wake() {
+    if let Some(event) = global_wake_event() {
+        let _ = unsafe { SetEvent(event) };
+    }
+}
 
 struct CaptureHandle {
     stop: Arc<AtomicBool>,
@@ -146,6 +174,8 @@ pub(crate) fn shutdown() {
         .take();
     if let Some(mut h) = taken {
         h.stop.store(true, Ordering::SeqCst);
+        // 空闲等待现在是事件驱动的：不叫醒就得等到 1 秒超时，逼近这里的 1.2 秒收尾上限。
+        wake();
         let deadline = Instant::now() + Duration::from_millis(1_200);
         while !h.finished.load(Ordering::SeqCst) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
@@ -251,7 +281,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             prev_para = None;
             last_clipboard_seq = unsafe { GetClipboardSequenceNumber() };
             last_clipboard_change_ms = None;
-            sleep_interruptible(PAUSED_TICK, &stop);
+            wait_interruptible(PAUSED_TICK, &stop);
             continue;
         }
         status_paused = false;
@@ -272,6 +302,15 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
         let active = key_recent || clipboard_recent || now < active_sig.paste_until_ms;
         let tick = if active { ACTIVE_TICK } else { IDLE_TICK };
 
+        // 空闲拍 500ms 一次，但只有到 read_due 才查焦点/读文本，其余只刷心跳。
+        // 被键入/剪贴板事件叫醒时 active 已经为真；被暂停/恢复叫醒会先走上面的暂停分支。
+        let read_due =
+            active || last_read_at.elapsed() >= Duration::from_millis(IDLE_TEXT_REFRESH_MS);
+        if !read_due {
+            wait_interruptible(tick, &stop);
+            continue;
+        }
+
         // 当前焦点元素。失败（无焦点/锁屏/UIA 暂不可用）就这一拍不计数并丢基线。
         let focused = match unsafe { automation.GetFocusedElement() } {
             Ok(el) => el,
@@ -285,7 +324,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 if !write_fault {
                     set_capture_status(CaptureStatus::Active);
                 }
-                sleep_interruptible(tick, &stop);
+                wait_interruptible(tick, &stop);
                 continue;
             }
         };
@@ -296,19 +335,9 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             }
             None => false,
         };
-        let mut force_read = false;
         if !same_element {
             tracker.reset(&active_sig);
             prev_para = None;
-            prev_elem = Some(focused.clone());
-            force_read = true;
-        }
-        let read_due = active
-            || force_read
-            || last_read_at.elapsed() >= Duration::from_millis(IDLE_TEXT_REFRESH_MS);
-        if !read_due {
-            sleep_interruptible(tick, &stop);
-            continue;
         }
         last_read_at = Instant::now();
 
@@ -320,7 +349,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 prev_para = None;
                 prev_elem = Some(focused);
                 health_skip(Some(CaptureSkip::PasswordField));
-                sleep_interruptible(tick, &stop);
+                wait_interruptible(tick, &stop);
                 continue;
             }
             Err(e) => {
@@ -332,7 +361,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                     last_uia_error_log = Some(Instant::now());
                     tracing::debug!("查询焦点控件是否密码框失败（按不可读处理）：{e}");
                 }
-                sleep_interruptible(tick, &stop);
+                wait_interruptible(tick, &stop);
                 continue;
             }
             Ok(_) => {}
@@ -365,7 +394,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             if !write_fault {
                 set_capture_status(CaptureStatus::Active);
             }
-            sleep_interruptible(tick, &stop);
+            wait_interruptible(tick, &stop);
             continue;
         }
 
@@ -464,25 +493,64 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 }
             }
         }
-        sleep_interruptible(tick, &stop);
+        wait_interruptible(tick, &stop);
     }
 
     tracing::info!("汉字上屏采集线程已退出");
 }
 
-fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
+/// 等到超时，或更早被输入/剪贴板/暂停/退出叫醒。
+fn wait_interruptible(duration: Duration, stop: &AtomicBool) {
+    wait_on_event(duration, stop, global_wake_event());
+}
+
+/// 在 `event`（若可用）或消息队列上等最多 `duration`。
+///
+/// 必须用 MsgWaitForMultipleObjectsEx 而不是裸 Sleep：UIA 的 STA 线程在等待期间仍要泵消息。
+/// 事件是 auto-reset 的：等到 `WAIT_OBJECT_0` 就立刻回上层重读原子信号，不把这一拍睡满。
+pub(super) fn wait_on_event(duration: Duration, stop: &AtomicBool, event: Option<HANDLE>) {
     let deadline = Instant::now() + duration;
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
         }
         pump_messages();
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
         let now = Instant::now();
         if now >= deadline {
             return;
         }
         let remain = deadline - now;
-        thread::sleep(remain.min(Duration::from_millis(20)));
+        // 调用点的时长是 60ms–1s，不会碰到 u32 上限；这里仍夹一下防止未来传大值溢出。
+        let ms = remain.as_millis().clamp(1, u32::MAX as u128) as u32;
+        let (result, watches_event) = match event {
+            Some(event) => (
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(
+                        Some(&[event]),
+                        ms,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                },
+                true,
+            ),
+            None => (
+                unsafe { MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) },
+                false,
+            ),
+        };
+        if watches_event && result == WAIT_OBJECT_0 {
+            pump_messages();
+            return;
+        }
+        if result == WAIT_FAILED {
+            // 等待接口失败时退回分片睡眠：不能因为失败变成忙等。
+            thread::sleep(remain.min(Duration::from_millis(20)));
+        }
+        // 消息队列有动静（WAIT_OBJECT_0 + 1）或零句柄时的消息返回：回到循环先泵消息。
     }
 }
 

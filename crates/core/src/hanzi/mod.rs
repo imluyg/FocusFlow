@@ -80,6 +80,19 @@ pub(crate) fn set_capture_status(status: CaptureStatus) {
     *status_slot().lock().unwrap_or_else(|e| e.into_inner()) = status;
 }
 
+/// 叫醒汉字采集线程：键入/粘贴手势、剪贴板变化、暂停恢复与退出时调用。
+/// 只是 signal 一个事件，不携带任何内容；采集是否计数仍由原有原子信号与口径决定。
+///
+/// 非 Windows 没有采集线程，是空操作。
+#[cfg(windows)]
+pub fn wake() {
+    capture::wake();
+}
+
+/// 非 Windows：没有采集线程可叫醒。
+#[cfg(not(windows))]
+pub fn wake() {}
+
 /// 最近一拍没读取/没计数的原因（给页面说清「为什么这里是 0」）。
 ///
 /// 只描述采集侧自己知道的事实，不拿来判断用户是否在打字。
@@ -129,7 +142,10 @@ pub(crate) fn reset_capture_health() {
 }
 
 pub(crate) fn health_heartbeat(at_ms: u64) {
-    health_slot().lock().unwrap_or_else(|e| e.into_inner()).last_heartbeat_ms = Some(at_ms);
+    health_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_heartbeat_ms = Some(at_ms);
 }
 
 /// 成功读到一整段焦点文本；顺手清掉上一拍留下的跳过原因。
@@ -149,7 +165,10 @@ pub(crate) fn health_counted(at_ms: u64) {
 
 /// 记下这一拍被跳过的原因；`None` 表示当前没有需要特别说明的跳过（如无焦点）。
 pub(crate) fn health_skip(reason: Option<CaptureSkip>) {
-    health_slot().lock().unwrap_or_else(|e| e.into_inner()).last_skip = reason;
+    health_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_skip = reason;
 }
 
 /// 启动汉字采集线程（Windows；其它平台不可用）。幂等：已在跑时直接 Ok。
