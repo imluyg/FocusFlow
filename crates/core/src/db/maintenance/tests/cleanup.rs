@@ -535,3 +535,87 @@ fn a_missing_boundary_falls_back_to_the_keep_days_wording() {
     let line = cleanup_line(30, &r);
     assert!(line.contains("30 天前"), "{line}");
 }
+
+
+/// 清理与重置必须同时管到独立的汉字统计库：同一边界、先快照、失败要报，不能只清年度库。
+#[test]
+fn cleanup_and_reset_cover_the_hanzi_store_with_the_same_boundary() {
+    use crate::hanzi::store;
+
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("cleanup_hanzi");
+    let today = Local::now().date_naive();
+    let day = |ago: i64| (today - chrono::Duration::days(ago)).format("%Y-%m-%d").to_string();
+    let path = store::db_path();
+    store::ensure_schema(&path).unwrap();
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+    store::record_count(&path, &day(40), 8, "chrome.exe", 5).unwrap();
+    store::record_count(&path, &day(30), 8, "chrome.exe", 6).unwrap();
+    store::record_count(&path, &day(29), 8, "chrome.exe", 7).unwrap();
+    store::record_count(&path, &day(0), 8, "chrome.exe", 8).unwrap();
+
+    // 没有年度库、只有汉字库有过期行：也要删、也要在删之前拍快照。
+    assert_eq!(backup_db_count(), 0);
+    let r = cleanup_old_data(30);
+    assert!(!r.incomplete(), "{r:?}");
+    assert_eq!(r.deleted, 0, "没有年度库可删");
+    assert_eq!(r.aux_deleted, 2, "40 天前与 30 天前各一行");
+    assert!(r.failed_aux.is_empty(), "{r:?}");
+    assert!(
+        backup_db_count() >= 1,
+        "有东西要删时快照必须先拍（汉字库也在快照里）"
+    );
+    let left = store::query_period(&path, None, &day(0), 10).unwrap().unwrap();
+    assert_eq!(
+        left.daily,
+        vec![(day(29), 7), (day(0), 8)],
+        "边界日（29 天前）与今天的行必须保留"
+    );
+    let line = cleanup_line(30, &r);
+    assert!(line.contains("汉字统计 2 行"), "只有汉字库可删时也要报清删了几行: {line}");
+
+    // 再跑一次：没有过期行就不删、也不再拍新快照。
+    let before = backup_db_count();
+    let again = cleanup_old_data(30);
+    assert!(!again.incomplete(), "{again:?}");
+    assert_eq!(again.aux_deleted, 0);
+    assert_eq!(again.deleted, 0);
+    assert_eq!(backup_db_count(), before, "空清理不得再占备份名额");
+    let line = cleanup_line(30, &again);
+    assert!(line.contains("没有") && line.contains("可删"), "{line}");
+
+    // 重置：没有年度库也要把剩下的汉字行全删掉，只清行、不删文件。
+    let reset = reset_all_data();
+    assert!(!reset.incomplete(), "{reset:?}");
+    assert_eq!(reset.aux_deleted, 2, "29 天前 1 行 + 今天 1 行");
+    assert!(path.is_file(), "只清行、不删文件");
+    let left = store::query_period(&path, None, &day(0), 10).unwrap().unwrap();
+    assert_eq!(left.total, 0);
+    crate::db::connection::clear_aux_cache();
+}
+
+/// 汉字库读不动时：清理/重置都要继续做完年度库那部分，同时把自己报成未完成并说清原因。
+#[test]
+fn unreadable_hanzi_db_is_reported_as_incomplete_with_a_reason() {
+    use crate::hanzi::store;
+
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("bad_hanzi");
+    std::fs::create_dir_all(paths::data_dir()).unwrap();
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+    crate::db::connection::clear_aux_cache();
+    std::fs::write(store::db_path(), b"this is not a sqlite database").unwrap();
+    crate::db::connection::clear_aux_cache();
+
+    let r = cleanup_old_data(30);
+    assert!(r.incomplete(), "探测失败必须算未完成: {r:?}");
+    assert!(r.failed_aux.iter().any(|w| w.contains("汉字统计库")), "{r:?}");
+    assert!(r.why_incomplete().contains("汉字统计库"), "{}", r.why_incomplete());
+    assert!(cleanup_line(30, &r).contains("汉字统计库"), "{}", cleanup_line(30, &r));
+
+    crate::db::connection::clear_aux_cache();
+    let r = reset_all_data();
+    assert!(r.incomplete(), "清空失败必须算未完成: {r:?}");
+    assert!(r.why_incomplete().contains("汉字统计库"), "{}", r.why_incomplete());
+    crate::db::connection::clear_aux_cache();
+}

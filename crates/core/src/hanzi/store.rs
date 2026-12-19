@@ -86,6 +86,56 @@ pub fn record_count(
     Ok(())
 }
 
+/// 清理接口共用的一步：库文件存在就借连接、补表（文件在但表被手工删过也能恢复），
+/// 再按 `sql` 删行并交回真正删掉的行数。库文件不存在返回 `Ok(0)`，绝不为清理建库。
+fn clear_rows(path: &Path, sql: &str, cutoff_day: Option<&str>) -> rusqlite::Result<usize> {
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let conn = aux_conn(path, configure)?;
+    conn.execute_batch(SCHEMA)?;
+    match cutoff_day {
+        Some(day) => conn.execute(sql, params![day]),
+        None => conn.execute(sql, []),
+    }
+}
+
+/// 删掉严格早于 `cutoff_day`（本地日期 `YYYY-MM-DD`，与入库格式一致）的全部汉字计数行。
+///
+/// 只动行、不删库文件：采集线程手里的连接保持可用，清理之后继续输入照常计数。
+/// 返回真正删掉的行数；库文件尚未生成时是 0，也不会顺手建出一个空库。
+pub fn clear_before(path: &Path, cutoff_day: &str) -> rusqlite::Result<usize> {
+    clear_rows(path, "DELETE FROM hanzi_counts WHERE day < ?1", Some(cutoff_day))
+}
+
+/// 清空全部汉字计数行（"重置统计"用）。同样只删行、不删库文件；返回删掉的行数。
+pub fn clear_all(path: &Path) -> rusqlite::Result<usize> {
+    clear_rows(path, "DELETE FROM hanzi_counts", None)
+}
+
+/// 库里有没有严格早于 `cutoff_day` 的行（决定清理前要不要拍快照）。
+/// 库文件不存在或没有表都算没有；有表却查不动时把错误交回去，不静默当成没有。
+pub fn has_rows_before(path: &Path, cutoff_day: &str) -> rusqlite::Result<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let conn = aux_conn(path, configure)?;
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hanzi_counts')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 0;
+    if !has_table {
+        return Ok(false);
+    }
+    let stale: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hanzi_counts WHERE day < ?1)",
+        params![cutoff_day],
+        |r| r.get::<_, i64>(0),
+    )? != 0;
+    Ok(stale)
+}
+
 /// 一个周期（`[from_day, to_day]`，按本地日期字符串）的汉字统计。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeriodStats {

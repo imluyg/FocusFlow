@@ -39,7 +39,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::gate::{KeySignals, ParagraphTracker};
 use super::input;
 use super::store;
-use super::{set_capture_status, CaptureStatus};
+use super::{
+    health_counted, health_heartbeat, health_read_ok, health_skip, reset_capture_health,
+    set_capture_status, CaptureSkip, CaptureStatus,
+};
 use crate::listener::PauseFlag;
 
 /// 单个段落最多读这么多 UTF-16 码元；再长就这一拍不适用（不读半截做差分，免得把
@@ -90,13 +93,31 @@ pub(crate) fn start(paused: PauseFlag) -> Result<(), String> {
     let spawned = thread::Builder::new()
         .name("hanzi-capture".into())
         .spawn(move || {
-            struct FinishGuard(Arc<AtomicBool>);
+            // 正常关闭由 shutdown() 置 NotStarted，起不来/写失败的分支自己置 Unavailable；
+            // 只有「没被要求停、状态却还停在 Active/Paused」的退出（如恐慌展开）才补一句。
+            struct FinishGuard {
+                finished: Arc<AtomicBool>,
+                stop: Arc<AtomicBool>,
+            }
             impl Drop for FinishGuard {
                 fn drop(&mut self) {
-                    self.0.store(true, Ordering::SeqCst);
+                    self.finished.store(true, Ordering::SeqCst);
+                    if !self.stop.load(Ordering::SeqCst)
+                        && matches!(
+                            super::capture_status(),
+                            CaptureStatus::Active | CaptureStatus::Paused
+                        )
+                    {
+                        set_capture_status(CaptureStatus::Unavailable(
+                            "汉字采集线程意外退出".to_string(),
+                        ));
+                    }
                 }
             }
-            let _finish = FinishGuard(finished_for_thread);
+            let _finish = FinishGuard {
+                finished: finished_for_thread,
+                stop: Arc::clone(&stop_for_thread),
+            };
             capture_main(paused, stop_for_thread, path);
         });
     let thread = match spawned {
@@ -140,6 +161,7 @@ pub(crate) fn shutdown() {
         }
     }
     set_capture_status(CaptureStatus::NotStarted);
+    reset_capture_health();
 }
 
 /// COM 初始化守卫：线程退出时反初始化。
@@ -192,6 +214,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
     }
 
     tracing::info!("汉字上屏采集已启动（UI Automation 文本差分；只存计数，不存原文）");
+    reset_capture_health();
     set_capture_status(CaptureStatus::Active);
 
     let mut tracker = ParagraphTracker::new();
@@ -213,12 +236,14 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             break;
         }
         let now = input::now_ms();
+        health_heartbeat(now);
         let paused_now = paused.load(Ordering::Relaxed);
         if paused_now {
             if !status_paused {
                 set_capture_status(CaptureStatus::Paused);
                 status_paused = true;
             }
+            health_skip(None);
             // 暂停期间不读、不计数；丢掉上一段基线，恢复后重新立基线（不会把暂停期间的
             // 文本变化算到恢复后的头上）。
             tracker.reset(&input::snapshot(now));
@@ -254,6 +279,9 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 tracker.reset(&active_sig);
                 prev_elem = None;
                 prev_para = None;
+                // 没有焦点元素是正常状态（桌面/锁屏/切换瞬间），不算 UIA 故障；
+                // 但要把上一拍的跳过原因清掉，别把旧应用的提示留在桌面上。
+                health_skip(None);
                 if !write_fault {
                     set_capture_status(CaptureStatus::Active);
                 }
@@ -291,6 +319,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 tracker.reset(&active_sig);
                 prev_para = None;
                 prev_elem = Some(focused);
+                health_skip(Some(CaptureSkip::PasswordField));
                 sleep_interruptible(tick, &stop);
                 continue;
             }
@@ -298,6 +327,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 tracker.reset(&active_sig);
                 prev_para = None;
                 prev_elem = Some(focused);
+                health_skip(Some(CaptureSkip::PasswordField));
                 if last_uia_error_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                     last_uia_error_log = Some(Instant::now());
                     tracing::debug!("查询焦点控件是否密码框失败（按不可读处理）：{e}");
@@ -308,11 +338,42 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             Ok(_) => {}
         }
 
+        // 先解析「这段文本属于谁」，再决定读不读：`[app_stats] exclude` 是隐私闸，
+        // 命中时连焦点文本都不读（不是读完再丢掉）。进程未换时复用上次的名字。
+        let focus_pid = element_pid(&focused);
+        let mut app_name: Option<String> = None;
+        if let Some(pid) = focus_pid {
+            if let Some(name) = crate::app_stats::process_name(pid, pid != last_pid) {
+                last_pid = pid;
+                app_name = Some(name);
+            }
+        }
+        if app_name.is_none() {
+            if let Some((hwnd, name)) = crate::app_stats::foreground_app(last_hwnd) {
+                last_hwnd = hwnd;
+                app_name = Some(name);
+            }
+        }
+        if app_name
+            .as_deref()
+            .is_some_and(crate::app_stats::is_name_excluded)
+        {
+            tracker.reset(&active_sig);
+            prev_para = None;
+            prev_elem = Some(focused);
+            health_skip(Some(CaptureSkip::ExcludedApp));
+            if !write_fault {
+                set_capture_status(CaptureStatus::Active);
+            }
+            sleep_interruptible(tick, &stop);
+            continue;
+        }
+
         // 读文本之前先记下键入代号水位：UIA 调用期间新按下的键属于下一拍，
         // 不能被这次慢读顺手消费掉（见 ParagraphTracker::observe_at）。
         let sampled_gen = input::snapshot(input::now_ms()).typing_gen;
         match read_paragraph(&focused) {
-            Ok(Some((text, para_range))) => {
+            Ok(ReadOutcome::Text { text, para_range }) => {
                 let same_paragraph = prev_para
                     .as_ref()
                     .and_then(|prev| compare_paragraph_start(prev, &para_range));
@@ -320,7 +381,8 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 let mut sig: KeySignals = input::snapshot(input::now_ms());
                 sig.last_clipboard_change_ms = last_clipboard_change_ms;
                 let counted = tracker.observe_at(Some(&text), same_paragraph, &sig, sampled_gen);
-                let focus_pid = element_pid(&focused);
+                // 整段读到了就是「读取成功」——哪怕这段没变、没新计数，也证明读链路是通的。
+                health_read_ok(input::now_ms());
                 prev_para = Some(para_range);
                 prev_elem = Some(focused);
                 if let Some(han) = counted {
@@ -328,25 +390,11 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                     let local = chrono::Local::now();
                     let day = local.format("%Y-%m-%d").to_string();
                     let hour = local.hour();
-                    // 优先用焦点元素的 PID（文本真正属于谁），取不到才退回前台窗口。
-                    let by_focus = focus_pid.and_then(|pid| {
-                        crate::app_stats::process_name(pid, pid != last_pid).map(|name| (pid, name))
-                    });
-                    let app = match by_focus {
-                        Some((pid, name)) => {
-                            last_pid = pid;
-                            name
-                        }
-                        None => match crate::app_stats::foreground_app(last_hwnd) {
-                            Some((hwnd, name)) => {
-                                last_hwnd = hwnd;
-                                name
-                            }
-                            None => "未知应用".to_string(),
-                        },
-                    };
+                    // 用读文本之前已经解析好的身份，不在这里再查一次（避免与排除闸各查一次）。
+                    let app = app_name.unwrap_or_else(|| "未知应用".to_string());
                     match store::record_count(&path, &day, hour, &app, han as u64) {
                         Ok(()) => {
+                            health_counted(input::now_ms());
                             if write_fault {
                                 write_fault = false;
                                 tracing::info!("汉字统计库写入已恢复");
@@ -370,11 +418,32 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                     }
                 }
             }
-            Ok(None) => {
-                // 当前焦点控件没有可用文本/段落太长：不猜，重建基线。
+            Ok(ReadOutcome::NoPattern) => {
+                // 焦点控件不提供 UI Automation 文本读取：读不到就不猜，并如实记下原因。
                 tracker.reset(&input::snapshot(input::now_ms()));
                 prev_para = None;
                 prev_elem = Some(focused);
+                health_skip(Some(CaptureSkip::UnsupportedControl));
+                if !write_fault {
+                    set_capture_status(CaptureStatus::Active);
+                }
+            }
+            Ok(ReadOutcome::TooLong) => {
+                // 单个段落超过上限：整拍跳过（不读半截做差分），记下原因。
+                tracker.reset(&input::snapshot(input::now_ms()));
+                prev_para = None;
+                prev_elem = Some(focused);
+                health_skip(Some(CaptureSkip::ParagraphTooLong));
+                if !write_fault {
+                    set_capture_status(CaptureStatus::Active);
+                }
+            }
+            Ok(ReadOutcome::NoCaret) => {
+                // 有文本能力但此刻没有活动光标/选区为空：正常现象，不是 UIA 故障。
+                tracker.reset(&input::snapshot(input::now_ms()));
+                prev_para = None;
+                prev_elem = Some(focused);
+                health_skip(None);
                 if !write_fault {
                     set_capture_status(CaptureStatus::Active);
                 }
@@ -383,6 +452,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 tracker.reset(&input::snapshot(input::now_ms()));
                 prev_para = None;
                 prev_elem = Some(focused);
+                health_skip(Some(CaptureSkip::UiaError));
                 if !write_fault {
                     set_capture_status(CaptureStatus::Active);
                 }
@@ -416,13 +486,27 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     }
 }
 
-/// 读当前编辑控件的光标所在段落文本，并返回段落 range（作为下一拍的同段锚点）。
+/// 一拍读段落的结果。以前几种「没读到」都压成 `Ok(None)`，页面只能看到 Active+0；
+/// 分开之后工厂仍按 `Err`/`None` 做同样的重置与不计数，只是能说清为什么。
+enum ReadOutcome {
+    /// 读到整段文本与段落 range（作为下一拍的同段锚点）。
+    Text {
+        text: String,
+        para_range: IUIAutomationTextRange,
+    },
+    /// 焦点控件不提供 TextPattern（自绘/游戏/部分终端等）：读不到，不猜。
+    NoPattern,
+    /// 有文本能力，但此刻没有活动光标或选区为空。
+    NoCaret,
+    /// 段落超过采集上限：整拍跳过，不读半截。
+    TooLong,
+}
+
+/// 读当前编辑控件的光标所在段落文本。
 ///
 /// 优先 IUIAutomationTextPattern2::GetCaretRange（明确给出活动光标）；不支持时退回
 /// IUIAutomationTextPattern::GetSelection 的第一个 range。都失败返回 Err。
-fn read_paragraph(
-    element: &IUIAutomationElement,
-) -> windows::core::Result<Option<(String, IUIAutomationTextRange)>> {
+fn read_paragraph(element: &IUIAutomationElement) -> windows::core::Result<ReadOutcome> {
     let mut caret: Option<IUIAutomationTextRange> = None;
     if let Ok(tp2) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
@@ -435,25 +519,32 @@ fn read_paragraph(
         }
     }
     if caret.is_none() {
-        let tp =
-            unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }?;
+        let tp = match unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+        } {
+            Ok(tp) => tp,
+            Err(_) => return Ok(ReadOutcome::NoPattern),
+        };
         let selection = unsafe { tp.GetSelection()? };
         let len = unsafe { selection.Length()? };
         if len <= 0 {
-            return Ok(None);
+            return Ok(ReadOutcome::NoCaret);
         }
         caret = Some(unsafe { selection.GetElement(0)? });
     }
     let Some(range) = caret else {
-        return Ok(None);
+        return Ok(ReadOutcome::NoCaret);
     };
     unsafe { range.ExpandToEnclosingUnit(TextUnit_Paragraph)? };
     let bstr = unsafe { range.GetText((MAX_PARAGRAPH_UNITS + 1) as i32)? };
     let text = bstr.to_string();
     if text.encode_utf16().count() > MAX_PARAGRAPH_UNITS {
-        return Ok(None);
+        return Ok(ReadOutcome::TooLong);
     }
-    Ok(Some((text, range)))
+    Ok(ReadOutcome::Text {
+        text,
+        para_range: range,
+    })
 }
 
 /// 两个段落 range 的起点是不是同一个文档位置。Some(false) = 明确换段了；

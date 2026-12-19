@@ -12,6 +12,9 @@
 //!    只在导入旧库时按需临时存在，见 `db::connection` 模块头）。
 //!    要不要让计数也一起停掉是产品语义决定（代价是今日总数随之变小），
 //!    没定下来之前，别把这条写成"完全不记录"。
+//!    **汉字上屏统计例外**（2026-12-19 起）：`crate::hanzi` 在读取焦点文本之前就用
+//!    同一个 `exclude` 名单判断，命中的进程不读文本、不计数、不写应用排行；
+//!    `is_name_excluded` 是那道闸的唯一入口。
 //!
 //! 职责边界：本线程**只回答「此刻前台是哪个进程」**，把结果写进写线程的 `current_app`。
 //! 「用了多久」不在这里算 —— 时长由 `record` 在键鼠事件发生时按下一条
@@ -100,6 +103,15 @@ pub(crate) fn parse_exclude(raw: &str) -> (Vec<String>, Vec<String>) {
 pub(crate) fn is_recordable(name: &str, exclude: &[String]) -> bool {
     // 与 `parse_exclude` 同一把尺子（Unicode 小写）：两边各用一种折叠就等于不匹配。
     !exclude.contains(&name.to_lowercase())
+}
+
+/// 汉字上屏统计等旁路用的隐私闸：这个已解析的进程名是否命中当前 `[app_stats] exclude`。
+///
+/// 只看排除名单，不看 `enabled`：排除名单是隐私保险丝，与前台时长采样是否开启无关。
+/// 每次都从当前配置现算名单，用户改完 `config.ini` 下一拍就生效，不用重启。
+pub(crate) fn is_name_excluded(name: &str) -> bool {
+    let (_, exclude) = load_config(crate::config::instance());
+    !is_recordable(name, &exclude)
 }
 
 /// 窗口所属进程的 exe 文件名（不读窗口标题，也不读前台窗口）。

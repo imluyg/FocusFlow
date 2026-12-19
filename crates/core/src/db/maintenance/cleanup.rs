@@ -46,6 +46,12 @@ pub struct MaintenanceReport {
     /// `NothingToClear` 同一个口径：无事可做**退 0 / 不算失败**（计划任务不该天天报红），
     /// 但那句话必须说实话。
     pub touched_years: usize,
+    /// 这一轮从汉字统计辅助库删掉的行数。与年度库的 `deleted` 分开：单位不同，
+    /// 一句「已删除 N 行」把两种行混在一起，读者没法判断历史到底少了哪一块。
+    pub aux_deleted: i64,
+    /// 辅助库（目前是 `focusflow_hanzi.db`）没能清理的原因；非空 ⇒ 这一轮不算完整。
+    /// 与 `failed_years` 分开：它装的不是年份，`why_incomplete` 要把它原样说给人听。
+    pub failed_aux: Vec<String>,
     /// 执行前快照没有完全兜住时的那句话（`None` = 兜住了，或本来就没东西要兜）。
     ///
     /// 为什么单独一格、而且刻意**不进 `incomplete()`**：这一轮破坏性操作本身是做完了的，
@@ -57,7 +63,7 @@ pub struct MaintenanceReport {
 impl MaintenanceReport {
     /// 是否有年份被跳过、或干脆没枚举到年份（CLI 据此决定退出码）。
     pub fn incomplete(&self) -> bool {
-        !self.failed_years.is_empty() || self.dir_error.is_some()
+        !self.failed_years.is_empty() || !self.failed_aux.is_empty() || self.dir_error.is_some()
     }
 
     /// 一句能直接给人看的话：哪儿没成、为什么。
@@ -68,6 +74,9 @@ impl MaintenanceReport {
         }
         if !self.failed_years.is_empty() {
             parts.push(format!("这些年份没做成: {:?}", self.failed_years));
+        }
+        for why in &self.failed_aux {
+            parts.push(why.clone());
         }
         parts.join("；")
     }
@@ -100,6 +109,7 @@ pub fn cleanup_old_data(keep_days: i64) -> CleanupReport {
         return report;
     }
     let cutoff_dk = queries::day_key_of_date(Local::now().date_naive()) - (keep_days - 1);
+    let cutoff_day = queries::day_key_to_date(cutoff_dk).map(|d| d.format("%Y-%m-%d").to_string());
     // 读数要说"删到哪天"，那一天就是这里算出来的这一枚序号：把它交给报告，别让读的那处再算一遍
     report.cutoff_key = cutoff_dk;
     // 快照只在「确实有过期行要删」的那一年、且在本轮任何 DELETE 之前做一次：
@@ -204,6 +214,52 @@ pub fn cleanup_old_data(keep_days: i64) -> CleanupReport {
             tracing::info!("已清理 {year} 年 {cutoff_dk} 前的数据");
             report.deleted += year_deleted;
             report.deleted_years.push(year);
+        }
+    }
+    // 汉字统计库与年度库同一保留边界：只删严格早于边界日的行，边界日及之后保留。
+    // 它也是备份快照的一部分，所以「有东西要删但本轮还没拍快照」时必须先补拍再删。
+    match &cutoff_day {
+        None => report
+            .failed_aux
+            .push("汉字统计库未清理：换算不出保留边界日".to_string()),
+        Some(cutoff_day) => {
+            let path = crate::hanzi::store::db_path();
+            match crate::hanzi::store::has_rows_before(&path, cutoff_day) {
+                Ok(false) => {}
+                Ok(true) => {
+                    if !snapshotted {
+                        if let Some(w) = snapshot_before_destructive("cleanup_old_data") {
+                            if report.snapshot_warning.is_none() {
+                                report.snapshot_warning = Some(w);
+                            }
+                        }
+                    }
+                    match crate::hanzi::store::clear_before(&path, cutoff_day) {
+                        Ok(n) => {
+                            report.aux_deleted += n as i64;
+                            if n > 0 {
+                                tracing::info!("已清理汉字统计库 {cutoff_day} 前的 {n} 行");
+                            }
+                        }
+                        Err(e) => {
+                            let why = format!(
+                                "汉字统计库（{}）清理失败：{e}",
+                                path.display()
+                            );
+                            tracing::error!("{why}");
+                            report.failed_aux.push(why);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let why = format!(
+                        "汉字统计库（{}）探测失败，本轮未清理：{e}",
+                        path.display()
+                    );
+                    tracing::error!("{why}");
+                    report.failed_aux.push(why);
+                }
+            }
         }
     }
     if report.deleted > 0 {
@@ -366,19 +422,38 @@ pub fn cleanup_line(days: i64, report: &MaintenanceReport) -> String {
         // 只有失败那些年被回滚"是一个真存在的结局。只说"未完成"会被读成"什么都没动"，
         // 而用户接下来做的两件事正好依赖这件事：要不要去核对图表上的历史、要不要再点一次。
         // 两头都要说，且已删的那一半要说清是"已提交"，不许与回滚那些年混成一句。
+        let aux_done = if report.aux_deleted > 0 {
+            format!(
+                "；汉字统计库另删 {} 行",
+                crate::format::fmt_thousands(report.aux_deleted)
+            )
+        } else {
+            String::new()
+        };
         let done = if report.deleted > 0 {
             format!(
-                "已经删掉 {} 行（那几年已提交，不会再来第二次）；",
-                crate::format::fmt_thousands(report.deleted)
+                "已经删掉 {} 行（那几年已提交，不会再来第二次）{aux_done}；",
+                crate::format::fmt_thousands(report.deleted),
+            )
+        } else if report.aux_deleted > 0 {
+            format!(
+                "年度库一行未删，汉字统计库已删除 {} 行；",
+                crate::format::fmt_thousands(report.aux_deleted)
             )
         } else {
             "一个字节都没删；".to_string()
         };
+        // 只有汉字库失败时没有「已回滚的年份」；括号里的话跟着失败项走，不借年度库那一句。
+        let left_note = if report.failed_years.is_empty() {
+            "没删成的行还在"
+        } else {
+            "已回滚的年份未删的行还在"
+        };
         format!(
-            "清理未完成（边界 {cutoff}）：{done}{}（已回滚的年份未删的行还在；原因见日志）",
+            "清理未完成（边界 {cutoff}）：{done}{}（{left_note}；原因见日志）",
             report.why_incomplete()
         )
-    } else if report.deleted == 0 {
+    } else if report.deleted == 0 && report.aux_deleted == 0 {
         // 这条命令天天挂在计划任务上：每天都看到「已删除 30 天前的记录 0 条」的人会以为
         // 清理坏了，而真实情况是"没有到期的东西可删"。两句得分开说。
         //
@@ -399,10 +474,25 @@ pub fn cleanup_line(days: i64, report: &MaintenanceReport) -> String {
         } else {
             format!("，涉及年度库 {}", years.join("、"))
         };
-        format!(
-            "已删除 {cutoff} 之前的记录 {} 行{where_clause}；一行是「某天某键」的合计，不等于活动次数（保留 {days} 天，从 {cutoff} 起）",
-            crate::format::fmt_thousands(report.deleted)
-        )
+        if report.deleted == 0 {
+            format!(
+                "已删除 {cutoff} 之前的汉字统计 {} 行；年度库没有过期记录可删（保留 {days} 天，从 {cutoff} 起）",
+                crate::format::fmt_thousands(report.aux_deleted)
+            )
+        } else {
+            let aux = if report.aux_deleted > 0 {
+                format!(
+                    "；汉字统计库另删 {} 行",
+                    crate::format::fmt_thousands(report.aux_deleted)
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "已删除 {cutoff} 之前的记录 {} 行{where_clause}；一行是「某天某键」的合计，不等于活动次数（保留 {days} 天，从 {cutoff} 起）{aux}",
+                crate::format::fmt_thousands(report.deleted)
+            )
+        }
     }
 }
 

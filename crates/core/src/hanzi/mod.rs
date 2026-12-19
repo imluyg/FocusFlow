@@ -11,6 +11,8 @@
 //!     计入；但若在刚打完字的 1.5 秒内立刻用鼠标菜单粘贴，存在误计一瞬的边界风险。
 //!   * **只存计数**：库里只有 `(本地日期, 小时, 应用进程名) → 字数`；不存原文、不存
 //!     按键序列、不存窗口标题。库在 `data/focusflow_hanzi.db`（见 [`store`]）。
+//!   * **排除名单是隐私闸**：`[app_stats] exclude` 命中的进程在读段落之前就跳过，
+//!     不读文本、不计数、不落应用名；改名单后下一拍生效。
 //!
 //! # 采集方式与边界
 //!   * 采集线程（仅 Windows，见 `capture`）用 UI Automation 读取**焦点编辑控件当前段落**
@@ -20,7 +22,9 @@
 //!     Office、Chromium/Electron 类应用等在聚焦时可读到）。不暴露文本的应用（部分游戏、
 //!     自绘控件、终端、远程桌面、提权窗口等）读不到 → 不计，不会猜。
 //!   * 不读取密码框（UIA IsPassword）；UIA 调用失败/焦点不适用时只是这一拍不计。
-//!   * 采集不到时状态是 [`CaptureStatus::Unavailable`]，页面会明说；不是用 0 冒充。
+//!   * [`CaptureStatus`] 只说线程在不在跑；「到底有没有读到字」由 [`CaptureHealth`] 交出来：
+//!     最近一次成功读取/计数、当前跳过原因（[`CaptureSkip`]）、心跳。页面据此在
+//!     从未读成功时显示「—」和原因，不拿 0 冒充；线程意外退出时状态置 `Unavailable`。
 //!
 //! # 生命周期
 //!   * 采集线程由组合根（`desktop-native/src/collect.rs`）在键鼠采集起来之后启动，
@@ -74,6 +78,78 @@ pub fn capture_status() -> CaptureStatus {
 /// 采集线程写状态（后写覆盖）。
 pub(crate) fn set_capture_status(status: CaptureStatus) {
     *status_slot().lock().unwrap_or_else(|e| e.into_inner()) = status;
+}
+
+/// 最近一拍没读取/没计数的原因（给页面说清「为什么这里是 0」）。
+///
+/// 只描述采集侧自己知道的事实，不拿来判断用户是否在打字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureSkip {
+    /// 当前焦点应用命中 `[app_stats] exclude`：读取文本之前就跳过（隐私闸）。
+    ExcludedApp,
+    /// 当前焦点是密码框：不读取、不计数。
+    PasswordField,
+    /// 焦点控件不提供 UI Automation TextPattern：读不到，不猜、不计。
+    UnsupportedControl,
+    /// 焦点段落超过采集上限（32768 个 UTF-16 码元）：整拍跳过，不读半截。
+    ParagraphTooLong,
+    /// 最近一拍 UIA 调用出错（取焦点/读段落失败），这一拍没有读数。
+    UiaError,
+}
+
+/// 汉字采集健康度快照（与 [`CaptureStatus`] 分开：线程活着不等于真的读到了字）。
+///
+/// 时刻都是 `input::now_ms()` 同一把进程内单调时钟的毫秒数；页面据此算「几秒前」。
+/// `None` 表示这件事还没发生过——不拿 0 冒充。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureHealth {
+    /// 最近一次成功读到焦点段落（拿到整段文本）的时刻。
+    pub last_read_ok_ms: Option<u64>,
+    /// 最近一次成功把一串汉字计数写进库的时刻。
+    pub last_counted_ms: Option<u64>,
+    /// 最近一拍被跳过的原因；`None` = 最近一拍照常读到了段落或只是没有焦点。
+    pub last_skip: Option<CaptureSkip>,
+    /// 采集线程最近一次心跳（每拍刷新，暂停时也刷新）。
+    pub last_heartbeat_ms: Option<u64>,
+}
+
+fn health_slot() -> &'static Mutex<CaptureHealth> {
+    static SLOT: OnceLock<Mutex<CaptureHealth>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(CaptureHealth::default()))
+}
+
+/// 当前采集健康度。页面用它决定是否已有可信读数、要不要给出跳过原因。
+pub fn capture_health() -> CaptureHealth {
+    *health_slot().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 采集线程启动/收尾时清空健康度，不把上一轮的时刻带进新一轮。
+pub(crate) fn reset_capture_health() {
+    *health_slot().lock().unwrap_or_else(|e| e.into_inner()) = CaptureHealth::default();
+}
+
+pub(crate) fn health_heartbeat(at_ms: u64) {
+    health_slot().lock().unwrap_or_else(|e| e.into_inner()).last_heartbeat_ms = Some(at_ms);
+}
+
+/// 成功读到一整段焦点文本；顺手清掉上一拍留下的跳过原因。
+pub(crate) fn health_read_ok(at_ms: u64) {
+    let mut h = health_slot().lock().unwrap_or_else(|e| e.into_inner());
+    h.last_read_ok_ms = Some(at_ms);
+    h.last_skip = None;
+}
+
+/// 成功把这次上屏的汉字数写进库。
+pub(crate) fn health_counted(at_ms: u64) {
+    let mut h = health_slot().lock().unwrap_or_else(|e| e.into_inner());
+    h.last_read_ok_ms = Some(at_ms);
+    h.last_counted_ms = Some(at_ms);
+    h.last_skip = None;
+}
+
+/// 记下这一拍被跳过的原因；`None` 表示当前没有需要特别说明的跳过（如无焦点）。
+pub(crate) fn health_skip(reason: Option<CaptureSkip>) {
+    health_slot().lock().unwrap_or_else(|e| e.into_inner()).last_skip = reason;
 }
 
 /// 启动汉字采集线程（Windows；其它平台不可用）。幂等：已在跑时直接 Ok。

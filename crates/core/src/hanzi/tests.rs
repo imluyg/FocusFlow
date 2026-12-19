@@ -1349,3 +1349,178 @@ fn streaks_count_calendar_days_and_allow_today_to_be_empty_so_far() {
     ];
     assert_eq!(streaks(d("2027-01-01"), &days), (3, 3));
 }
+
+
+#[test]
+fn store_clear_before_and_clear_all_respect_the_boundary_and_keep_the_file() {
+    use super::store::{
+        clear_all, clear_before, db_path, ensure_schema, has_rows_before, query_period,
+        record_count,
+    };
+
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("hanzi_store_clear");
+    let path = db_path();
+
+    // 库不存在：都是 0/false，而且绝不为清理/探测建出一个空库。
+    assert!(!has_rows_before(&path, "2026-12-01").unwrap());
+    assert_eq!(clear_before(&path, "2026-12-01").unwrap(), 0);
+    assert_eq!(clear_all(&path).unwrap(), 0);
+    assert!(!path.exists(), "清理接口不得创建库文件");
+
+    ensure_schema(&path).unwrap();
+    record_count(&path, "2026-11-30", 8, "chrome.exe", 5).unwrap();
+    record_count(&path, "2026-12-01", 8, "chrome.exe", 7).unwrap(); // 边界日
+    record_count(&path, "2026-12-19", 9, "chrome.exe", 9).unwrap();
+    record_count(&path, "2026-12-19", 10, "obsidian.exe", 3).unwrap();
+
+    assert!(has_rows_before(&path, "2026-12-01").unwrap());
+    assert!(!has_rows_before(&path, "2026-11-30").unwrap(), "等于边界的行不算过期");
+
+    // 只删严格早于边界那一天的行。
+    assert_eq!(clear_before(&path, "2026-12-01").unwrap(), 1);
+    let left = query_period(&path, None, "2026-12-19", 10).unwrap().unwrap();
+    assert_eq!(left.total, 19);
+    assert_eq!(
+        left.daily,
+        vec![
+            ("2026-12-01".to_string(), 7),
+            ("2026-12-19".to_string(), 12)
+        ]
+    );
+
+    // 清理之后同一路径继续记（采集线程手里的连接不会因清理失效）。
+    record_count(&path, "2026-12-19", 11, "chrome.exe", 1).unwrap();
+    assert_eq!(
+        query_period(&path, None, "2026-12-19", 10).unwrap().unwrap().total,
+        20
+    );
+    assert_eq!(clear_before(&path, "2026-12-01").unwrap(), 0, "重复清理是 0 行");
+
+    // clear_all 清空全部行但保留库文件，之后还能接着写。
+    assert_eq!(clear_all(&path).unwrap(), 4, "12-01、12-19 三行、以及清理后新写的 1 行");
+    assert_eq!(clear_all(&path).unwrap(), 0);
+    assert!(path.exists(), "只清行、不删库文件");
+    assert_eq!(
+        query_period(&path, None, "2026-12-19", 10).unwrap().unwrap().total,
+        0
+    );
+    record_count(&path, "2026-12-19", 12, "chrome.exe", 2).unwrap();
+    assert_eq!(clear_all(&path).unwrap(), 1);
+
+    // 文件在、表被手工删过：探测说没有，清理补回表后返回 0，而不是报 no such table。
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DROP TABLE hanzi_counts", []).unwrap();
+    }
+    assert!(!has_rows_before(&path, "2026-12-19").unwrap());
+    assert_eq!(clear_before(&path, "2026-12-19").unwrap(), 0);
+    record_count(&path, "2026-12-19", 12, "chrome.exe", 2).unwrap();
+    crate::db::connection::clear_aux_cache();
+}
+
+#[test]
+fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
+    use crate::hanzi::{CaptureHealth, CaptureSkip, CaptureStatus};
+    use crate::panels::hanzi::{capture_hint, health_line, trusted_observed};
+
+    let now = 100_000u64;
+    let active = CaptureStatus::Active;
+    let never = CaptureHealth {
+        last_heartbeat_ms: Some(now - 100),
+        ..CaptureHealth::default()
+    };
+    // 线程活着、心跳新鲜，但从没读到过文本：不许把 0 当真实读数。
+    assert!(!trusted_observed(false, &active, &never, now));
+    let line = health_line(&active, &never, now).expect("运行中必须有健康说明");
+    assert!(line.contains("尚未成功读取"), "line={line}");
+    assert!(capture_hint(&active, &never, now).contains("尚未成功读取"));
+
+    // 成功读到过一段（哪怕没计数）以后，0 才是真实读数。
+    let read_ok = CaptureHealth {
+        last_read_ok_ms: Some(now - 3_000),
+        last_heartbeat_ms: Some(now - 50),
+        ..CaptureHealth::default()
+    };
+    assert!(trusted_observed(false, &active, &read_ok, now));
+    let line = health_line(&active, &read_ok, now).unwrap();
+    assert!(line.contains("3 秒前") && line.contains("还没有计到过汉字"), "line={line}");
+
+    let counted = CaptureHealth {
+        last_counted_ms: Some(now - 1_000),
+        last_read_ok_ms: Some(now - 2_000),
+        ..read_ok
+    };
+    let line = health_line(&active, &counted, now).unwrap();
+    assert!(line.contains("最近一次成功读取：2 秒前"), "line={line}");
+    assert!(line.contains("最近一次计数：1 秒前"), "line={line}");
+
+    // 每种跳过原因都要说得出是哪一种，且都有对应的卡片原因。
+    let cases = [
+        (CaptureSkip::ExcludedApp, "排除名单", "排除名单"),
+        (CaptureSkip::PasswordField, "密码框", "密码框"),
+        (
+            CaptureSkip::UnsupportedControl,
+            "不支持 UI Automation",
+            "不支持文本读取",
+        ),
+        (CaptureSkip::ParagraphTooLong, "32768", "超过读取上限"),
+        (CaptureSkip::UiaError, "UIA 调用出错", "读取焦点文本失败"),
+    ];
+    for (skip, in_line, in_hint) in cases {
+        let h = CaptureHealth {
+            last_skip: Some(skip),
+            ..counted
+        };
+        let line = health_line(&active, &h, now).unwrap();
+        let hint = capture_hint(&active, &h, now);
+        assert!(line.contains(in_line), "skip={skip:?} line={line}");
+        assert!(hint.contains(in_hint), "skip={skip:?} hint={hint}");
+    }
+
+    // 线程心跳超时：即使以前读到过、以前计过数，也不再声称当前读数是实时的。
+    let stuck = CaptureHealth {
+        last_read_ok_ms: Some(now - 5_000),
+        last_counted_ms: Some(now - 4_000),
+        last_heartbeat_ms: Some(now - 2_500),
+        last_skip: None,
+    };
+    assert!(!trusted_observed(false, &active, &stuck, now));
+    let line = health_line(&active, &stuck, now).unwrap();
+    assert!(line.contains("没有响应") && line.contains("2 秒"), "line={line}");
+    assert!(capture_hint(&active, &stuck, now).contains("没有响应"));
+    // 有历史可读时，仍保留历史读数，不受当前心跳影响。
+    assert!(trusted_observed(true, &active, &stuck, now));
+
+    // 非运行状态不再追加健康说明，也不把 0 当真实读数（有历史除外）。
+    for st in [
+        CaptureStatus::Paused,
+        CaptureStatus::NotStarted,
+        CaptureStatus::Unavailable("x".to_string()),
+    ] {
+        assert!(health_line(&st, &counted, now).is_none(), "status={st:?}");
+        assert!(!trusted_observed(false, &st, &counted, now), "status={st:?}");
+    }
+
+    // 没有读成功也没有历史时，五张卡全部写「—」+ 同一个原因，没有 0 字/0 天。
+    use crate::hanzi::store::PeriodStats;
+    let today = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+    let hint = capture_hint(&active, &never, now);
+    let cards = crate::panels::hanzi::overview_cards(today, 0, &PeriodStats::default(), false, &hint);
+    assert_eq!(cards.len(), 5);
+    for c in &cards {
+        assert_eq!(c.value, "—", "{} 不该显示 0", c.label);
+        assert_eq!(c.unit, "", "{} 占位不该带单位", c.label);
+        assert_eq!(c.sub, hint, "{} 要写出原因", c.label);
+    }
+
+    // 实测可信后同样的空库才显示真实 0。
+    let cards = crate::panels::hanzi::overview_cards(today, 0, &PeriodStats::default(), true, "");
+    assert_eq!(cards[0].value, "0");
+    assert_eq!(cards[1].value, "0");
+    assert_eq!(cards[2].value, "0");
+    assert_eq!(cards[4].value, "0");
+    for c in &cards {
+        assert_ne!(c.value, "—", "{} 已可信，不该再占位", c.label);
+    }
+}

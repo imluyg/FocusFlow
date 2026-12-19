@@ -53,10 +53,10 @@ const USAGE: &str = "\
   --list-years               列出有数据的年份
   --export <csv|html> [周期] 导出报表到当前目录（周期同 --stats：天数 | today | all，省略 = 总计）
   --vacuum                   压缩数据库
-  --cleanup <天数>           保留 N 天（含今天），删除更早的数据
+  --cleanup <天数>           保留 N 天（含今天），删除更早的数据（含汉字统计库）
   --import-legacy <旧目录>   从旧版（Python 原版或旧数据目录）导入全部数据
                              到当前数据目录（同名年度库会被改写，先 --backup）
-  --reset                    清空所有统计记录（需输入 yes 确认）
+  --reset                    清空所有统计记录，含汉字统计库（需输入 yes 确认）
   -h, --help                 显示本帮助
 ";
 
@@ -1179,18 +1179,32 @@ fn reset(_db: &db::Database) -> i32 {
             return 1;
         }
         ResetPlan::NothingToClear => {
-            println!(
-                "没有需要清空的年度库（数据目录 {} 里没有带聚合数据的 focusflow_年份.db）",
-                focusflow_core::paths::data_dir().display()
-            );
-            return 0;
+            // 没有年度库不等于没有统计可清：汉字统计库独立成库，可能只有它在。
+            if !hanzi_db_exists() {
+                println!(
+                    "没有需要清空的统计库（数据目录 {} 里既没有带聚合数据的 focusflow_年份.db，也没有 {}）",
+                    focusflow_core::paths::data_dir().display(),
+                    focusflow_core::hanzi::store::DB_FILE_NAME
+                );
+                return 0;
+            }
+            Vec::new()
         }
         ResetPlan::Confirm(years) => years,
     };
-    println!(
-        "警告：将清空数据目录 {} 下这些年份的全部统计记录：{years:?}\n输入 yes 确认: ",
-        focusflow_core::paths::data_dir().display()
-    );
+    if years.is_empty() {
+        println!(
+            "警告：将清空数据目录 {} 下汉字统计库（{}）的全部记录（当前没有带聚合数据的年度库）\n输入 yes 确认: ",
+            focusflow_core::paths::data_dir().display(),
+            focusflow_core::hanzi::store::DB_FILE_NAME
+        );
+    } else {
+        println!(
+            "警告：将清空数据目录 {} 下这些年份的全部统计记录：{years:?}，以及汉字统计库 {} 的全部记录\n输入 yes 确认: ",
+            focusflow_core::paths::data_dir().display(),
+            focusflow_core::hanzi::store::DB_FILE_NAME
+        );
+    }
     use std::io::BufRead;
     let mut line = String::new();
     let stdin = std::io::stdin();
@@ -1230,8 +1244,19 @@ fn reset(_db: &db::Database) -> i32 {
         );
         return 1;
     }
-    println!("所有统计记录已清空 ({} 行)", fmt_thousands(report.deleted));
+    println!(
+        "所有统计记录已清空 (年度库 {} 行，汉字统计 {} 行)",
+        fmt_thousands(report.deleted),
+        fmt_thousands(report.aux_deleted)
+    );
     0
+}
+
+/// 汉字统计辅助库是否已在数据目录里（`--reset` 判断「有没有东西可清」用）。
+fn hanzi_db_exists() -> bool {
+    focusflow_core::paths::data_dir()
+        .join(focusflow_core::hanzi::store::DB_FILE_NAME)
+        .is_file()
 }
 
 /// 一份备份文件/时间戳 → 要恢复的那一组的时间戳。
@@ -1835,6 +1860,7 @@ mod tests {
             dir_error: None,
             snapshot_warning: None,
             touched_years: 0,
+            ..MaintenanceReport::default()
         };
         let (line, code) = cleanup_outcome(30, &ok);
         assert_eq!(code, 0);
@@ -1852,6 +1878,7 @@ mod tests {
             dir_error: None,
             snapshot_warning: None,
             touched_years: 0,
+            ..MaintenanceReport::default()
         };
         let (line, code) = cleanup_outcome(30, &partial);
         assert_eq!(code, 1);
@@ -1873,6 +1900,7 @@ mod tests {
             dir_error: Some("读取数据目录失败".to_string()),
             snapshot_warning: None,
             touched_years: 0,
+            ..MaintenanceReport::default()
         };
         let (line, code) = cleanup_outcome(30, &nodir);
         assert_eq!(code, 1, "目录读不出来不是「没东西可删」");

@@ -12,7 +12,9 @@ use chrono::{Datelike, Duration, Local, NaiveDate};
 
 use super::Panel;
 use crate::hanzi::store::{self, PeriodStats};
-use crate::hanzi::{capture_status, CaptureStatus};
+use crate::hanzi::{
+    capture_health, capture_status, CaptureHealth, CaptureSkip, CaptureStatus,
+};
 use crate::ui_model::{HeatCell, HeatGrid, HeatMonth, PluginView, StatCard, Widget};
 
 /// 内置页 id。
@@ -23,6 +25,8 @@ pub const PANEL_TITLE: &str = "汉字统计";
 const APP_LIMIT: usize = 12;
 /// 热力图的周列数：53 列 = 本周往前推 52 周，约合近 12 个月（GitHub 贡献图同款口径）。
 const HEAT_WEEKS: usize = 53;
+/// 采集线程心跳超过这么久没刷新，就在页面上说「可能卡住」，不再把旧读数当实时的。
+const HEARTBEAT_STALE_MS: u64 = 2_000;
 /// 悬停读数里的星期名：下标 0 = 周一 … 6 = 周日（与热力图的行顺序一致）。
 const WEEKDAY_CN: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
@@ -140,6 +144,8 @@ impl Panel for HanziPanel {
         let period = self.period;
         let path = self.path();
         let status = capture_status();
+        let health = capture_health();
+        let now_ms = crate::hanzi::input::now_ms();
         let mut widgets: Vec<Widget> = Vec::new();
 
         widgets.push(Widget::Label(
@@ -157,6 +163,9 @@ impl Panel for HanziPanel {
             widgets.push(Widget::Label(format!(
                 "汉字采集未生效：{why}。这段时间不会计数，下面的历史数字仍可读。"
             )));
+        }
+        if let Some(line) = health_line(&status, &health, now_ms) {
+            widgets.push(Widget::Label(line));
         }
 
         let mut read_error: Option<String> = None;
@@ -183,10 +192,13 @@ impl Panel for HanziPanel {
         // 库还没生成时也出五张卡与一张空热力图：卡上写「—」和原因，热力图全 0 档，
         // 不拿 0 字冒充读数；读库失败（read_error）才整块不出，只留错误行。
         let has_history = overview.as_ref().is_some_and(|s| s.total > 0);
+        // 有历史可读，或采集线程活着且确实成功读到过段落，才把 0 当真实读数；否则留占位。
+        let trusted = trusted_observed(has_history, &status, &health, now_ms);
+        let hint = capture_hint(&status, &health, now_ms);
         if read_error.is_none() {
             let all = overview.clone().unwrap_or_default();
             widgets.push(Widget::StatCards {
-                cards: overview_cards(today, today_total, &all, &status),
+                cards: overview_cards(today, today_total, &all, trusted, &hint),
             });
             widgets.push(Widget::Heatmap(build_heatmap(today, &all.daily)));
         }
@@ -230,11 +242,11 @@ impl Panel for HanziPanel {
         if let Some(stats) = shown {
             widgets.push(Widget::KeyValue(
                 format!("{}字数", period.label()),
-                count_text(stats.total, &status, has_history),
+                count_text(stats.total, &status, trusted),
             ));
             widgets.push(Widget::KeyValue(
                 "有记录天数".to_string(),
-                days_text(stats.active_days, &status, has_history),
+                days_text(stats.active_days, &status, trusted),
             ));
             widgets.push(Widget::KeyValue(
                 "有记录日均".to_string(),
@@ -267,7 +279,7 @@ impl Panel for HanziPanel {
                     widgets.push(app_table(stats));
                 }
             } else {
-                widgets.push(Widget::Label(empty_note(period, &status)));
+                widgets.push(Widget::Label(empty_note(period, &status, trusted, &hint)));
             }
         }
 
@@ -301,13 +313,116 @@ fn status_text(status: &CaptureStatus) -> String {
     }
 }
 
-/// 采集没在跑、又没有历史时，卡片上那句简短原因（不拿 0 字冒充读数）。
-fn status_hint(status: &CaptureStatus) -> &'static str {
+/// 心跳是否还新鲜：线程活着（Active）且最近一次心跳在阈值内。
+/// 没有心跳却自称 Active 只能是刚置位/状态残留，同样不算可信。
+fn heartbeat_ok(health: &CaptureHealth, now_ms: u64) -> bool {
+    health
+        .last_heartbeat_ms
+        .is_some_and(|hb| now_ms.saturating_sub(hb) <= HEARTBEAT_STALE_MS)
+}
+
+/// 可不可以把「0」当真实读数：已有历史，或采集确实在跑、有新鲜心跳且至少成功读过一段文本。
+/// 线程活着但从未读到过文本（当前应用不支持、刚启动、线程卡死）时返回 false，页面用「—」+原因。
+pub(crate) fn trusted_observed(
+    has_history: bool,
+    status: &CaptureStatus,
+    health: &CaptureHealth,
+    now_ms: u64,
+) -> bool {
+    has_history
+        || (matches!(status, CaptureStatus::Active)
+            && heartbeat_ok(health, now_ms)
+            && health.last_read_ok_ms.is_some())
+}
+
+/// 没有可信读数时卡片上那句简短原因（不拿 0 字冒充读数）。
+pub(crate) fn capture_hint(status: &CaptureStatus, health: &CaptureHealth, now_ms: u64) -> String {
     match status {
-        CaptureStatus::Active => "",
-        CaptureStatus::Paused => "采集已暂停，暂无记录",
-        CaptureStatus::NotStarted => "采集未启动，暂无记录",
-        CaptureStatus::Unavailable(_) => "采集未生效，暂无记录",
+        CaptureStatus::Active if !heartbeat_ok(health, now_ms) => {
+            "采集线程没有响应，暂无可信读数".to_string()
+        }
+        CaptureStatus::Active => match health.last_skip {
+            Some(CaptureSkip::ExcludedApp) => "当前应用在排除名单中，未读取也未计数".to_string(),
+            Some(CaptureSkip::PasswordField) => "当前焦点是密码框，未读取也未计数".to_string(),
+            Some(CaptureSkip::UnsupportedControl) => {
+                "当前控件不支持文本读取，这个应用不会计数".to_string()
+            }
+            Some(CaptureSkip::ParagraphTooLong) => {
+                "当前段落超过读取上限，这一拍未计数".to_string()
+            }
+            Some(CaptureSkip::UiaError) => "读取焦点文本失败，这一拍未计数".to_string(),
+            None if health.last_read_ok_ms.is_some() => String::new(),
+            None => "尚未成功读取到可统计的文本".to_string(),
+        },
+        CaptureStatus::Paused => "采集已暂停，暂无记录".to_string(),
+        CaptureStatus::NotStarted => "采集未启动，暂无记录".to_string(),
+        CaptureStatus::Unavailable(_) => "采集未生效，暂无记录".to_string(),
+    }
+}
+
+/// 从某个单调时刻到现在的人话：刚刚 / N 秒前 / N 分钟前 / N 小时前。
+fn ago_text(now_ms: u64, at_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(at_ms) / 1000;
+    if secs == 0 {
+        "刚刚".to_string()
+    } else if secs < 60 {
+        format!("{secs} 秒前")
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else {
+        format!("{} 小时前", secs / 3600)
+    }
+}
+
+/// 「采集状态」下面那行健康说明；只在运行中（Active）给出，其余状态已由状态行/未生效行说清。
+///
+/// 只描述采集侧的事实：当前被跳过的原因、最近一次成功读取与计数、或线程卡住。
+pub(crate) fn health_line(
+    status: &CaptureStatus,
+    health: &CaptureHealth,
+    now_ms: u64,
+) -> Option<String> {
+    if !matches!(status, CaptureStatus::Active) {
+        return None;
+    }
+    if !heartbeat_ok(health, now_ms) {
+        return Some(match health.last_heartbeat_ms {
+            Some(hb) => format!(
+                "采集线程已 {} 秒没有响应，当前数字可能不是最新；若持续如此请看日志。",
+                now_ms.saturating_sub(hb) / 1000
+            ),
+            None => "采集线程尚未上报心跳，当前数字可能不是最新。".to_string(),
+        });
+    }
+    match health.last_skip {
+        Some(CaptureSkip::ExcludedApp) => Some(
+            "当前焦点应用在 [app_stats] exclude 排除名单中：不读取文本、不计数。".to_string(),
+        ),
+        Some(CaptureSkip::PasswordField) => {
+            Some("当前焦点是密码框：不读取、不计数。".to_string())
+        }
+        Some(CaptureSkip::UnsupportedControl) => Some(
+            "当前焦点控件不提供可读文本（不支持 UI Automation 文本读取）：这个应用不会计数，不是 0 字。"
+                .to_string(),
+        ),
+        Some(CaptureSkip::ParagraphTooLong) => Some(
+            "当前段落超过 32768 个 UTF-16 码元：这一拍跳过、不计数。".to_string(),
+        ),
+        Some(CaptureSkip::UiaError) => Some(
+            "最近一次读取焦点文本失败（UIA 调用出错）：这一拍不计数，若持续出现请看日志。"
+                .to_string(),
+        ),
+        None => {
+            let read = health.last_read_ok_ms.map(|t| ago_text(now_ms, t));
+            let counted = health.last_counted_ms.map(|t| ago_text(now_ms, t));
+            match (read, counted) {
+                (Some(r), Some(c)) => Some(format!(
+                    "最近一次成功读取：{r}；最近一次计数：{c}。"
+                )),
+                (Some(r), None) => Some(format!("最近一次成功读取：{r}；还没有计到过汉字。")),
+                (None, _) => Some("已开始运行，尚未成功读取到焦点文本。".to_string()),
+            }
+        }
     }
 }
 
@@ -319,15 +434,14 @@ fn status_hint(status: &CaptureStatus) -> &'static str {
 /// * 最高单日 = 单日字数最大的一天（并列取较早那天）。
 ///
 /// 没在采集、也没有历史时不写 0：主读数画「—」，副说明写清是未启动/已暂停/未生效。
-fn overview_cards(
+pub(crate) fn overview_cards(
     today: NaiveDate,
     today_total: u64,
     all: &PeriodStats,
-    status: &CaptureStatus,
+    trusted: bool,
+    hint: &str,
 ) -> Vec<StatCard> {
-    let active = matches!(status, CaptureStatus::Active);
-    let observed = all.total > 0 || active;
-    let hint = status_hint(status);
+    let observed = trusted;
 
     // 只认形状正确的日期：手改/损坏的行不能把连续天数或最高日算到一句乱码上。
     let mut valid: Vec<(NaiveDate, u64)> = all
@@ -561,15 +675,15 @@ fn heat_tip(day: NaiveDate, count: u64) -> String {
     }
 }
 
-/// 为 0 时只有「采集确实在跑」或「库里已有历史」才敢显示 0 字；否则如实写状态占位。
-fn count_text(total: u64, status: &CaptureStatus, has_history: bool) -> String {
+/// 为 0 时只有已有可信读数（有历史，或采集在跑且确实读到过文本）才显示 0 字；否则如实写占位。
+fn count_text(total: u64, status: &CaptureStatus, trusted: bool) -> String {
     if total > 0 {
         format!("{} 字", thousands(total))
-    } else if has_history || matches!(status, CaptureStatus::Active) {
+    } else if trusted {
         "0 字".to_string()
     } else {
         match status {
-            CaptureStatus::Active => "0 字".to_string(),
+            CaptureStatus::Active => "暂无（尚未读到可统计的文本）".to_string(),
             CaptureStatus::Paused => "暂无（采集中已暂停）".to_string(),
             CaptureStatus::NotStarted => "暂无（采集未启动）".to_string(),
             CaptureStatus::Unavailable(_) => "暂无（采集未生效）".to_string(),
@@ -577,10 +691,10 @@ fn count_text(total: u64, status: &CaptureStatus, has_history: bool) -> String {
     }
 }
 
-fn days_text(days: u32, status: &CaptureStatus, has_history: bool) -> String {
+fn days_text(days: u32, _status: &CaptureStatus, trusted: bool) -> String {
     if days > 0 {
         format!("{days} 天")
-    } else if has_history || matches!(status, CaptureStatus::Active) {
+    } else if trusted {
         "0 天".to_string()
     } else {
         "—".to_string()
@@ -594,8 +708,11 @@ fn avg_text(total: u64, days: u32) -> String {
     format!("{} 字/天", thousands(total / u64::from(days)))
 }
 
-fn empty_note(period: Period, status: &CaptureStatus) -> String {
+fn empty_note(period: Period, status: &CaptureStatus, trusted: bool, hint: &str) -> String {
     match status {
+        CaptureStatus::Active if !trusted => {
+            format!("{}暂无记录；{}。", period.label(), hint.trim_end_matches('。'))
+        }
         CaptureStatus::Active => format!(
             "{}还没有记录。在支持文本读取的编辑框里用键盘输入中文，上屏后会计入；\
              语音输入和粘贴不会计入。",

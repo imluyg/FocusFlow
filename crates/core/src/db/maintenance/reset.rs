@@ -16,10 +16,10 @@ pub fn reset_all_data() -> MaintenanceReport {
         snapshot_warning: warning,
         ..MaintenanceReport::default()
     };
-    let Some(years) = years_or_record(&mut report) else {
-        return report;
-    };
-    for year in years {
+    // 年度库枚举失败（dir_error）只意味着年度库没处理；汉字统计库仍然要尽力清掉并如实回报，
+    // 不能因为「没有年度库」就提前 return 把它整块留在原位。
+    let years = years_or_record(&mut report);
+    for year in years.unwrap_or_default() {
         let path = paths::year_db_path(year);
         let conn = match connection::open_rw(&path) {
             Ok(c) => c,
@@ -84,11 +84,30 @@ pub fn reset_all_data() -> MaintenanceReport {
             report.deleted += year_deleted;
         }
     }
+    // 汉字统计库与年度库同属「全部统计」：清行不删文件，采集线程的现有连接继续可用。
+    // 文件不存在时 clear_all 返回 0，也不会凭空建出一个空库。
+    {
+        let path = crate::hanzi::store::db_path();
+        match crate::hanzi::store::clear_all(&path) {
+            Ok(n) => {
+                report.aux_deleted += n as i64;
+                if n > 0 {
+                    tracing::info!("已清空汉字统计库 {n} 行");
+                }
+            }
+            Err(e) => {
+                let why = format!("汉字统计库（{}）清空失败：{e}", path.display());
+                tracing::error!("{why}");
+                report.failed_aux.push(why);
+            }
+        }
+    }
     queries::invalidate_years_cache();
-    if report.failed_years.is_empty() {
+    if report.failed_years.is_empty() && report.failed_aux.is_empty() {
         tracing::info!(
-            "已清空全部统计数据（键鼠/活跃时长/前台应用）{} 行",
-            report.deleted
+            "已清空全部统计数据（键鼠/活跃时长/前台应用 {} 行 + 汉字统计 {} 行）",
+            report.deleted,
+            report.aux_deleted
         );
     }
     report
