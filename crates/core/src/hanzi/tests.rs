@@ -349,6 +349,53 @@ fn fallback_heuristic_accepts_real_edits_in_same_paragraph() {
     assert_eq!(typed_han_in_change("旧句子", "全新内容", None, &sig), None);
 }
 
+#[test]
+fn virtualized_paragraph_slice_swap_is_not_counted_and_resyncs() {
+    // 真实观测到的 Obsidian 超长单行：UIA 一次只暴露视口附近的一段（约 1.1 万字），
+    // 滚动/重绘换窗口后旧 range 自动变成新窗口，CompareEndpoints 仍说「同段」。
+    // 旧文字被大面积换掉、又远超局部重打上限 → 必须拒绝，并把基线推进到新窗口。
+    let mut t = ParagraphTracker::new();
+    let old = "旧窗口里已经存在的很长一段文字".repeat(20);
+    let new = "另一个窗口里本来就有的字".repeat(10);
+    assert!(old.chars().count() > super::gate::MAX_LOCAL_REPLACED_CHARS);
+    assert!(
+        typed_han_in_change(&old, &new, Some(true), &fresh_signals()).is_none(),
+        "整段旧字被换成另一个窗口的内容，即使端点说同段也不能算新打的字"
+    );
+    assert!(t
+        .observe(Some(&old), Some(true), &sig(1_000, 5, Some(950)))
+        .is_none());
+    // 换窗口这一拍恰好有刚按下的普通键（真实场景：用户边打字边触发重绘/滚动）。
+    assert!(t
+        .observe(Some(&new), Some(true), &sig(1_100, 6, Some(1_050)))
+        .is_none());
+    // 新窗口已立为基线：随后真正追加的两个汉字照常计入，不会把旧窗口补算一次。
+    let typed = sig(1_200, 7, Some(1_150));
+    assert_eq!(
+        t.observe(Some(&format!("{new}新增")), Some(true), &typed),
+        Some(2)
+    );
+}
+
+#[test]
+fn bulk_slice_extension_is_rejected_while_local_edits_still_count() {
+    let sig = fresh_signals();
+    let old = "旧窗口已有内容".repeat(40);
+    // 老窗口原样保留为前缀、后面一次多出 520 个已存在的汉字（超过单拍上限）。
+    let tail = "预存后文".repeat(130);
+    let new = format!("{old}{tail}");
+    assert!(tail.chars().count() > super::gate::MAX_TYPED_HAN_PER_CHANGE);
+    assert_eq!(typed_han_in_change(&old, &new, Some(true), &sig), None);
+
+    // 选中一小段旧文字改成新内容仍是键盘输入，照常只数新增的汉字。
+    let short_old = "这是一小段会被选中的旧文字".repeat(3);
+    assert!(short_old.chars().count() <= super::gate::MAX_LOCAL_REPLACED_CHARS);
+    assert_eq!(
+        typed_han_in_change(&short_old, "全新内容", Some(true), &sig),
+        Some(4)
+    );
+}
+
 // ---------- 4. 逐拍状态机 ----------
 
 fn sig(now_ms: u64, typing_gen: u64, last_typing_key_ms: Option<u64>) -> KeySignals {

@@ -18,6 +18,10 @@
 //!   * **只认同一段落的合理编辑**：段落从「拼音 preedit」被替换成「上屏汉字」是正常的
 //!     （甚至整段都是 preedit 时旧文本被整段替换）；但光标切到另一个已有段落时不能把
 //!     那段旧文字当成新打的字。UIA 端点比较可用时以它为准；拿不到时退回文本覆盖比例启发式。
+//!   * **不信任虚拟化控件的半截段落**：Chromium/Electron 编辑器对超长单行可能只把视口
+//!     附近一段（约一万字）暴露成「整段」，滚动或重绘时切到另一段；旧 range 还会自动
+//!     跟着变形，使端点比较仍说同段。整段旧字被大面积换掉、或单拍凭空多出几百字，
+//!     都按不可信读数处理（不计，但基线推进到新文本）。
 
 use crate::hanzi::diff::{diff_text, TextDiff};
 use crate::hanzi::han::count_han;
@@ -32,6 +36,14 @@ pub const TYPING_FRESH_MS: u64 = 1_500;
 /// preedit 的最大长度（字符）：回落启发式里，只有被替换掉的旧文本不含汉字且不超过
 /// 这个长度，才把它当成输入法 preedit / 被替换的拉丁文本。
 pub const MAX_PREEDIT_CHARS: usize = 96;
+
+/// 同段内「整段旧字被替换」时，最多承认旧文字有这么多字符（用户选中后重打）。
+/// 旧文字比这更长、又大部分没保留，更可能是虚拟化控件换了可访问性窗口，而不是重打。
+pub const MAX_LOCAL_REPLACED_CHARS: usize = 256;
+
+/// 单次文本变化最多承认这么多个新增汉字。真实键盘/输入法一次上屏最多一句；
+/// 虚拟化切片滑动或整批插入会一拍多出成千上万个已存在的汉字。
+pub const MAX_TYPED_HAN_PER_CHANGE: usize = 512;
 
 /// 采集线程从全局按键信号里取的一份快照（全是标量，不含键名/文本）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -91,9 +103,12 @@ impl KeySignals {
 /// 一次文本变化最终计入的汉字数；`None` = 不计入（但不是错误）。
 ///
 /// 参数 `same_paragraph`：
-///   * `Some(true)`：UIA 端点确认仍是同一段 → 做按键侧判定后计数；
+///   * `Some(true)`：UIA 端点确认仍是同一段；还要求旧文字基本保留，或旧文字不超过
+///     [`MAX_LOCAL_REPLACED_CHARS`] 的局部重打，才做按键侧判定后计数；
 ///   * `Some(false)`：已换段（光标跳走、回车换段等）→ 不计；
 ///   * `None`：端点比较不可用 → 用文本前后缀的覆盖比例做保守启发式。
+///
+/// 另外单次新增汉字超过 [`MAX_TYPED_HAN_PER_CHANGE`] 一律不计（防虚拟化切片滑动/批量插入）。
 pub fn typed_han_in_change(
     old: &str,
     new: &str,
@@ -111,12 +126,22 @@ pub fn typed_han_in_change(
     if inserted_han == 0 {
         return None;
     }
+    if inserted_han > MAX_TYPED_HAN_PER_CHANGE {
+        return None;
+    }
     if !signals.is_typed() {
         return None;
     }
+    // 端点说「同段」不再是无条件通行证：超长单行的虚拟化控件每次只暴露窗口内的一段，
+    // 滚动/重绘换窗口时旧 range 会跟着更新，CompareEndpoints 仍返回起点相同；只有旧文字
+    // 基本保留（正常追加/局部编辑），或只是选中一小段重打，才可能是真的键盘输入。
+    let preserved = fallback_plausible_same_paragraph(old, &diff);
+    let local_replace =
+        same_paragraph == Some(true) && diff.removed_chars <= MAX_LOCAL_REPLACED_CHARS;
     let plausible = match same_paragraph {
-        Some(v) => v,
-        None => fallback_plausible_same_paragraph(old, &diff),
+        Some(false) => false,
+        Some(true) => preserved || local_replace,
+        None => preserved,
     };
     if plausible {
         Some(inserted_han)
