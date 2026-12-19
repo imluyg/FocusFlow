@@ -10,7 +10,11 @@
   python scripts/hanzi_watch.py --label 日常观察 --db <focusflow_hanzi.db> --exe <FocusFlow.exe> \
       --duration-min 480 --poll-ms 1000 --stop-on-alert
   python scripts/hanzi_watch.py --mark "开始：在 Obsidian 正常打字" --session-dir <输出目录>
+  python scripts/hanzi_watch.py --repair-session <输出目录>
   python scripts/hanzi_watch.py --self-test
+
+停止方式：在输出目录放一个 stop.flag（默认即监听 <输出目录>/stop.flag；可用 --stop-file 改路径），
+观察器会在 0.2 秒内察觉并收尾；出现严重告警且带 --stop-on-alert 也会自动收尾。
 
 输出目录内：
   events.jsonl  全部事件（start/baseline/delta/burst/alert/mark/process/foreground/integrity/stop…）
@@ -372,7 +376,8 @@ class Monitor:
         self.exe_name = self.exe.name.lower() if self.exe else "focusflow.exe"
         self.poll_sec = max(0.05, args.poll_ms / 1000.0)
         self.duration_sec = None if args.duration_min <= 0 else float(args.duration_min) * 60.0
-        self.stop_file = Path(args.stop_file) if args.stop_file else None
+        # 默认就监听会话目录里的 stop.flag：操作者只需写这个文件，不必记得启动时传 --stop-file。
+        self.stop_file = Path(args.stop_file) if args.stop_file else (self.out_dir / "stop.flag")
         self.burst_gap_sec = float(args.burst_gap_sec)
         self.large_delta = int(args.large_delta)
         self.burst_window_sec = float(args.burst_window_sec)
@@ -920,7 +925,7 @@ class Monitor:
             opts = {
                 "poll_ms": self.args.poll_ms,
                 "duration_min": self.args.duration_min,
-                "stop_file": str(self.stop_file) if self.stop_file else None,
+                "stop_file": str(self.stop_file),
                 "stop_on_alert": self.stop_on_alert,
                 "burst_gap_sec": self.burst_gap_sec,
                 "large_delta": self.large_delta,
@@ -937,7 +942,7 @@ class Monitor:
             self.check_exe_hash(force=True)
             self.observe()
             while not self.should_stop:
-                if self.stop_file is not None and self.stop_file.exists():
+                if self.stop_file.exists():
                     self.stop_reason = "stop_file"
                     break
                 if self.deadline_mono is not None and time.monotonic() >= self.deadline_mono:
@@ -951,7 +956,7 @@ class Monitor:
                     now = time.monotonic()
                     if self.should_stop:
                         break
-                    if self.stop_file is not None and self.stop_file.exists():
+                    if self.stop_file.exists():
                         self.stop_reason = "stop_file"
                         self.should_stop = True
                         break
@@ -1104,16 +1109,31 @@ class Monitor:
                 "idle_alert_ms": self.idle_alert_ms,
             },
         }
-        report = render_report(summary)
-        write_json_atomic(self.out_dir / "summary.json", summary)
+        # 收尾的每一步都单独保护：即使报告渲染/写入或状态刷新出意外，summary 与已落盘事件仍可读，
+        # 事后可用 --repair-session <输出目录> 从 summary.json 补出 report.md 与停止状态。
+        try:
+            report = render_report(summary)
+        except Exception as exc:  # noqa: BLE001
+            report = f"# 汉字统计日常监测报告 — {title}\n\n报告渲染失败：{type(exc).__name__}: {exc}\n\n完整原始汇总见同目录 summary.json。\n"
+            print(f"[HANZI-WATCH][ERROR] 报告渲染失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        try:
+            write_json_atomic(self.out_dir / "summary.json", summary)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[HANZI-WATCH][ERROR] 写 summary.json 失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         report_tmp = self.out_dir / "report.md.tmp"
-        report_tmp.write_text(report, encoding="utf-8")
-        os.replace(report_tmp, self.out_dir / "report.md")
+        try:
+            report_tmp.write_text(report, encoding="utf-8")
+            os.replace(report_tmp, self.out_dir / "report.md")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[HANZI-WATCH][ERROR] 写 report.md 失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         try:
             self.emit("stop", reason=reason, duration_sec=summary["duration_sec"], observed_increment=self.observed_increment, alerts=len(self.alerts), critical=len(crit), warning=len(warn), accounting_holds=accounting_holds, report=str(self.out_dir / "report.md"))
         except Exception:  # noqa: BLE001
             pass
-        write_json_atomic(self.out_dir / "status.json", {**self.status_payload("stopped"), "stop_reason": reason, "stopped_at": summary["ended_at"]})
+        try:
+            write_json_atomic(self.out_dir / "status.json", {**self.status_payload("stopped"), "stop_reason": reason, "stopped_at": summary["ended_at"]})
+        except Exception as exc:  # noqa: BLE001
+            print(f"[HANZI-WATCH][ERROR] 写最终 status.json 失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         try:
             self.events_file.close()
         except Exception:  # noqa: BLE001
@@ -1464,6 +1484,74 @@ def cmd_self_test() -> int:
     return 0
 
 
+def cmd_repair_session(session_dir: str) -> int:
+    """从已落盘的 summary.json 补出 report.md、停止状态与 stop 事件（收尾被意外打断时用）。"""
+    out = Path(session_dir)
+    summary_path = out / "summary.json"
+    if not summary_path.is_file():
+        print(f"[HANZI-WATCH][ERROR] 找不到 {summary_path}", file=sys.stderr)
+        return 1
+    try:
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        report = render_report(summary)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[HANZI-WATCH][ERROR] 读取 summary.json 或渲染报告失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    tmp = out / "report.md.tmp"
+    tmp.write_text(report, encoding="utf-8")
+    os.replace(tmp, out / "report.md")
+
+    status_path = out / "status.json"
+    status: dict[str, Any] = {}
+    if status_path.is_file():
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                status = loaded
+        except Exception:  # noqa: BLE001
+            status = {}
+    status["state"] = "stopped"
+    status["stop_reason"] = summary.get("stop_reason")
+    status["stopped_at"] = summary.get("ended_at")
+    status["updated_at"] = iso_now()
+    write_json_atomic(status_path, status)
+
+    events_path = out / "events.jsonl"
+    has_stop = False
+    prefix_newline = False
+    if events_path.is_file():
+        raw = events_path.read_bytes()
+        prefix_newline = bool(raw) and not raw.endswith(b"\n")
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            try:
+                if json.loads(line).get("kind") == "stop":
+                    has_stop = True
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+    if not has_stop:
+        rec = {
+            "ts": round(time.time(), 3),
+            "iso": iso_now(),
+            "kind": "stop",
+            "reason": summary.get("stop_reason"),
+            "duration_sec": summary.get("duration_sec"),
+            "observed_increment": summary.get("observed_increment"),
+            "alerts": len(summary.get("alerts", [])),
+            "critical": summary.get("critical_count"),
+            "warning": summary.get("warning_count"),
+            "accounting_holds": summary.get("accounting_holds"),
+            "report": str(out / "report.md"),
+            "recovered_by": "--repair-session",
+        }
+        with open(events_path, "a", encoding="utf-8") as f:
+            if prefix_newline:
+                f.write("\n")
+            f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    print(f"[HANZI-WATCH] repaired session={out} report={out / 'report.md'} state=stopped stop_reason={summary.get('stop_reason')} stop_event_added={not has_stop}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="FocusFlow 汉字统计只读日常观察器")
     p.add_argument("--db", help="focusflow_hanzi.db 路径（默认 FOCUSFLOW_HANZI_DB、配置文件 data_home 或仓库 data/）")
@@ -1486,6 +1574,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--once", action="store_true", help="只读取一次快照并打印 JSON，不落盘、不持续监测")
     p.add_argument("--mark", metavar="TEXT", help="向已有会话追加一条场景标记（配合 --session-dir）")
     p.add_argument("--session-dir", help="--mark 的会话输出目录")
+    p.add_argument("--repair-session", metavar="DIR", help="从已有会话的 summary.json 补出 report.md、停止状态与 stop 事件")
     p.add_argument("--self-test", action="store_true", help="用临时夹具自检，不接触生产数据库、不持续监测")
     return p
 
@@ -1505,6 +1594,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.session_dir:
             parser.error("--mark 需要同时给出 --session-dir")
         return cmd_mark(args.mark, args.session_dir)
+    if args.repair_session:
+        return cmd_repair_session(args.repair_session)
     if args.once:
         return cmd_once(args)
     db_path = resolve_db_path(args)
