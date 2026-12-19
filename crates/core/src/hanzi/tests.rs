@@ -4,7 +4,8 @@ use super::diff::diff_text;
 use super::gate::{typed_han_in_change, KeySignals, ParagraphTracker, TYPING_FRESH_MS};
 use super::han::{count_han, is_han};
 use super::input::{
-    classify_press, PressEffect, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, PASTE_GUARD_MS,
+    classify_press, modifiers_from_down, PressEffect, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN,
+    PASTE_GUARD_MS,
 };
 use rdev::Key;
 
@@ -779,6 +780,50 @@ fn paste_gestures_open_guard_but_plain_v_and_insert_do_not() {
     );
 }
 
+#[test]
+fn modifier_bits_come_from_live_state_without_latching() {
+    // 实时键态的四路映射各归各位、组合按位或。
+    assert_eq!(modifiers_from_down(false, false, false, false), 0);
+    assert_eq!(modifiers_from_down(true, false, false, false), MOD_CTRL);
+    assert_eq!(modifiers_from_down(false, true, false, false), MOD_SHIFT);
+    assert_eq!(modifiers_from_down(false, false, true, false), MOD_ALT);
+    assert_eq!(modifiers_from_down(false, false, false, true), MOD_WIN);
+    assert_eq!(
+        modifiers_from_down(true, true, false, false),
+        MOD_CTRL | MOD_SHIFT
+    );
+    // 锁屏/UAC/钩子重启漏掉 Ctrl 的抬起之后，系统实时键态回到「没按修饰键」：
+    // V 必须重新是普通字母 v，而不是被永久粘住的 Ctrl+V 粘贴手势。
+    let after_unlock = modifiers_from_down(false, false, false, false);
+    assert_eq!(
+        classify_press(&Key::KeyV, after_unlock, 1_000),
+        PressEffect::Typing
+    );
+    // 实时键态说 Ctrl 按着时，Ctrl+V 仍然开粘贴守卫（防止粘贴被计成键入）。
+    let ctrl_down = modifiers_from_down(true, false, false, false);
+    assert_eq!(
+        classify_press(&Key::KeyV, ctrl_down, 1_000),
+        PressEffect::PasteGuard { until_ms: 1_600 }
+    );
+    // Ctrl+Shift+V 与真实 Ctrl+Alt（AltGr）同口径：前者是粘贴，后者不是普通键入。
+    assert_eq!(
+        classify_press(
+            &Key::KeyV,
+            modifiers_from_down(true, true, false, false),
+            1_000
+        ),
+        PressEffect::PasteGuard { until_ms: 1_600 }
+    );
+    assert_eq!(
+        classify_press(
+            &Key::KeyA,
+            modifiers_from_down(true, false, true, false),
+            1_000
+        ),
+        PressEffect::None
+    );
+}
+
 // ---------- 6. 存储与查询 ----------
 
 #[test]
@@ -1301,7 +1346,8 @@ fn panel_skips_malformed_dates_instead_of_slicing_inside_utf8() {
     assert_eq!(kv(&v, "全部字数").as_deref(), Some("5 字"));
     assert_card(&v, "累计输入", "5", "字", "记录日期无法识别");
     assert_card(&v, "最高单日", "—", "", "记录日期无法识别");
-    assert_card(&v, "连续输入", "0", "天", "历史最长 0 天");
+    // 采集没在跑，不能把「没有有效日期」写成「连续 0 天」；已入库的正数照常显示。
+    assert_card(&v, "连续输入", "—", "", "采集未启动，暂无记录");
     let g = heat(&v);
     assert_eq!(g.columns.len(), 53);
     assert_eq!(g.summary, "近 12 个月 0 字 · 0 天有记录");
@@ -1337,7 +1383,8 @@ fn panel_streak_falls_back_to_yesterday_and_reports_longest() {
     let mut panel = HanziPanel::with_db_path(path);
     let v = panel.view();
     assert_card(&v, "连续输入", "2", "天", "历史最长 3 天");
-    assert_card(&v, "今日输入", "0", "字", "今天还没有记录");
+    // 测试进程里采集未启动：有历史也不把今天没记录写成实测的「0 字」。
+    assert_card(&v, "今日输入", "—", "", "采集未启动，暂无记录");
     assert_card(
         &v,
         "累计输入",
@@ -1487,7 +1534,7 @@ fn store_clear_before_and_clear_all_respect_the_boundary_and_keep_the_file() {
 #[test]
 fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
     use crate::hanzi::{CaptureHealth, CaptureSkip, CaptureStatus};
-    use crate::panels::hanzi::{capture_hint, health_line, trusted_observed};
+    use crate::panels::hanzi::{capture_hint, capture_observed, count_text, health_line};
 
     let now = 100_000u64;
     let active = CaptureStatus::Active;
@@ -1496,7 +1543,7 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
         ..CaptureHealth::default()
     };
     // 线程活着、心跳新鲜，但从没读到过文本：不许把 0 当真实读数。
-    assert!(!trusted_observed(false, &active, &never, now));
+    assert!(!capture_observed(&active, &never, now));
     let line = health_line(&active, &never, now).expect("运行中必须有健康说明");
     assert!(line.contains("尚未成功读取"), "line={line}");
     assert!(capture_hint(&active, &never, now).contains("尚未成功读取"));
@@ -1507,7 +1554,7 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
         last_heartbeat_ms: Some(now - 50),
         ..CaptureHealth::default()
     };
-    assert!(trusted_observed(false, &active, &read_ok, now));
+    assert!(capture_observed(&active, &read_ok, now));
     let line = health_line(&active, &read_ok, now).unwrap();
     assert!(
         line.contains("3 秒前") && line.contains("还没有计到过汉字"),
@@ -1544,7 +1591,21 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
         let hint = capture_hint(&active, &h, now);
         assert!(line.contains(in_line), "skip={skip:?} line={line}");
         assert!(hint.contains(in_hint), "skip={skip:?} hint={hint}");
+        // 当前这一拍被跳过（排除名单/密码框/不支持的控件/过长/UIA 出错）时，
+        // 即使以前读到过文本，也不能把「今天 0」当作此刻实测的读数。
+        assert!(
+            !capture_observed(&active, &h, now),
+            "skip={skip:?} 时不得宣称正在实测 0"
+        );
+        // 周期明细的空值也带同一个原因，不写成「0 字」或笼统的「尚未读到」。
+        let empty = count_text(0, false, &hint);
+        assert!(
+            empty.starts_with("暂无（") && empty.contains(in_hint),
+            "skip={skip:?} empty={empty}"
+        );
+        assert_eq!(count_text(0, true, &hint), "0 字");
     }
+    assert_eq!(count_text(1234, false, "采集已暂停，暂无记录"), "1,234 字");
 
     // 线程心跳超时：即使以前读到过、以前计过数，也不再声称当前读数是实时的。
     let stuck = CaptureHealth {
@@ -1553,27 +1614,21 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
         last_heartbeat_ms: Some(now - 2_500),
         last_skip: None,
     };
-    assert!(!trusted_observed(false, &active, &stuck, now));
+    assert!(!capture_observed(&active, &stuck, now));
     let line = health_line(&active, &stuck, now).unwrap();
     assert!(
         line.contains("没有响应") && line.contains("2 秒"),
         "line={line}"
     );
     assert!(capture_hint(&active, &stuck, now).contains("没有响应"));
-    // 有历史可读时，仍保留历史读数，不受当前心跳影响。
-    assert!(trusted_observed(true, &active, &stuck, now));
-
-    // 非运行状态不再追加健康说明，也不把 0 当真实读数（有历史除外）。
+    // 非运行状态不再追加健康说明，也不把 0 当真实读数。
     for st in [
         CaptureStatus::Paused,
         CaptureStatus::NotStarted,
         CaptureStatus::Unavailable("x".to_string()),
     ] {
         assert!(health_line(&st, &counted, now).is_none(), "status={st:?}");
-        assert!(
-            !trusted_observed(false, &st, &counted, now),
-            "status={st:?}"
-        );
+        assert!(!capture_observed(&st, &counted, now), "status={st:?}");
     }
 
     // 没有读成功也没有历史时，五张卡全部写「—」+ 同一个原因，没有 0 字/0 天。
@@ -1598,6 +1653,56 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
     for c in &cards {
         assert_ne!(c.value, "—", "{} 已可信，不该再占位", c.label);
     }
+
+    // 有历史但此刻没在实测：已入库的正数照常显示，今天为 0 时不能写成「今天还没有记录」。
+    let yesterday = today - Duration::days(1);
+    let d1 = yesterday.format("%Y-%m-%d").to_string();
+    let history = PeriodStats {
+        total: 550,
+        active_days: 2,
+        daily: vec![(d1.clone(), 550)],
+        by_app: Vec::new(),
+        by_hour: [0; 24],
+    };
+    let hint = "采集已暂停，暂无记录";
+    let cards = crate::panels::hanzi::overview_cards(today, 0, &history, false, hint);
+    let by_label = |label: &str| cards.iter().find(|c| c.label == label).unwrap();
+    assert_eq!(by_label("今日输入").value, "—");
+    assert_eq!(by_label("今日输入").sub, hint);
+    assert_eq!(by_label("累计输入").value, "550");
+    assert_eq!(by_label("日均输入").value, "275");
+    assert_eq!(by_label("连续输入").value, "1");
+    assert_eq!(by_label("最高单日").value, "550");
+    // 同一份历史，采集此刻确实在实测：今天 0 才是实测读数。
+    let cards = crate::panels::hanzi::overview_cards(today, 0, &history, true, "");
+    let today_card = cards.iter().find(|c| c.label == "今日输入").unwrap();
+    assert_eq!(today_card.value, "0");
+    assert_eq!(today_card.unit, "字");
+    assert_eq!(today_card.sub, "今天还没有记录");
+    // 历史里已有今天的正数，即使此刻暂停也照常显示，不因没在实测而抹成「—」。
+    let with_today = PeriodStats {
+        total: 650,
+        active_days: 2,
+        daily: vec![(d1, 550), (today.format("%Y-%m-%d").to_string(), 100)],
+        by_app: Vec::new(),
+        by_hour: [0; 24],
+    };
+    let cards = crate::panels::hanzi::overview_cards(today, 100, &with_today, false, hint);
+    assert_eq!(cards[0].value, "100");
+    // 只有更早的记录、今天与昨天都没记，且此刻没在实测：当前连续为 0 也不冒充实测。
+    let old_only = PeriodStats {
+        total: 10,
+        active_days: 1,
+        daily: vec![(
+            (today - Duration::days(5)).format("%Y-%m-%d").to_string(),
+            10,
+        )],
+        by_app: Vec::new(),
+        by_hour: [0; 24],
+    };
+    let cards = crate::panels::hanzi::overview_cards(today, 0, &old_only, false, hint);
+    assert_eq!(cards[3].value, "—");
+    assert_eq!(cards[3].sub, hint);
 }
 
 // ---------- 空闲等待：输入叫醒与超时兜底（Windows 事件原语） ----------

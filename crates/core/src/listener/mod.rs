@@ -520,10 +520,6 @@ impl InputListener {
         if self.paused.swap(paused, Ordering::SeqCst) == paused {
             return;
         }
-        if paused {
-            // 汉字上屏旁路信号也用的修饰键状态：暂停时清掉，恢复后不会带着假按住的 Ctrl/Shift。
-            crate::hanzi::input::clear_modifiers();
-        }
         // 汉字采集线程空闲时睡在事件上：暂停/恢复都要立刻叫醒它，状态与基线才能及时更新。
         crate::hanzi::wake();
         // 两个沿都要清锚点，不能只在「进入暂停」那一侧清。
@@ -632,7 +628,6 @@ impl InputListener {
         // 粘贴手势的时刻，不存键名序列，也不改变活跃次数/设备计数的既有口径。
         match &event.event_type {
             EventType::KeyPress(raw_key) => crate::hanzi::input::note_press(raw_key),
-            EventType::KeyRelease(raw_key) => crate::hanzi::input::note_release(raw_key),
             EventType::ButtonPress(_) => crate::hanzi::input::note_pointer_press(),
             _ => {}
         }

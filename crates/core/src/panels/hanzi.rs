@@ -187,16 +187,16 @@ impl Panel for HanziPanel {
             }
         };
 
-        // 库还没生成时也出五张卡与一张空热力图：卡上写「—」和原因，热力图全 0 档，
-        // 不拿 0 字冒充读数；读库失败（read_error）才整块不出，只留错误行。
-        let has_history = overview.as_ref().is_some_and(|s| s.total > 0);
-        // 有历史可读，或采集线程活着且确实成功读到过段落，才把 0 当真实读数；否则留占位。
-        let trusted = trusted_observed(has_history, &status, &health, now_ms);
+        // 库还没生成时也出五张卡与一张空热力图，热力图全 0 档；读库失败（read_error）才整块不出。
+        // 已入库的正数是确定的历史记录，照常显示；但「今天 0」只有在采集此刻确实在跑、
+        // 心跳新鲜且成功读到过焦点文本时才算实测读数。有历史并不等于今天还在观察——
+        // 采集暂停/未启动/未生效时，0 只代表库里没有记录，不代表用户今天没打字。
+        let observed = capture_observed(&status, &health, now_ms);
         let hint = capture_hint(&status, &health, now_ms);
         if read_error.is_none() {
             let all = overview.clone().unwrap_or_default();
             widgets.push(Widget::StatCards {
-                cards: overview_cards(today, today_total, &all, trusted, &hint),
+                cards: overview_cards(today, today_total, &all, observed, &hint),
             });
             widgets.push(Widget::Heatmap(build_heatmap(today, &all.daily)));
         }
@@ -240,11 +240,11 @@ impl Panel for HanziPanel {
         if let Some(stats) = shown {
             widgets.push(Widget::KeyValue(
                 format!("{}字数", period.label()),
-                count_text(stats.total, &status, trusted),
+                count_text(stats.total, observed, &hint),
             ));
             widgets.push(Widget::KeyValue(
                 "有记录天数".to_string(),
-                days_text(stats.active_days, &status, trusted),
+                days_text(stats.active_days, observed),
             ));
             widgets.push(Widget::KeyValue(
                 "有记录日均".to_string(),
@@ -277,7 +277,7 @@ impl Panel for HanziPanel {
                     widgets.push(app_table(stats));
                 }
             } else {
-                widgets.push(Widget::Label(empty_note(period, &status, trusted, &hint)));
+                widgets.push(Widget::Label(empty_note(period, &status, observed, &hint)));
             }
         }
 
@@ -319,18 +319,18 @@ fn heartbeat_ok(health: &CaptureHealth, now_ms: u64) -> bool {
         .is_some_and(|hb| now_ms.saturating_sub(hb) <= HEARTBEAT_STALE_MS)
 }
 
-/// 可不可以把「0」当真实读数：已有历史，或采集确实在跑、有新鲜心跳且至少成功读过一段文本。
-/// 线程活着但从未读到过文本（当前应用不支持、刚启动、线程卡死）时返回 false，页面用「—」+原因。
-pub(crate) fn trusted_observed(
-    has_history: bool,
+/// 此刻是否正在实测：采集在跑、心跳新鲜、当前这一拍没有跳过原因，且至少成功读到过一段焦点文本。
+/// 只有这时页面才把 0 当读数。历史库里已经存下的正数不受影响，照常显示，
+/// 不因当前暂停/心跳超时而被抹掉；但历史不能为当前的「0」作证。
+pub(crate) fn capture_observed(
     status: &CaptureStatus,
     health: &CaptureHealth,
     now_ms: u64,
 ) -> bool {
-    has_history
-        || (matches!(status, CaptureStatus::Active)
-            && heartbeat_ok(health, now_ms)
-            && health.last_read_ok_ms.is_some())
+    matches!(status, CaptureStatus::Active)
+        && heartbeat_ok(health, now_ms)
+        && health.last_read_ok_ms.is_some()
+        && health.last_skip.is_none()
 }
 
 /// 没有可信读数时卡片上那句简短原因（不拿 0 字冒充读数）。
@@ -429,16 +429,15 @@ pub(crate) fn health_line(
 /// * 连续输入 = 从今天（今天还没记就退到昨天）往前连着有记录的天数；跨过没记录的那天就断；
 /// * 最高单日 = 单日字数最大的一天（并列取较早那天）。
 ///
-/// 没在采集、也没有历史时不写 0：主读数画「—」，副说明写清是未启动/已暂停/未生效。
+/// 已入库的正数照常显示；只有「0」需要实测作证——没在实测时主读数画「—」，
+/// 副说明写清是未启动/已暂停/未生效，不把「没在观察」写成「今天没有记录」。
 pub(crate) fn overview_cards(
     today: NaiveDate,
     today_total: u64,
     all: &PeriodStats,
-    trusted: bool,
+    observed: bool,
     hint: &str,
 ) -> Vec<StatCard> {
-    let observed = trusted;
-
     // 只认形状正确的日期：手改/损坏的行不能把连续天数或最高日算到一句乱码上。
     let mut valid: Vec<(NaiveDate, u64)> = all
         .daily
@@ -466,10 +465,8 @@ pub(crate) fn overview_cards(
     };
 
     // 今日输入：主读数是今天的字数，副说明拿它跟有记录日均比一句。
-    let (today_value, today_unit, today_sub) = if observed {
-        let sub = if today_total == 0 {
-            "今天还没有记录".to_string()
-        } else if all.active_days == 0 {
+    let (today_value, today_unit, today_sub) = if today_total > 0 {
+        let sub = if all.active_days == 0 {
             "今天起开始记录".to_string()
         } else if today_total > avg {
             format!("高于日均 {} 字", thousands(today_total - avg))
@@ -479,18 +476,21 @@ pub(crate) fn overview_cards(
             "与日均持平".to_string()
         };
         (thousands(today_total), "字", sub)
+    } else if observed {
+        ("0".to_string(), "字", "今天还没有记录".to_string())
     } else {
         ("—".to_string(), "", hint.to_string())
     };
 
     // 累计输入：副说明是「有记录天数 · 起始日」。
-    let (total_value, total_unit, total_sub) = if observed {
+    let (total_value, total_unit, total_sub) = if all.total > 0 {
         let sub = match first_day {
             Some(d) => format!("{} 天 · 自 {}", all.active_days, d.format("%Y-%m-%d")),
-            None if all.total > 0 => "记录日期无法识别".to_string(),
-            None => "还没有记录".to_string(),
+            None => "记录日期无法识别".to_string(),
         };
         (thousands(all.total), "字", sub)
+    } else if observed {
+        ("0".to_string(), "字", "还没有记录".to_string())
     } else {
         ("—".to_string(), "", hint.to_string())
     };
@@ -509,7 +509,7 @@ pub(crate) fn overview_cards(
     };
 
     // 连续输入：当前连续天数，副说明给历史最长。
-    let (streak_value, streak_unit, streak_sub) = if observed {
+    let (streak_value, streak_unit, streak_sub) = if observed || streak_now > 0 {
         (
             streak_now.to_string(),
             "天",
@@ -671,26 +671,24 @@ fn heat_tip(day: NaiveDate, count: u64) -> String {
     }
 }
 
-/// 为 0 时只有已有可信读数（有历史，或采集在跑且确实读到过文本）才显示 0 字；否则如实写占位。
-fn count_text(total: u64, status: &CaptureStatus, trusted: bool) -> String {
+/// 为 0 时只有此刻确实在实测（采集在跑且读到过文本）才显示 0 字；已入库的正数照常显示。
+/// 没在实测的空周期写「暂无」并带上和卡片同一个原因，不把「没读到/被跳过」写成 0 字。
+pub(crate) fn count_text(total: u64, observed: bool, hint: &str) -> String {
     if total > 0 {
         format!("{} 字", thousands(total))
-    } else if trusted {
+    } else if observed {
         "0 字".to_string()
+    } else if hint.is_empty() {
+        "暂无".to_string()
     } else {
-        match status {
-            CaptureStatus::Active => "暂无（尚未读到可统计的文本）".to_string(),
-            CaptureStatus::Paused => "暂无（采集中已暂停）".to_string(),
-            CaptureStatus::NotStarted => "暂无（采集未启动）".to_string(),
-            CaptureStatus::Unavailable(_) => "暂无（采集未生效）".to_string(),
-        }
+        format!("暂无（{}）", hint.trim_end_matches('。'))
     }
 }
 
-fn days_text(days: u32, _status: &CaptureStatus, trusted: bool) -> String {
+fn days_text(days: u32, observed: bool) -> String {
     if days > 0 {
         format!("{days} 天")
-    } else if trusted {
+    } else if observed {
         "0 天".to_string()
     } else {
         "—".to_string()
@@ -704,9 +702,9 @@ fn avg_text(total: u64, days: u32) -> String {
     format!("{} 字/天", thousands(total / u64::from(days)))
 }
 
-fn empty_note(period: Period, status: &CaptureStatus, trusted: bool, hint: &str) -> String {
+fn empty_note(period: Period, status: &CaptureStatus, observed: bool, hint: &str) -> String {
     match status {
-        CaptureStatus::Active if !trusted => {
+        CaptureStatus::Active if !observed => {
             format!(
                 "{}暂无记录；{}。",
                 period.label(),

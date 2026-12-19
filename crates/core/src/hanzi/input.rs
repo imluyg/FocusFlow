@@ -6,6 +6,9 @@
 //!
 //! 由 `InputListener::process_event` 在 rdev 回调最前面喂原始 press/release（早于
 //! `ignore_modifiers` 等过滤）—— 粘贴手势需要看见 Ctrl/Shift/Win 这些修饰键。
+//! 修饰键是否按着**以系统实时键态为准**（`GetAsyncKeyState`），不自己累计 press/release：
+//! 锁屏/UAC 安全桌面/监听钩子重启期间收不到抬起时，自己记的 Ctrl/Alt/Win 会永久粘住，
+//! 之后每一次普通键入都会被误当成快捷键，汉字统计静默归零；实时键态没有这份跨会话状态。
 //!
 //! 判定规则是纯函数 [`classify_press`]（可单测），原子量只负责存结果。
 
@@ -27,7 +30,6 @@ pub(crate) const MOD_ALT: u8 = 1 << 2;
 pub(crate) const MOD_WIN: u8 = 1 << 3;
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
-static MODS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// `typing_gen`：普通键入键按下次数的累计代号。
 static TYPING_GEN: AtomicU64 = AtomicU64::new(0);
 /// 最近一次普通键入键按下的毫秒数；0 表示「还没有过」——真实时刻存 `now.max(1)`。
@@ -41,6 +43,47 @@ static POINTER_GUARD_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn epoch() -> &'static Instant {
     EPOCH.get_or_init(Instant::now)
+}
+
+/// 把四类修饰键的实时按下状态折成位标记（纯映射，便于单测）。
+pub(super) fn modifiers_from_down(ctrl: bool, shift: bool, alt: bool, win: bool) -> u8 {
+    let mut mods = 0u8;
+    if ctrl {
+        mods |= MOD_CTRL;
+    }
+    if shift {
+        mods |= MOD_SHIFT;
+    }
+    if alt {
+        mods |= MOD_ALT;
+    }
+    if win {
+        mods |= MOD_WIN;
+    }
+    mods
+}
+
+/// 此刻系统里实际按着的修饰键。
+///
+/// 用 `GetAsyncKeyState` 而不是依赖 rdev 的 key-up：钩子收不到抬起（Win+L 锁屏、UAC
+/// 安全桌面、钩子自动重启的 5 秒空档）时，事件累计型状态会把修饰键永远按住。
+/// `GetAsyncKeyState` 的高位表示当前是否按下，与消息队列/焦点窗口无关。
+/// 非 Windows 没有汉字采集线程，也不发真实键入，返回 0 供纯逻辑测试使用。
+#[cfg(windows)]
+fn live_modifiers() -> u8 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+    modifiers_from_down(
+        down(0x11),               // VK_CONTROL
+        down(0x10),               // VK_SHIFT
+        down(0x12),               // VK_MENU（Alt / AltGr）
+        down(0x5B) || down(0x5C), // VK_LWIN / VK_RWIN
+    )
+}
+
+#[cfg(not(windows))]
+fn live_modifiers() -> u8 {
+    0
 }
 
 /// 进程内单调时钟（毫秒），与采集线程的 `KeySignals.now_ms` 同一个起点。
@@ -126,11 +169,11 @@ pub(crate) fn classify_press(key: &Key, mods_before: u8, now_ms: u64) -> PressEf
 /// rdev 回调：一个键按下（原始事件，早于统计侧的任何过滤）。
 pub(crate) fn note_press(key: &Key) {
     let now = now_ms();
-    let mods = MODS.load(Ordering::Relaxed);
+    // 每次按键现查系统键态：不保留跨事件、跨锁屏的修饰键记忆。
+    let mods = live_modifiers();
     match classify_press(key, mods, now) {
-        PressEffect::Modifier(bit) => {
-            MODS.fetch_or(bit, Ordering::Relaxed);
-        }
+        // 修饰键本身不记状态（上面现查）；只让下面非修饰键走各自分支。
+        PressEffect::Modifier(_) => {}
         PressEffect::PasteGuard { until_ms } => {
             PASTE_GUARD_GEN.fetch_max(TYPING_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
             PASTE_UNTIL_MS.fetch_max(until_ms, Ordering::Relaxed);
@@ -147,13 +190,6 @@ pub(crate) fn note_press(key: &Key) {
     }
 }
 
-/// rdev 回调：一个键抬起。只关心修饰键状态。
-pub(crate) fn note_release(key: &Key) {
-    if let Some(bit) = modifier_bit(key) {
-        MODS.fetch_and(!bit, Ordering::Relaxed);
-    }
-}
-
 /// 读当前按键信号，与采集线程自己的 `now_ms` 拼成一份 [`KeySignals`]。
 pub(crate) fn snapshot(now: u64) -> KeySignals {
     let last = LAST_TYPING_MS.load(Ordering::SeqCst);
@@ -167,13 +203,6 @@ pub(crate) fn snapshot(now: u64) -> KeySignals {
         pointer_guard_gen: POINTER_GUARD_GEN.load(Ordering::SeqCst),
         last_clipboard_change_ms: None,
     }
-}
-
-/// 清掉修饰键状态（监听暂停/停止时调用，避免漏掉 release 造成粘键）。
-///
-/// 不清最近键入时刻/代号：它们只是时刻，采集线程暂停时会自己重置跟踪基线。
-pub(crate) fn clear_modifiers() {
-    MODS.store(0, Ordering::Relaxed);
 }
 
 /// rdev 回调：任意鼠标键按下。
