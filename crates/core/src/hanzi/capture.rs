@@ -45,8 +45,8 @@ use super::gate::{KeySignals, ParagraphTracker};
 use super::input;
 use super::store;
 use super::{
-    health_counted, health_heartbeat, health_read_ok, health_skip, reset_capture_health,
-    set_capture_status, CaptureSkip, CaptureStatus,
+    health_counted, health_heartbeat, health_ime_counted, health_ime_enabled, health_read_ok,
+    health_skip, reset_capture_health, set_capture_status, CaptureSkip, CaptureStatus,
 };
 use crate::listener::PauseFlag;
 
@@ -214,6 +214,45 @@ fn pump_messages() {
     }
 }
 
+/// 把一次计数写进 FocusFlow 汉字库并同步健康度/状态；`via_ime` 只用于水杉统计增补。
+fn persist_han_count(
+    path: &std::path::Path,
+    app: &str,
+    han: u64,
+    via_ime: bool,
+    write_fault: &mut bool,
+) {
+    use chrono::Timelike;
+    let local = chrono::Local::now();
+    let day = local.format("%Y-%m-%d").to_string();
+    let hour = local.hour();
+    match store::record_count(path, &day, hour, app, han) {
+        Ok(()) => {
+            let now = input::now_ms();
+            if via_ime {
+                health_ime_counted(now);
+            } else {
+                health_counted(now);
+            }
+            if *write_fault {
+                *write_fault = false;
+                tracing::info!("汉字统计库写入已恢复");
+            }
+            if !matches!(super::capture_status(), CaptureStatus::Active) {
+                set_capture_status(CaptureStatus::Active);
+            }
+        }
+        Err(e) => {
+            let why = format!("写入汉字统计库失败：{e}");
+            if !*write_fault {
+                tracing::warn!("{why}");
+            }
+            *write_fault = true;
+            set_capture_status(CaptureStatus::Unavailable(why));
+        }
+    }
+}
+
 fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathBuf) {
     // UI Automation 客户端：STA + 循环里泵消息。失败就明说采集不可用，不假装在跑。
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -243,8 +282,14 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
         return;
     }
 
+    // 可选输入法统计增补（水杉）：只读其聚合计数，且只在 UIA 判定「不支持文本读取」时采用。
+    let mut ime_supplement = super::ime::open_from_config();
+    if ime_supplement.is_some() {
+        tracing::info!("汉字统计增补：UIA 不支持的控件仅计水杉输入法已聚合的提交汉字（不读原文）");
+    }
     tracing::info!("汉字上屏采集已启动（UI Automation 文本差分；只存计数，不存原文）");
     reset_capture_health();
+    health_ime_enabled(ime_supplement.is_some());
     set_capture_status(CaptureStatus::Active);
 
     let mut tracker = ParagraphTracker::new();
@@ -259,6 +304,9 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
     let mut status_paused = false;
     // 库写失败后保持 Unavailable，直到真的有一次写入成功，不用下一拍的 Active 把错误盖掉。
     let mut write_fault = false;
+    // 只有连续两拍都停在「同一个 UIA 不支持的应用」时才采用水杉增量：
+    // 从可读应用切到不支持应用的第一拍可能还带着上一个应用迟到的统计，丢弃避免重复归属。
+    let mut ime_unreadable_app: Option<String> = None;
 
     loop {
         pump_messages();
@@ -281,6 +329,10 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             prev_para = None;
             last_clipboard_seq = unsafe { GetClipboardSequenceNumber() };
             last_clipboard_change_ms = None;
+            if let Some(ime) = ime_supplement.as_mut() {
+                let _ = ime.poll(); // 暂停期间的水杉增量只推进基线，不计数
+            }
+            ime_unreadable_app = None;
             wait_interruptible(PAUSED_TICK, &stop);
             continue;
         }
@@ -306,7 +358,10 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
         // 被键入/剪贴板事件叫醒时 active 已经为真；被暂停/恢复叫醒会先走上面的暂停分支。
         let read_due =
             active || last_read_at.elapsed() >= Duration::from_millis(IDLE_TEXT_REFRESH_MS);
+        // 水杉统计库每拍都轮询（含不需要读 UIA 的空闲拍），只有落在 NoPattern 分支的值才会被采用。
+        let ime_delta = ime_supplement.as_mut().map_or(0, |ime| ime.poll());
         if !read_due {
+            ime_unreadable_app = None;
             wait_interruptible(tick, &stop);
             continue;
         }
@@ -324,6 +379,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 if !write_fault {
                     set_capture_status(CaptureStatus::Active);
                 }
+                ime_unreadable_app = None;
                 wait_interruptible(tick, &stop);
                 continue;
             }
@@ -349,6 +405,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 prev_para = None;
                 prev_elem = Some(focused);
                 health_skip(Some(CaptureSkip::PasswordField));
+                ime_unreadable_app = None;
                 wait_interruptible(tick, &stop);
                 continue;
             }
@@ -361,6 +418,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                     last_uia_error_log = Some(Instant::now());
                     tracing::debug!("查询焦点控件是否密码框失败（按不可读处理）：{e}");
                 }
+                ime_unreadable_app = None;
                 wait_interruptible(tick, &stop);
                 continue;
             }
@@ -394,6 +452,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             if !write_fault {
                 set_capture_status(CaptureStatus::Active);
             }
+            ime_unreadable_app = None;
             wait_interruptible(tick, &stop);
             continue;
         }
@@ -401,6 +460,8 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
         // 读文本之前先记下键入代号水位：UIA 调用期间新按下的键属于下一拍，
         // 不能被这次慢读顺手消费掉（见 ParagraphTracker::observe_at）。
         let sampled_gen = input::snapshot(input::now_ms()).typing_gen;
+        // 进入真正的读段落分支后，先取走上一拍的不支持控件归属；只有本拍仍是 NoPattern 才恢复。
+        let previous_unreadable_app = ime_unreadable_app.take();
         match read_paragraph(&focused) {
             Ok(ReadOutcome::Text { text, para_range }) => {
                 let same_paragraph = prev_para
@@ -415,32 +476,9 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 prev_para = Some(para_range);
                 prev_elem = Some(focused);
                 if let Some(han) = counted {
-                    use chrono::Timelike;
-                    let local = chrono::Local::now();
-                    let day = local.format("%Y-%m-%d").to_string();
-                    let hour = local.hour();
                     // 用读文本之前已经解析好的身份，不在这里再查一次（避免与排除闸各查一次）。
                     let app = app_name.unwrap_or_else(|| "未知应用".to_string());
-                    match store::record_count(&path, &day, hour, &app, han as u64) {
-                        Ok(()) => {
-                            health_counted(input::now_ms());
-                            if write_fault {
-                                write_fault = false;
-                                tracing::info!("汉字统计库写入已恢复");
-                            }
-                            if !matches!(super::capture_status(), CaptureStatus::Active) {
-                                set_capture_status(CaptureStatus::Active);
-                            }
-                        }
-                        Err(e) => {
-                            let why = format!("写入汉字统计库失败：{e}");
-                            if !write_fault {
-                                tracing::warn!(why);
-                            }
-                            write_fault = true;
-                            set_capture_status(CaptureStatus::Unavailable(why));
-                        }
-                    }
+                    persist_han_count(&path, &app, han as u64, false, &mut write_fault);
                 } else {
                     if !write_fault {
                         set_capture_status(CaptureStatus::Active);
@@ -456,6 +494,17 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 if !write_fault {
                     set_capture_status(CaptureStatus::Active);
                 }
+                let unreadable_app = app_name.unwrap_or_else(|| "未知应用".to_string());
+                // 仅连续停留在同一个不支持 UIA 的应用时采用：UIA 明确读不到文本，
+                // 且增量的归属窗口完整落在本应用内（切换首拍可能夹带上一应用迟到的统计）。
+                if super::ime::should_credit_ime_delta(
+                    previous_unreadable_app.as_deref(),
+                    &unreadable_app,
+                    ime_delta,
+                ) {
+                    persist_han_count(&path, &unreadable_app, ime_delta, true, &mut write_fault);
+                }
+                ime_unreadable_app = Some(unreadable_app);
             }
             Ok(ReadOutcome::TooLong) => {
                 // 单个段落超过上限：整拍跳过（不读半截做差分），记下原因。

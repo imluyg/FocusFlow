@@ -1613,6 +1613,7 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
         last_counted_ms: Some(now - 4_000),
         last_heartbeat_ms: Some(now - 2_500),
         last_skip: None,
+        ..CaptureHealth::default()
     };
     assert!(!capture_observed(&active, &stuck, now));
     let line = health_line(&active, &stuck, now).unwrap();
@@ -1703,6 +1704,103 @@ fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
     let cards = crate::panels::hanzi::overview_cards(today, 0, &old_only, false, hint);
     assert_eq!(cards[3].value, "—");
     assert_eq!(cards[3].sub, hint);
+
+    // 启用可选输入法统计增补时：不支持 UIA 的控件不再宣称「不会计数」，
+    // 明确说明只接收输入法已聚合的汉字数，并单独报告最近一次增补计数；0 仍不算实测。
+    let sup = CaptureHealth {
+        last_skip: Some(CaptureSkip::UnsupportedControl),
+        last_ime_counted_ms: Some(now - 2_000),
+        ime_supplement: true,
+        ..counted
+    };
+    let sup_hint = capture_hint(&active, &sup, now);
+    assert!(sup_hint.contains("输入法统计增补"), "{sup_hint}");
+    assert!(!sup_hint.contains("不会计数"), "{sup_hint}");
+    let sup_line = health_line(&active, &sup, now).unwrap();
+    assert!(
+        sup_line.contains("水杉") && sup_line.contains("最近一次增补计数：2 秒前"),
+        "{sup_line}"
+    );
+    assert!(!capture_observed(&active, &sup, now));
+}
+
+#[test]
+fn metasequoia_cjk_stats_are_read_only_incremental_and_roll_over_safely() {
+    use super::ime::MetasequoiaCjk;
+
+    fn fixture(path: &std::path::Path, day_key: i64, cjk: i64) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS stats_daily(day_key INTEGER PRIMARY KEY, cjk INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stats_daily(day_key, cjk) VALUES (?1, ?2) ON CONFLICT(day_key) DO UPDATE SET cjk = excluded.cjk",
+            rusqlite::params![day_key, cjk],
+        )
+        .unwrap();
+    }
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!(
+        "ff_hanzi_ime_stats_{}_{}.db",
+        std::process::id(),
+        unique
+    ));
+    let missing = dir.join(format!(
+        "ff_hanzi_ime_missing_{}_{}.db",
+        std::process::id(),
+        unique
+    ));
+
+    fixture(&path, 20261220, 12);
+    let mut ime = MetasequoiaCjk::new(path.clone());
+    assert_eq!(
+        ime.poll_at(20261220),
+        0,
+        "第一次只立基线，不把已有累计算新增"
+    );
+    fixture(&path, 20261220, 15);
+    assert_eq!(ime.poll_at(20261220), 3, "同一日累计增加即真实增量");
+    fixture(&path, 20261220, 14);
+    assert_eq!(ime.poll_at(20261220), 0, "累计回退不产生负数，只重建基线");
+    fixture(&path, 20261220, 20);
+    assert_eq!(ime.poll_at(20261220), 6, "回退后的新增长从新基线算");
+    fixture(&path, 20261221, 4);
+    assert_eq!(
+        ime.poll_at(20261221),
+        4,
+        "跨日新行从 0 起算，首拍前已提交的也属于新一天"
+    );
+    fixture(&path, 20261221, 7);
+    assert_eq!(ime.poll_at(20261221), 3);
+
+    // 增补归属闸：只在连续两拍同一不支持应用、且该拍有正增量时才采用。
+    use super::ime::should_credit_ime_delta;
+    assert!(should_credit_ime_delta(Some("Weixin.exe"), "Weixin.exe", 2));
+    assert!(
+        !should_credit_ime_delta(None, "Weixin.exe", 2),
+        "切入后的首拍不采用"
+    );
+    assert!(
+        !should_credit_ime_delta(Some("Weixin.exe"), "mCloud.exe", 2),
+        "换了应用不采用"
+    );
+    assert!(
+        !should_credit_ime_delta(Some("Weixin.exe"), "Weixin.exe", 0),
+        "无增量当然不记"
+    );
+
+    // 库不存在：只读打开失败返回 0，绝不创建文件。
+    let mut absent = MetasequoiaCjk::new(missing.clone());
+    assert_eq!(absent.poll_at(20261220), 0);
+    assert!(!missing.exists(), "增补不得创建/改写水杉统计库");
+
+    let _ = std::fs::remove_file(&path);
 }
 
 // ---------- 空闲等待：输入叫醒与超时兜底（Windows 事件原语） ----------

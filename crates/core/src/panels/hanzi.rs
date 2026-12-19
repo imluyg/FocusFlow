@@ -342,6 +342,10 @@ pub(crate) fn capture_hint(status: &CaptureStatus, health: &CaptureHealth, now_m
         CaptureStatus::Active => match health.last_skip {
             Some(CaptureSkip::ExcludedApp) => "当前应用在排除名单中，未读取也未计数".to_string(),
             Some(CaptureSkip::PasswordField) => "当前焦点是密码框，未读取也未计数".to_string(),
+            Some(CaptureSkip::UnsupportedControl) if health.ime_supplement => {
+                "当前控件不支持文本读取；已启用输入法统计增补（仅限已配置输入法提交的汉字）"
+                    .to_string()
+            }
             Some(CaptureSkip::UnsupportedControl) => {
                 "当前控件不支持文本读取，这个应用不会计数".to_string()
             }
@@ -396,6 +400,15 @@ pub(crate) fn health_line(
         ),
         Some(CaptureSkip::PasswordField) => {
             Some("当前焦点是密码框：不读取、不计数。".to_string())
+        }
+        Some(CaptureSkip::UnsupportedControl) if health.ime_supplement => {
+            let tail = health
+                .last_ime_counted_ms
+                .map(|t| format!("最近一次增补计数：{}。", ago_text(now_ms, t)))
+                .unwrap_or_else(|| "本轮还没有得到增补计数。".to_string());
+            Some(format!(
+                "当前焦点控件不提供 UI Automation 文本读取；已启用输入法统计增补（只接收水杉已聚合的汉字数，不读原文）：{tail}"
+            ))
         }
         Some(CaptureSkip::UnsupportedControl) => Some(
             "当前焦点控件不提供可读文本（不支持 UI Automation 文本读取）：这个应用不会计数，不是 0 字。"

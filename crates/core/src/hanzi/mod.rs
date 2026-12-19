@@ -21,6 +21,9 @@
 //!   * 覆盖：暴露 UIA TextPattern 的编辑控件（WinUI/UWP 记事本、WPF、Win32 EDIT/RichEdit、
 //!     Office、Chromium/Electron 类应用等在聚焦时可读到）。不暴露文本的应用（部分游戏、
 //!     自绘控件、终端、远程桌面、提权窗口等）读不到 → 不计，不会猜。
+//!     可选输入法统计增补（默认关闭，见 `ime` 模块）：配置 `[hanzi] ime_stats = metasequoia` 后，
+//!     UIA 读不到的控件可由水杉输入法本地「输入统计」的每日汉字聚合增量补计；只在连续两拍
+//!     停在同一个不支持 UIA 的应用时采用，其余路径的增补增量一律丢弃。
 //!   * 不读取密码框（UIA IsPassword）；UIA 调用失败/焦点不适用时只是这一拍不计。
 //!   * [`CaptureStatus`] 只说线程在不在跑；「到底有没有读到字」由 [`CaptureHealth`] 交出来：
 //!     最近一次成功读取/计数、当前跳过原因（[`CaptureSkip`]）、心跳。页面据此在
@@ -36,6 +39,7 @@
 pub mod diff;
 pub mod gate;
 pub mod han;
+pub(crate) mod ime;
 pub(crate) mod input;
 pub mod store;
 
@@ -120,6 +124,10 @@ pub struct CaptureHealth {
     pub last_read_ok_ms: Option<u64>,
     /// 最近一次成功把一串汉字计数写进库的时刻。
     pub last_counted_ms: Option<u64>,
+    /// 最近一次由输入法统计增补写进库的时刻（与 UIA 主路径的 `last_counted_ms` 分开）。
+    pub last_ime_counted_ms: Option<u64>,
+    /// 本轮采集是否启用了输入法统计增补（水杉）；仅影响提示文案，不代表当前控件可读。
+    pub ime_supplement: bool,
     /// 最近一拍被跳过的原因；`None` = 最近一拍照常读到了段落或只是没有焦点。
     pub last_skip: Option<CaptureSkip>,
     /// 采集线程最近一次心跳（每拍刷新，暂停时也刷新）。
@@ -161,6 +169,21 @@ pub(crate) fn health_counted(at_ms: u64) {
     h.last_read_ok_ms = Some(at_ms);
     h.last_counted_ms = Some(at_ms);
     h.last_skip = None;
+}
+
+/// 记下本轮启用了水杉输入法统计增补（只改提示口径，不把 UIA 跳过改写成已读）。
+pub(crate) fn health_ime_enabled(enabled: bool) {
+    health_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ime_supplement = enabled;
+}
+
+/// 记下水杉统计增补成功写库；不清 `last_skip`、不伪造 UIA `last_read_ok_ms`。
+pub(crate) fn health_ime_counted(at_ms: u64) {
+    let mut h = health_slot().lock().unwrap_or_else(|e| e.into_inner());
+    h.last_ime_counted_ms = Some(at_ms);
+    h.last_counted_ms = Some(at_ms);
 }
 
 /// 记下这一拍被跳过的原因；`None` 表示当前没有需要特别说明的跳过（如无焦点）。
