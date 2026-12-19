@@ -1,0 +1,1524 @@
+#!/usr/bin/env python3
+"""FocusFlow 汉字统计日常观察器（只读、低开销、仅标准库）。
+
+用途：在真实日常使用中持续观察 focusflow_hanzi.db 的计数增量、FocusFlow 进程/可执行文件
+状态、前台应用进程名与系统空闲时长，把事件写成 JSONL，并产出可读的 Markdown 报告。
+它不读取、打印或保存任何文本内容、窗口标题、按键序列或剪贴板内容。
+
+用法示例（在仓库根目录，使用任意 Python 3.10+）：
+  python scripts/hanzi_watch.py --once --db <focusflow_hanzi.db> --exe <FocusFlow.exe>
+  python scripts/hanzi_watch.py --label 日常观察 --db <focusflow_hanzi.db> --exe <FocusFlow.exe> \
+      --duration-min 480 --poll-ms 1000 --stop-on-alert
+  python scripts/hanzi_watch.py --mark "开始：在 Obsidian 正常打字" --session-dir <输出目录>
+  python scripts/hanzi_watch.py --self-test
+
+输出目录内：
+  events.jsonl  全部事件（start/baseline/delta/burst/alert/mark/process/foreground/integrity/stop…）
+  status.json   每 2 秒刷新的实时状态，可随时读取给用户看进度
+  baseline.json 开始时的全表计数快照与完整性检查
+  summary.json  结束时的机器可读汇总
+  report.md     结束时生成的中文报告（含按应用/时段汇总、最大连续输入、告警与标记区间）
+  marks.jsonl   场景标记（由 --mark 追加，观察器按时间读入）
+
+安全说明：数据库只以 mode=ro + PRAGMA query_only 打开；本脚本对 FocusFlow 不做任何写操作。
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from collections import defaultdict, deque
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+IS_WINDOWS = os.name == "nt"
+SCRIPT_REPO = Path(__file__).resolve().parent.parent
+DB_FILE = "focusflow_hanzi.db"
+DEFAULT_POLL_MS = 1000
+DEFAULT_LARGE_DELTA = 80
+DEFAULT_BURST_WINDOW_SEC = 10.0
+DEFAULT_BURST_LIMIT = 180
+DEFAULT_IDLE_ALERT_MS = 3500
+DEFAULT_HASH_EVERY_SEC = 30.0
+DEFAULT_INTEGRITY_EVERY_SEC = 300.0
+DEFAULT_STATUS_EVERY_SEC = 2.0
+DEFAULT_BURST_GAP_SEC = 3.0
+
+
+# ---------------------------------------------------------------------------
+# 时间 / JSON 小工具
+# ---------------------------------------------------------------------------
+def _local_now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def iso_now() -> str:
+    return _local_now().isoformat(timespec="seconds")
+
+
+def iso_from_epoch(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+def write_json_atomic(path: Path, obj: Any) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Win32 只读探针（ctypes）：进程名 / 前台进程 / 空闲时长
+# ---------------------------------------------------------------------------
+if IS_WINDOWS:
+    from ctypes import wintypes
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+    _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _k32.Process32FirstW.restype = wintypes.BOOL
+    _k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _k32.Process32NextW.restype = wintypes.BOOL
+    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.CloseHandle.restype = wintypes.BOOL
+    _k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _k32.GetTickCount64.argtypes = []
+    _k32.GetTickCount64.restype = ctypes.c_ulonglong
+    _u32.GetForegroundWindow.argtypes = []
+    _u32.GetForegroundWindow.restype = wintypes.HWND
+    _u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _u32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+    _u32.GetLastInputInfo.restype = wintypes.BOOL
+
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    _TH32CS_SNAPPROCESS = 0x00000002
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    def list_processes() -> dict[int, str] | None:
+        """pid -> exe 文件名；枚举失败返回 None（区别于系统里真的没有进程）。"""
+        snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == _INVALID_HANDLE_VALUE:
+            return None
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            if not _k32.Process32FirstW(snap, ctypes.byref(entry)):
+                return None
+            out: dict[int, str] = {}
+            while True:
+                out[int(entry.th32ProcessID)] = entry.szExeFile
+                if not _k32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+            return out
+        finally:
+            _k32.CloseHandle(snap)
+
+    def process_image_path(pid: int) -> str | None:
+        h = _k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return buf.value
+            return None
+        finally:
+            _k32.CloseHandle(h)
+
+    def foreground_pid() -> int:
+        hwnd = _u32.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        pid = wintypes.DWORD(0)
+        _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+
+    def idle_ms() -> int | None:
+        info = _LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not _u32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        now32 = int(_k32.GetTickCount64()) & 0xFFFFFFFF
+        return (now32 - int(info.dwTime)) & 0xFFFFFFFF
+else:  # 仅便于在非 Windows 上跑 --self-test；真实观察只针对 Windows 桌面
+
+    def list_processes() -> dict[int, str] | None:
+        return {}
+
+    def process_image_path(pid: int) -> str | None:
+        return None
+
+    def foreground_pid() -> int:
+        return 0
+
+    def idle_ms() -> int | None:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 只读数据库与纯逻辑
+# ---------------------------------------------------------------------------
+class DBReader:
+    """以只读 URI 打开 focusflow_hanzi.db，绝不创建或修改文件。"""
+
+    def __init__(self, path: Path):
+        self.path = Path(path).expanduser()
+
+    def _connect(self) -> sqlite3.Connection:
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+
+    def read_rows(self) -> dict[tuple[str, int, str], int]:
+        if not self.path.is_file():
+            raise FileNotFoundError(f"汉字统计库不存在：{self.path}")
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT day, hour, app, count FROM hanzi_counts").fetchall()
+        out: dict[tuple[str, int, str], int] = {}
+        for day, hour, app, count in rows:
+            key = (str(day), int(hour), str(app))
+            out[key] = out.get(key, 0) + int(count)
+        return out
+
+    def quick_check(self) -> str:
+        with closing(self._connect()) as conn:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        return "; ".join(str(r[0]) for r in rows) if rows else "(no result)"
+
+
+def diff_rows(
+    old: dict[tuple[str, int, str], int], new: dict[tuple[str, int, str], int]
+) -> tuple[list[tuple[tuple[str, int, str], int, int, int]], list[tuple[tuple[str, int, str], int, int]], list[tuple[tuple[str, int, str], int]]]:
+    """比较相邻两次全表快照。
+
+    返回 (increases, decreases, removed)：
+      increases: (key, old_count, new_count, positive_delta) —— 新出现的行按旧值 0 计；
+      decreases: (key, old_count, new_count) —— 行还在但计数变小；
+      removed:   (key, old_count) —— 行消失（重置 / 清理 / 换库）。
+    不会把减少或消失误当成新键入。
+    """
+    increases: list[tuple[tuple[str, int, str], int, int, int]] = []
+    decreases: list[tuple[tuple[str, int, str], int, int]] = []
+    removed: list[tuple[tuple[str, int, str], int]] = []
+    for key in sorted(new):
+        new_v = new[key]
+        old_v = old.get(key)
+        if old_v is None:
+            if new_v > 0:
+                increases.append((key, 0, new_v, new_v))
+        elif new_v > old_v:
+            increases.append((key, old_v, new_v, new_v - old_v))
+        elif new_v < old_v:
+            decreases.append((key, old_v, new_v))
+    for key in sorted(old):
+        if key not in new:
+            removed.append((key, old[key]))
+    return increases, decreases, removed
+
+
+def summarize_rows(rows: dict[tuple[str, int, str], int], today_key: str) -> dict[str, Any]:
+    by_app: dict[str, int] = defaultdict(int)
+    by_day: dict[str, int] = defaultdict(int)
+    by_hour: dict[int, int] = defaultdict(int)
+    for (day, hour, app), count in rows.items():
+        by_app[app] += count
+        by_day[day] += count
+        by_hour[hour] += count
+    return {
+        "rows": len(rows),
+        "total": sum(rows.values()),
+        "today_day": today_key,
+        "today": sum(v for (d, _h, _a), v in rows.items() if d == today_key),
+        "by_app": dict(sorted(by_app.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "by_day": dict(sorted(by_day.items())),
+        "by_hour": {str(k): by_hour[k] for k in sorted(by_hour)},
+    }
+
+
+class BurstTracker:
+    """把相邻、同应用同时段、间隔不超过 gap 秒的增量合并成一次连续输入段。"""
+
+    def __init__(self, gap_sec: float = DEFAULT_BURST_GAP_SEC):
+        self.gap = float(gap_sec)
+        self.bursts: list[dict[str, Any]] = []
+        self._cur: dict[str, Any] | None = None
+
+    def add(
+        self,
+        ts: float,
+        key: tuple[str, int, str],
+        delta: int,
+        fg: str,
+        fg_match: bool,
+        idle: int | None,
+    ) -> dict[str, Any]:
+        b = self._cur
+        if b is not None and b["_key"] == key and ts - b["end_ts"] <= self.gap:
+            b["total"] += delta
+            b["events"] += 1
+            b["end_ts"] = ts
+            b["max_single_delta"] = max(b["max_single_delta"], delta)
+            if idle is not None:
+                b["max_idle_ms"] = max(b["max_idle_ms"], idle)
+            if fg_match:
+                b["fg_matches"] += 1
+            else:
+                b["fg_mismatch"] += 1
+            if fg not in b["_fgs"]:
+                b["_fgs"].append(fg)
+        else:
+            day, hour, app = key
+            b = {
+                "_key": key,
+                "_fgs": [fg],
+                "day": day,
+                "hour": hour,
+                "app": app,
+                "start_ts": ts,
+                "end_ts": ts,
+                "total": delta,
+                "events": 1,
+                "max_single_delta": delta,
+                "max_idle_ms": idle if idle is not None else 0,
+                "fg_matches": 1 if fg_match else 0,
+                "fg_mismatch": 0 if fg_match else 1,
+            }
+            self.bursts.append(b)
+            self._cur = b
+        return b
+
+    @staticmethod
+    def public(b: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "day": b["day"],
+            "hour": b["hour"],
+            "app": b["app"],
+            "start": iso_from_epoch(b["start_ts"]),
+            "end": iso_from_epoch(b["end_ts"]),
+            "duration_sec": round(b["end_ts"] - b["start_ts"], 2),
+            "total": b["total"],
+            "events": b["events"],
+            "max_single_delta": b["max_single_delta"],
+            "max_idle_ms": b["max_idle_ms"],
+            "fg_matches": b["fg_matches"],
+            "fg_mismatch": b["fg_mismatch"],
+            "foregrounds": list(b["_fgs"]),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 观察器
+# ---------------------------------------------------------------------------
+class Monitor:
+    def __init__(self, args: argparse.Namespace, db: DBReader, out_dir: Path, exe: Path | None):
+        self.args = args
+        self.db = db
+        self.out_dir = Path(out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.events_path = self.out_dir / "events.jsonl"
+        if self.events_path.exists():
+            raise FileExistsError(f"输出目录已有 events.jsonl，请换一个新目录：{self.events_path}")
+        self.events_file = open(self.events_path, "x", encoding="utf-8")
+        self.marks_path = self.out_dir / "marks.jsonl"
+        self.exe = Path(exe).expanduser().resolve() if exe else None
+        self.exe_name = self.exe.name.lower() if self.exe else "focusflow.exe"
+        self.poll_sec = max(0.05, args.poll_ms / 1000.0)
+        self.duration_sec = None if args.duration_min <= 0 else float(args.duration_min) * 60.0
+        self.stop_file = Path(args.stop_file) if args.stop_file else None
+        self.burst_gap_sec = float(args.burst_gap_sec)
+        self.large_delta = int(args.large_delta)
+        self.burst_window_sec = float(args.burst_window_sec)
+        self.burst_limit = int(args.burst_limit)
+        self.idle_alert_ms = int(args.idle_alert_ms)
+        self.hash_every_sec = float(args.hash_every_sec)
+        self.integrity_every_sec = float(args.integrity_every_sec)
+        self.status_every_sec = float(args.status_every_sec)
+        self.stop_on_alert = bool(args.stop_on_alert)
+
+        self.started_epoch = time.time()
+        self.started_iso = iso_from_epoch(self.started_epoch)
+        self.started_mono = time.monotonic()
+        self.deadline_mono = None if self.duration_sec is None else self.started_mono + self.duration_sec
+        self.label = args.label or ""
+        self.stop_reason: str | None = None
+        self.should_stop = False
+        self._finished = False
+        self._finalizing = False
+
+        self.baseline_rows: dict[tuple[str, int, str], int] | None = None
+        self.baseline_summary: dict[str, Any] | None = None
+        self.last_rows: dict[tuple[str, int, str], int] | None = None
+        self.last_read_mono: float | None = None
+        self.last_read_epoch: float | None = None
+        self.last_status_mono: float | None = None
+        self.last_integrity_mono: float | None = None
+        self.last_hash_mono: float | None = None
+        self.exe_hash_start: str | None = None
+        self.exe_hash_current: str | None = None
+        self._hash_alerted: set[str] = set()
+        self.last_integrity_result: str | None = None
+
+        self.db_consecutive_errors = 0
+        self.db_critical = False
+        self.db_first_error_epoch: float | None = None
+        self.db_last_error: str | None = None
+        self.db_error_count = 0
+        self._error_logged_for_outage = False
+
+        self.pids_prev: list[int] | None = None
+        self.pids: list[int] = []
+        self.paths: dict[str, str | None] = {}
+        self.ever_had_process = False
+        self.process_count = 0
+        self._proc_events_initialized = False
+        self._last_path_check_mono = 0.0
+        self._once: set[str] = set()
+
+        self.fg_app: str | None = None
+        self.fg_since_mono: float | None = None
+        self.fg_durations: dict[str, float] = defaultdict(float)
+        self.fg_changes = 0
+        self.idle_ms: int | None = None
+        self.last_procs: dict[int, str] | None = None
+
+        self.delta_events = 0
+        self.observed_increment = 0
+        self.observed_removed_total = 0
+        self.max_single_delta = 0
+        self.delta_by_app: dict[str, int] = defaultdict(int)
+        self.delta_by_target: dict[tuple[str, int, str], int] = defaultdict(int)
+        self.delta_by_session_app: dict[str, int] = defaultdict(int)
+        self.delta_log: list[tuple[float, tuple[str, int, str], int]] = []
+        self.delayed_polls = 0
+        self.delayed_increment = 0
+        self.alerts: list[dict[str, Any]] = []
+        self.alert_seq = 0
+        self.bursts = BurstTracker(self.burst_gap_sec)
+        self.rolling: deque[tuple[float, int]] = deque()
+        self._last_rate_alert_ts = -1e18
+        self.marks: list[dict[str, Any]] = []
+        self._marks_seen = 0
+        self._marks_error_logged = False
+        self.foreground_events = 0
+
+    # ----- 事件与状态 -----
+    def emit(self, kind: str, **fields: Any) -> dict[str, Any]:
+        ev = {"ts": round(time.time(), 3), "iso": iso_now(), "kind": kind}
+        ev.update(fields)
+        self.events_file.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
+        self.events_file.flush()
+        return ev
+
+    def alert(self, kind: str, severity: str, message: str, details: dict[str, Any] | None = None, once_key: str | None = None) -> bool:
+        """记录一条告警；同一 once_key 只记一次（用于持续状态类告警）。返回是否真的记录了。"""
+        if once_key is not None:
+            if once_key in self._once:
+                return False
+            self._once.add(once_key)
+        self.alert_seq += 1
+        rec = {
+            "id": self.alert_seq,
+            "ts": round(time.time(), 3),
+            "iso": iso_now(),
+            "kind": kind,
+            "severity": severity,
+            "message": message,
+            "details": details or {},
+        }
+        self.alerts.append(rec)
+        self.emit("alert", alert_kind=kind, severity=severity, message=message, alert_id=self.alert_seq, details=details or {})
+        print(f"[HANZI-WATCH][ALERT][{severity}] {message}", flush=True)
+        if severity == "critical" and self.stop_on_alert and not self._finalizing:
+            self.should_stop = True
+            if self.stop_reason is None:
+                self.stop_reason = f"critical_alert:{kind}"
+        self.maybe_write_status(force=True)
+        return True
+
+    def _now_today(self) -> str:
+        return _local_now().strftime("%Y-%m-%d")
+
+    def status_payload(self, state: str = "running") -> dict[str, Any]:
+        rows = self.last_rows if self.last_rows is not None else (self.baseline_rows or {})
+        today = self._now_today()
+        summary = summarize_rows(rows, today)
+        baseline_total = sum(self.baseline_rows.values()) if self.baseline_rows is not None else None
+        crit = sum(1 for a in self.alerts if a["severity"] == "critical")
+        warn = sum(1 for a in self.alerts if a["severity"] == "warning")
+        bursts_public = [BurstTracker.public(b) for b in self.bursts.bursts[-5:]]
+        return {
+            "session": self.out_dir.name,
+            "label": self.label,
+            "state": state,
+            "stop_reason": self.stop_reason,
+            "started_at": self.started_iso,
+            "updated_at": iso_now(),
+            "elapsed_sec": round(time.monotonic() - self.started_mono, 1),
+            "db": {
+                "path": str(self.db.path),
+                "read_ok": self.last_rows is not None,
+                "last_read_at": iso_from_epoch(self.last_read_epoch) if self.last_read_epoch else None,
+                "rows": summary["rows"],
+                "total": summary["total"],
+                "baseline_total": baseline_total,
+                "today_day": today,
+                "today": summary["today"],
+                "baseline_today": self.baseline_summary["today"] if self.baseline_summary else None,
+                "observed_increment": self.observed_increment,
+                "observed_removed": self.observed_removed_total,
+                "integrity_last": self.last_integrity_result,
+                "consecutive_errors": self.db_consecutive_errors,
+            },
+            "process": {
+                "watched_exe": str(self.exe) if self.exe else None,
+                "pids": list(self.pids),
+                "paths": dict(self.paths),
+                "exe_sha256": self.exe_hash_current,
+                "exe_sha256_at_start": self.exe_hash_start,
+                "event_count": self.process_count,
+            },
+            "foreground": {"app": self.fg_app, "since": iso_from_epoch(time.time() - ((time.monotonic() - (self.fg_since_mono or time.monotonic())))) if self.fg_app else None},
+            "idle_ms": self.idle_ms,
+            "delta_events": self.delta_events,
+            "observed_increment": self.observed_increment,
+            "delta_by_app": dict(sorted(self.delta_by_app.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "delta_by_target": [
+                {"day": d, "hour": h, "app": a, "count": c}
+                for (d, h, a), c in sorted(self.delta_by_target.items(), key=lambda kv: (-kv[1], kv[0]))
+            ],
+            "recent_bursts": bursts_public,
+            "alert_counts": {"critical": crit, "warning": warn, "total": len(self.alerts)},
+            "recent_alerts": self.alerts[-8:],
+            "delayed_polls": self.delayed_polls,
+            "delayed_increment": self.delayed_increment,
+            "marks": self.marks[-20:],
+            "out_dir": str(self.out_dir),
+        }
+
+    def maybe_write_status(self, force: bool = False) -> None:
+        mono = time.monotonic()
+        if not force and self.last_status_mono is not None and mono - self.last_status_mono < self.status_every_sec:
+            return
+        self.last_status_mono = mono
+        try:
+            write_json_atomic(self.out_dir / "status.json", self.status_payload("running"))
+        except Exception as exc:  # 状态文件写失败不能打断观察
+            print(f"[HANZI-WATCH][WARN] 写 status.json 失败：{exc}", flush=True)
+
+    # ----- 进程 / 可执行文件 -----
+    def _verify_paths(self, mono: float, force: bool = False) -> None:
+        if not self.pids:
+            self.paths = {}
+            return
+        if not force and mono - self._last_path_check_mono < self.hash_every_sec:
+            return
+        self._last_path_check_mono = mono
+        self.paths = {str(pid): process_image_path(pid) for pid in self.pids}
+        if self.exe is not None:
+            expected = os.path.normcase(str(self.exe))
+            for pid in self.pids:
+                actual = self.paths.get(str(pid))
+                if actual is None:
+                    self.emit("process_path_unreadable", pid=pid)
+                elif os.path.normcase(str(Path(actual).resolve())) != expected:
+                    self.alert(
+                        "process_path_mismatch",
+                        "warning",
+                        f"FocusFlow 进程路径与预期不一致：pid={pid} 实际={actual} 预期={self.exe}",
+                        {"pid": pid, "actual": actual, "expected": str(self.exe)},
+                        once_key="process_path:" + str(pid),
+                    )
+
+    def check_exe_hash(self, force: bool = False) -> None:
+        if self.exe is None:
+            return
+        mono = time.monotonic()
+        if not force and self.last_hash_mono is not None and mono - self.last_hash_mono < self.hash_every_sec:
+            return
+        self.last_hash_mono = mono
+        try:
+            digest = file_sha256(self.exe)
+        except OSError as exc:
+            self.alert("exe_hash_unreadable", "warning", f"无法读取 FocusFlow.exe 计算哈希：{exc}", once_key="exe_hash_unreadable")
+            return
+        if self.exe_hash_start is None:
+            self.exe_hash_start = digest
+            self.exe_hash_current = digest
+            self.emit("exe_hash", phase="start", path=str(self.exe), sha256=digest)
+            return
+        self.exe_hash_current = digest
+        if digest != self.exe_hash_start and digest not in self._hash_alerted:
+            self._hash_alerted.add(digest)
+            self.alert(
+                "exe_hash_changed",
+                "critical",
+                f"监测期间 {self.exe.name} 被替换/更新：SHA-256 {self.exe_hash_start[:12]}… → {digest[:12]}…",
+                {"before": self.exe_hash_start, "after": digest},
+            )
+            self.emit("exe_hash", phase="changed", path=str(self.exe), sha256=digest)
+
+    def poll_processes(self, mono: float) -> None:
+        procs = list_processes()
+        self.last_procs = procs
+        if procs is None:
+            if not self._proc_events_initialized:
+                self._proc_events_initialized = True
+                self.emit("process_enum_failed")
+            return
+        self._proc_events_initialized = True
+        pids = sorted(pid for pid, name in procs.items() if name.lower() == self.exe_name)
+        self.process_count += 1
+        prev = self.pids_prev
+        if prev is None:
+            self.pids_prev = pids
+            self.pids = pids
+            self.emit("process", phase="initial", pids=pids)
+            if pids:
+                self.ever_had_process = True
+                self._verify_paths(mono, force=True)
+                self.check_exe_hash(force=True)
+            elif self.exe is not None:
+                self.alert("process_not_found", "critical", f"监测开始时没有找到 {self.exe_name} 进程", {"exe": str(self.exe)})
+            return
+        if pids != prev:
+            old = list(prev)
+            self.pids_prev = pids
+            self.pids = pids
+            if pids and not old:
+                if self.ever_had_process:
+                    self.alert("process_restarted", "critical", f"FocusFlow 进程从无到有：pid {old} → {pids}", {"old_pids": old, "new_pids": pids})
+                else:
+                    self.emit("process", phase="appeared", pids=pids)
+                    self.ever_had_process = True
+                self._verify_paths(mono, force=True)
+                self.check_exe_hash(force=True)
+            elif not pids and old:
+                self.paths = {}
+                self.alert("process_down", "critical", f"监测期间 FocusFlow 进程消失（原 pid {old}）", {"old_pids": old})
+            elif pids and old:
+                self.paths = {}
+                self.alert("process_restarted", "critical", f"FocusFlow 进程号变化：{old} → {pids}（应用可能重启/崩溃后重开）", {"old_pids": old, "new_pids": pids})
+                self._verify_paths(mono, force=True)
+                self.check_exe_hash(force=True)
+        elif pids:
+            self._verify_paths(mono)
+            self.check_exe_hash()
+
+    # ----- 前台 / 输入空闲 -----
+    def update_foreground(self, mono: float) -> None:
+        procs = self.last_procs
+        pid = foreground_pid()
+        if pid and procs is not None:
+            fg = procs.get(pid, f"pid:{pid}")
+        elif pid:
+            fg = f"pid:{pid}"
+        else:
+            fg = "(none)"
+        self.idle_ms = idle_ms()
+        if self.fg_app is None:
+            self.fg_app = fg
+            self.fg_since_mono = mono
+            self.emit("foreground", previous=None, current=fg, initial=True)
+            return
+        if fg != self.fg_app:
+            if self.fg_since_mono is not None:
+                self.fg_durations[self.fg_app] += max(0.0, mono - self.fg_since_mono)
+            prev = self.fg_app
+            self.fg_app = fg
+            self.fg_since_mono = mono
+            self.fg_changes += 1
+            self.foreground_events += 1
+            self.emit("foreground", previous=prev, current=fg)
+
+    # ----- 标记 -----
+    def process_marks(self) -> None:
+        if not self.marks_path.exists():
+            return
+        try:
+            lines = self.marks_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            if not self._marks_error_logged:
+                self._marks_error_logged = True
+                self.emit("mark_read_error", error=str(exc))
+            return
+        if len(lines) < self._marks_seen:  # 文件被截短：从头再读
+            self._marks_seen = 0
+        while self._marks_seen < len(lines):
+            line = lines[self._marks_seen]
+            if not line.strip():
+                self._marks_seen += 1
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                break  # 可能正在写入半行，下一拍再读
+            self._marks_seen += 1
+            if not isinstance(rec, dict) or not isinstance(rec.get("mark"), str):
+                continue
+            ts = rec.get("ts")
+            if not isinstance(ts, (int, float)):
+                ts = time.time()
+            item = {"ts": float(ts), "iso": rec.get("iso") or iso_from_epoch(float(ts)), "mark": rec["mark"]}
+            self.marks.append(item)
+            self.emit("mark", mark=item["mark"], marked_at=item["iso"], marked_epoch=item["ts"])
+            self.maybe_write_status(force=True)
+
+    # ----- 数据库读取与事件处理 -----
+    def _handle_db_error(self, exc: Exception) -> None:
+        mono = time.monotonic()
+        self.db_consecutive_errors += 1
+        self.db_error_count += 1
+        self.db_last_error = f"{type(exc).__name__}: {exc}"
+        if self.db_first_error_epoch is None:
+            self.db_first_error_epoch = time.time()
+        if not self._error_logged_for_outage:
+            self._error_logged_for_outage = True
+            self.emit("db_read_error", error=self.db_last_error, consecutive=self.db_consecutive_errors)
+        if self.db_consecutive_errors >= 3 and not self.db_critical:
+            self.db_critical = True
+            self.alert(
+                "db_read_error",
+                "critical",
+                f"连续 {self.db_consecutive_errors} 次读取汉字统计库失败：{self.db_last_error}",
+                {"consecutive": self.db_consecutive_errors, "first_error_epoch": self.db_first_error_epoch, "error": self.db_last_error},
+            )
+        self.maybe_write_status()
+
+    def _handle_db_success(self, rows: dict[tuple[str, int, str], int], epoch: float, mono: float) -> None:
+        if self.db_consecutive_errors or self.db_critical:
+            down_for = (epoch - self.db_first_error_epoch) if self.db_first_error_epoch else 0.0
+            self.emit("db_recovered", missing_sec=round(down_for, 2), consecutive_errors=self.db_consecutive_errors)
+            self.db_consecutive_errors = 0
+            self.db_first_error_epoch = None
+            self.db_critical = False
+            self._error_logged_for_outage = False
+            self._once.discard("db_read_error")
+
+        if self.baseline_rows is None:
+            self.baseline_rows = rows
+            self.last_rows = rows
+            self.last_read_mono = mono
+            self.last_read_epoch = epoch
+            today = self._now_today()
+            self.baseline_summary = summarize_rows(rows, today)
+            try:
+                integrity = self.db.quick_check()
+            except Exception as exc:  # noqa: BLE001
+                integrity = f"error: {exc}"
+            self.last_integrity_result = integrity
+            self.last_integrity_mono = mono
+            snap = {
+                "captured_at": iso_from_epoch(epoch),
+                "db_path": str(self.db.path),
+                "summary": self.baseline_summary,
+                "integrity": integrity,
+                "rows": [
+                    {"day": d, "hour": h, "app": a, "count": c}
+                    for (d, h, a), c in sorted(rows.items())
+                ],
+            }
+            write_json_atomic(self.out_dir / "baseline.json", snap)
+            self.emit("baseline", **self.baseline_summary, integrity=integrity)
+            self.emit("integrity", phase="start", result=integrity)
+            if integrity != "ok":
+                self.alert("integrity_failed", "critical", f"开始时的完整性与快速检查未通过：{integrity}", {"phase": "start", "result": integrity})
+            self.check_exe_hash(force=True)
+            self.maybe_write_status(force=True)
+            return
+
+        prev_rows = self.last_rows if self.last_rows is not None else {}
+        increases, decreases, removed = diff_rows(prev_rows, rows)
+        since_last = (mono - self.last_read_mono) if self.last_read_mono is not None else self.poll_sec
+        delayed_threshold = max(3.0, self.poll_sec * 3.0)
+        delayed = since_last > delayed_threshold
+        self.last_read_mono = mono
+        self.last_read_epoch = epoch
+        self.last_rows = rows
+
+        if delayed:
+            self.delayed_polls += 1
+            poll_total = sum(x[3] for x in increases)
+            self.delayed_increment += poll_total
+            self.emit("observation_gap", gap_sec=round(since_last, 2), positive_delta=poll_total, delayed_read=True)
+
+        if removed or decreases:
+            removed_total = sum(old_v for _k, old_v in removed) + sum(ov - nv for _k, ov, nv in decreases)
+            self.observed_removed_total += removed_total
+            sample = [{"day": k[0], "hour": k[1], "app": k[2], "old": ov, "new": None} for k, ov in removed[:20]]
+            sample += [{"day": k[0], "hour": k[1], "app": k[2], "old": ov, "new": nv} for k, ov, nv in decreases[:20]]
+            self.emit(
+                "rows_removed_or_decreased",
+                removed_total=removed_total,
+                removed_rows=len(removed),
+                decreased_rows=len(decreases),
+                sample=sample[:20],
+            )
+            self.alert(
+                "row_removed_or_decreased",
+                "critical",
+                f"检测到库中计数减少或行消失：共减少 {removed_total} 字（{len(removed)} 行消失，{len(decreases)} 行变小）。这通常是重置/清理/导入或换库，不是键入。",
+                {"removed_total": removed_total, "removed_rows": len(removed), "decreased_rows": len(decreases), "sample": sample[:20]},
+            )
+
+        for key, old_v, new_v, delta in increases:
+            day, hour, app = key
+            self.delta_events += 1
+            self.observed_increment += delta
+            self.max_single_delta = max(self.max_single_delta, delta)
+            self.delta_by_app[app] += delta
+            self.delta_by_target[key] += delta
+            session_hour = _local_now().strftime("%Y-%m-%d %H")
+            self.delta_by_session_app[f"{session_hour} · {app}"] += delta
+            self.delta_log.append((epoch, key, delta))
+            fg = self.fg_app or "(unknown)"
+            fg_match = fg.lower() == app.lower()
+            idle = self.idle_ms
+            self.emit(
+                "delta",
+                day=day,
+                hour=hour,
+                app=app,
+                old=old_v,
+                new=new_v,
+                delta=delta,
+                foreground=fg,
+                fg_match=fg_match,
+                idle_ms=idle,
+                delayed_read=delayed,
+                poll_gap_sec=round(since_last, 2),
+            )
+            self.bursts.add(epoch, key, delta, fg, fg_match, idle)
+
+            if not delayed:
+                if delta >= self.large_delta:
+                    self.alert(
+                        "large_delta",
+                        "critical",
+                        f"单次观察窗口（约 {since_last:.2f} 秒）内 {app} 增加 {delta} 字，达到阈值 {self.large_delta}；可能是异常误计，请结合当时操作核对。",
+                        {"day": day, "hour": hour, "app": app, "delta": delta, "poll_gap_sec": round(since_last, 2), "foreground": fg, "idle_ms": idle, "threshold": self.large_delta},
+                    )
+                # 采样延迟本身会让「距上次输入」变长：容忍 1.5 秒新鲜窗口 + 本次采样间隔。
+                idle_threshold = max(self.idle_alert_ms, 1500 + int(since_last * 1000) + 500)
+                if idle is not None and idle >= idle_threshold:
+                    self.alert(
+                        "delta_while_idle",
+                        "critical",
+                        f"{app} 新增 {delta} 字时，系统距最后一次键鼠输入已过 {idle} ms（阈值 {idle_threshold} ms）；上屏计数不应在无输入这么久后发生。",
+                        {"day": day, "hour": hour, "app": app, "delta": delta, "idle_ms": idle, "foreground": fg, "threshold": idle_threshold},
+                    )
+                if not fg_match and delta >= 25:
+                    self.alert(
+                        "app_mismatch_large",
+                        "warning",
+                        f"新增 {delta} 字记在 {app} 名下，但当前前台进程是 {fg}（可能刚切过窗口；若持续不符请记录）。",
+                        {"day": day, "hour": hour, "app": app, "delta": delta, "foreground": fg},
+                    )
+            self.rolling.append((epoch, delta))
+            cutoff = epoch - self.burst_window_sec
+            while self.rolling and self.rolling[0][0] < cutoff:
+                self.rolling.popleft()
+            rolling_sum = sum(d for _t, d in self.rolling)
+            if not delayed and rolling_sum >= self.burst_limit and epoch - self._last_rate_alert_ts >= 30.0:
+                self._last_rate_alert_ts = epoch
+                self.alert(
+                    "burst_rate",
+                    "critical",
+                    f"{self.burst_window_sec:.0f} 秒内累计新增达到 {rolling_sum} 字（阈值 {self.burst_limit}）；若非极速连续输入/粘贴，请核查。",
+                    {"window_sec": self.burst_window_sec, "sum": rolling_sum, "threshold": self.burst_limit, "foreground": fg},
+                )
+            if self.should_stop:
+                break
+
+        if increases:
+            self.maybe_write_status(force=True)
+
+    def maybe_integrity(self, mono: float) -> None:
+        if self.last_integrity_mono is not None and mono - self.last_integrity_mono < self.integrity_every_sec:
+            return
+        self.last_integrity_mono = mono
+        try:
+            result = self.db.quick_check()
+        except Exception as exc:  # noqa: BLE001
+            result = f"error: {exc}"
+        self.last_integrity_result = result
+        self.emit("integrity", phase="periodic", result=result)
+        if result != "ok":
+            self.alert("integrity_failed", "critical", f"周期性完整性检查未通过：{result}", {"phase": "periodic", "result": result})
+
+    def observe(self) -> None:
+        mono = time.monotonic()
+        epoch = time.time()
+        if self.exe is not None:
+            self.poll_processes(mono)
+        else:
+            self.last_procs = list_processes()
+            self.check_exe_hash()
+        self.update_foreground(mono)
+        self.process_marks()
+        try:
+            rows = self.db.read_rows()
+        except Exception as exc:  # noqa: BLE001
+            self._handle_db_error(exc)
+            self.maybe_write_status()
+            return
+        self._handle_db_success(rows, epoch, mono)
+        self.maybe_integrity(mono)
+        self.maybe_write_status()
+
+    # ----- 主循环与收尾 -----
+    def run(self) -> int:
+        exit_code = 0
+        try:
+            opts = {
+                "poll_ms": self.args.poll_ms,
+                "duration_min": self.args.duration_min,
+                "stop_file": str(self.stop_file) if self.stop_file else None,
+                "stop_on_alert": self.stop_on_alert,
+                "burst_gap_sec": self.burst_gap_sec,
+                "large_delta": self.large_delta,
+                "burst_window_sec": self.burst_window_sec,
+                "burst_limit": self.burst_limit,
+                "idle_alert_ms": self.idle_alert_ms,
+                "hash_every_sec": self.hash_every_sec,
+                "integrity_every_sec": self.integrity_every_sec,
+                "status_every_sec": self.status_every_sec,
+            }
+            self.emit("start", label=self.label, session=self.out_dir.name, db=str(self.db.path), exe=str(self.exe) if self.exe else None, options=opts)
+            print(f"[HANZI-WATCH] started session={self.out_dir} label={self.label!r} db={self.db.path}", flush=True)
+            # 先记录可执行文件哈希基线，即使此刻进程尚未出现/稍后启动也能核对文件是否被替换。
+            self.check_exe_hash(force=True)
+            self.observe()
+            while not self.should_stop:
+                if self.stop_file is not None and self.stop_file.exists():
+                    self.stop_reason = "stop_file"
+                    break
+                if self.deadline_mono is not None and time.monotonic() >= self.deadline_mono:
+                    self.stop_reason = "duration_reached"
+                    break
+                if self.should_stop:
+                    break
+                # 睡到下一拍；分片睡以便 stop_file / 时长尽快生效
+                target = time.monotonic() + self.poll_sec
+                while True:
+                    now = time.monotonic()
+                    if self.should_stop:
+                        break
+                    if self.stop_file is not None and self.stop_file.exists():
+                        self.stop_reason = "stop_file"
+                        self.should_stop = True
+                        break
+                    if self.deadline_mono is not None and now >= self.deadline_mono:
+                        self.stop_reason = "duration_reached"
+                        self.should_stop = True
+                        break
+                    remain = target - now
+                    if remain <= 0:
+                        break
+                    time.sleep(min(remain, 0.2))
+                if self.should_stop or self.stop_reason is not None:
+                    break
+                self.observe()
+            if self.stop_reason is None:
+                self.stop_reason = "stopped"
+        except KeyboardInterrupt:
+            self.stop_reason = "keyboard_interrupt"
+        except Exception as exc:  # noqa: BLE001
+            self.stop_reason = "internal_error"
+            exit_code = 2
+            try:
+                self.emit("internal_error", error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
+            except Exception:  # noqa: BLE001
+                pass
+            print(f"[HANZI-WATCH][ERROR] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        finally:
+            try:
+                self.finalize(self.stop_reason or "stopped")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[HANZI-WATCH][ERROR] 生成报告失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                exit_code = 3
+                try:
+                    self.events_file.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        return exit_code
+
+    def finalize(self, reason: str) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._finalizing = True
+        self.stop_reason = reason
+        # 收尾前再读一次，接住最后 1 秒内到达的增量（若此前已经拿到基线）
+        if self.baseline_rows is not None and reason not in ("internal_error",):
+            try:
+                self.observe()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[HANZI-WATCH][WARN] 收尾读取失败：{exc}", flush=True)
+        integrity_final = self.last_integrity_result
+        try:
+            integrity_final = self.db.quick_check()
+            self.emit("integrity", phase="final", result=integrity_final)
+            if integrity_final != "ok":
+                self.alert("integrity_failed", "critical", f"结束时的完整性检查未通过：{integrity_final}", {"phase": "final", "result": integrity_final})
+        except Exception as exc:  # noqa: BLE001
+            integrity_final = f"error: {exc}"
+            self.emit("integrity", phase="final", result=integrity_final)
+
+        ended_epoch = time.time()
+        mono_now = time.monotonic()
+        if self.fg_app is not None and self.fg_since_mono is not None:
+            self.fg_durations[self.fg_app] += max(0.0, mono_now - self.fg_since_mono)
+            self.fg_since_mono = mono_now
+        rows_final = self.last_rows if self.last_rows is not None else (self.baseline_rows or {})
+        today = self._now_today()
+        final_summary = summarize_rows(rows_final, today)
+        baseline_total = sum(self.baseline_rows.values()) if self.baseline_rows is not None else None
+        expected_total = None if baseline_total is None else baseline_total + self.observed_increment - self.observed_removed_total
+        accounting_holds = expected_total is not None and expected_total == final_summary["total"]
+        if expected_total is not None and not accounting_holds:
+            self.alert(
+                "accounting_mismatch",
+                "warning",
+                f"观测增量账不平：基线 {baseline_total} + 新增 {self.observed_increment} - 减少 {self.observed_removed_total} = {expected_total}，但库内最终合计为 {final_summary['total']}（可能有未捕获的库替换/写入）。",
+                {"baseline_total": baseline_total, "observed_increment": self.observed_increment, "observed_removed_total": self.observed_removed_total, "expected_total": expected_total, "final_total": final_summary["total"]},
+            )
+
+        # 标记区间：每个标记之后到下一个标记之前累计新增
+        marks_out: list[dict[str, Any]] = []
+        sorted_marks = sorted(self.marks, key=lambda m: m["ts"])
+        for idx, m in enumerate(sorted_marks):
+            end_ts = sorted_marks[idx + 1]["ts"] if idx + 1 < len(sorted_marks) else float("inf")
+            by_app: dict[str, int] = defaultdict(int)
+            total = 0
+            for ts, key, delta in self.delta_log:
+                if m["ts"] <= ts < end_ts:
+                    total += delta
+                    by_app[key[2]] += delta
+            marks_out.append({"ts": m["ts"], "iso": m["iso"], "mark": m["mark"], "increment_before_next_mark": total, "by_app": dict(by_app)})
+
+        by_target = [
+            {"day": d, "hour": h, "app": a, "count": c}
+            for (d, h, a), c in sorted(self.delta_by_target.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        bursts_public = [BurstTracker.public(b) for b in self.bursts.bursts]
+        top_bursts = sorted(bursts_public, key=lambda b: (-b["total"], b["start"]))[:12]
+        fg_top = [
+            {"app": app, "seconds": round(sec, 1)}
+            for app, sec in sorted(self.fg_durations.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        ]
+        crit = [a for a in self.alerts if a["severity"] == "critical"]
+        warn = [a for a in self.alerts if a["severity"] == "warning"]
+        summary = {
+            "session": self.out_dir.name,
+            "label": self.label,
+            "stop_reason": reason,
+            "started_at": self.started_iso,
+            "ended_at": iso_from_epoch(ended_epoch),
+            "duration_sec": round(ended_epoch - self.started_epoch, 1),
+            "db_path": str(self.db.path),
+            "exe_path": str(self.exe) if self.exe else None,
+            "exe_sha256_at_start": self.exe_hash_start,
+            "exe_sha256_current": self.exe_hash_current,
+            "baseline": self.baseline_summary,
+            "final": final_summary,
+            "integrity_final": integrity_final,
+            "observed_increment": self.observed_increment,
+            "max_single_delta": self.max_single_delta,
+            "observed_removed_total": self.observed_removed_total,
+            "net_change": None if baseline_total is None else final_summary["total"] - baseline_total,
+            "accounting_holds": accounting_holds,
+            "delta_events": self.delta_events,
+            "burst_count": len(bursts_public),
+            "burst_total": sum(b["total"] for b in bursts_public),
+            "largest_burst": max((b["total"] for b in bursts_public), default=0),
+            "delta_by_app": dict(sorted(self.delta_by_app.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "delta_by_target": by_target,
+            "top_bursts": top_bursts,
+            "alerts": self.alerts,
+            "critical_count": len(crit),
+            "warning_count": len(warn),
+            "marks": marks_out,
+            "foreground_seconds": fg_top,
+            "foreground_changes": self.fg_changes,
+            "delayed_polls": self.delayed_polls,
+            "delayed_increment": self.delayed_increment,
+            "db_error_count": self.db_error_count,
+            "process_event_count": self.process_count,
+            "process_pids": list(self.pids),
+            "process_paths": dict(self.paths),
+            "options": {
+                "poll_ms": self.args.poll_ms,
+                "duration_min": self.args.duration_min,
+                "stop_on_alert": self.stop_on_alert,
+                "large_delta": self.large_delta,
+                "burst_window_sec": self.burst_window_sec,
+                "burst_limit": self.burst_limit,
+                "idle_alert_ms": self.idle_alert_ms,
+            },
+        }
+        report = render_report(summary)
+        write_json_atomic(self.out_dir / "summary.json", summary)
+        report_tmp = self.out_dir / "report.md.tmp"
+        report_tmp.write_text(report, encoding="utf-8")
+        os.replace(report_tmp, self.out_dir / "report.md")
+        try:
+            self.emit("stop", reason=reason, duration_sec=summary["duration_sec"], observed_increment=self.observed_increment, alerts=len(self.alerts), critical=len(crit), warning=len(warn), accounting_holds=accounting_holds, report=str(self.out_dir / "report.md"))
+        except Exception:  # noqa: BLE001
+            pass
+        write_json_atomic(self.out_dir / "status.json", {**self.status_payload("stopped"), "stop_reason": reason, "stopped_at": summary["ended_at"]})
+        try:
+            self.events_file.close()
+        except Exception:  # noqa: BLE001
+            pass
+        print(
+            f"[HANZI-WATCH] stopped reason={reason} duration={summary['duration_sec']}s observed_increment={self.observed_increment} alerts={len(self.alerts)} (critical={len(crit)}, warning={len(warn)}) report={self.out_dir / 'report.md'}",
+            flush=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Markdown 报告
+# ---------------------------------------------------------------------------
+def _md_escape(text: Any) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def _fmt_duration(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h} 小时 {m} 分 {s} 秒"
+    if m:
+        return f"{m} 分 {s} 秒"
+    return f"{s} 秒"
+
+
+def render_report(s: dict[str, Any]) -> str:
+    L: list[str] = []
+    title = s.get("label") or s.get("session") or "汉字统计观察"
+    L.append(f"# 汉字统计日常监测报告 — {title}")
+    L.append("")
+    L.append(f"- 会话目录：`{s['session']}`")
+    L.append(f"- 时间：{s['started_at']} → {s['ended_at']}（{_fmt_duration(s['duration_sec'])}）")
+    L.append(f"- 停止原因：`{s['stop_reason']}`")
+    L.append(f"- 数据源（只读）：`{s['db_path']}`")
+    if s.get("exe_path"):
+        L.append(f"- 监视程序：`{s['exe_path']}`")
+        L.append(f"- 程序 SHA-256：开始时 `{s.get('exe_sha256_at_start') or '未取到'}`；结束时 `{s.get('exe_sha256_current') or '未取到'}`")
+    L.append("")
+    crit = s.get("critical_count", 0)
+    warn = s.get("warning_count", 0)
+    if crit == 0 and warn == 0:
+        verdict = "**未触发任何告警。**"
+    elif crit == 0:
+        verdict = f"**未触发严重告警；有 {warn} 条提示级告警，见下方明细。**"
+    else:
+        verdict = f"**触发 {crit} 条严重告警、{warn} 条提示级告警，见下方明细；告警是启发式提示，需要结合当时操作判断。**"
+    L.append("## 结论摘要")
+    L.append("")
+    L.append(f"- {verdict}")
+    if s.get("baseline"):
+        b = s["baseline"]
+        f = s["final"]
+        L.append(f"- 观察期间库内新增（逐拍正增量之和）：**{s['observed_increment']} 字**，分布在 {s['delta_events']} 次采样增量、{s['burst_count']} 段连续输入中；最大单次采样增量 {s.get('max_single_delta', 0)} 字。")
+        L.append(f"- 库合计：{b['total']} → {f['total']} 字（净变化 {s['net_change']:+d}）；作为对照，观察期开始时当日（{b['today_day']}）已记录 {b['today']} 字，结束时当日已记录 {f['today']} 字。")
+        L.append(f"- 观察期间检测到计数减少/行消失合计：{s['observed_removed_total']} 字；增减记账{'一致' if s['accounting_holds'] else '不一致'}。")
+        L.append(f"- 结束时库完整性检查：`{s['integrity_final']}`。")
+    else:
+        L.append("- 未能取得初始基线；本报告只包含进程/标记等有限信息。")
+    if s.get("delayed_polls"):
+        L.append(f"- 有 {s['delayed_polls']} 次采样间隔超过预期（监测进程被挂起或数据库短暂不可读），期间累计新增 {s['delayed_increment']} 字不参与大增量/空闲告警判断，单独列出。")
+    L.append("")
+
+    L.append("## 按应用汇总（观察期间新增）")
+    L.append("")
+    if s.get("delta_by_app"):
+        L.append("| 应用 | 新增字数 | 占比 |")
+        L.append("|---|---:|---:|")
+        total = max(1, s["observed_increment"])
+        for app, cnt in s["delta_by_app"].items():
+            L.append(f"| {_md_escape(app)} | {cnt} | {cnt * 100.0 / total:.1f}% |")
+    else:
+        L.append("观察期间没有检测到任何计数增量。")
+    L.append("")
+
+    L.append("## 按库内时段汇总（观察期间新增）")
+    L.append("")
+    if s.get("delta_by_target"):
+        L.append("| 本地日期 | 小时 | 应用 | 新增字数 |")
+        L.append("|---|---:|---|---:|")
+        for t in s["delta_by_target"]:
+            L.append(f"| {t['day']} | {t['hour']:02d} 时 | {_md_escape(t['app'])} | {t['count']} |")
+    else:
+        L.append("无。")
+    L.append("")
+
+    L.append("## 连续输入段（按总字数前 12）")
+    L.append("")
+    if s.get("top_bursts"):
+        L.append("| 开始 | 结束 | 应用 | 库内时段 | 字数 | 采样次数 | 单次最大 | 空闲最大(ms) | 前台匹配/不匹配 | 当时前台进程 |")
+        L.append("|---|---|---|---|---:|---:|---:|---:|---|---|")
+        for b in s["top_bursts"]:
+            fgs = ", ".join(_md_escape(x) for x in b["foregrounds"])
+            L.append(f"| {b['start']} | {b['end']} | {_md_escape(b['app'])} | {b['day']} {b['hour']:02d} 时 | {b['total']} | {b['events']} | {b['max_single_delta']} | {b['max_idle_ms']} | {b['fg_matches']}/{b['fg_mismatch']} | {fgs} |")
+    else:
+        L.append("无。")
+    L.append("")
+
+    L.append("## 告警明细")
+    L.append("")
+    if s.get("alerts"):
+        for a in s["alerts"]:
+            L.append(f"- **[{a['severity']}] {a['kind']}** · {a['iso']} · {a['message']}")
+            if a.get("details"):
+                L.append(f"  - 细节：`{json.dumps(a['details'], ensure_ascii=False)}`")
+    else:
+        L.append("无。")
+    L.append("")
+
+    L.append("## 场景标记时间线")
+    L.append("")
+    if s.get("marks"):
+        L.append("| 标记时间 | 场景 | 该标记后到下一标记前新增 | 应用分布 |")
+        L.append("|---|---|---:|---|")
+        for m in s["marks"]:
+            dist = ", ".join(f"{_md_escape(a)} {c}" for a, c in m.get("by_app", {}).items()) or "—"
+            L.append(f"| {m['iso']} | {_md_escape(m['mark'])} | {m.get('increment_before_next_mark', 0)} | {dist} |")
+        L.append("")
+        L.append("> 标记用于把您的实际操作与观察到的增量对齐；“之后新增”按观察器看到行变化的时刻统计，与按键时刻可能相差最多一个轮询间隔。")
+    else:
+        L.append("本次没有场景标记。")
+    L.append("")
+
+    L.append("## 当时前台应用停留时长（进程名，前 8）")
+    L.append("")
+    if s.get("foreground_seconds"):
+        L.append("| 前台进程 | 秒 |")
+        L.append("|---|---:|")
+        for f in s["foreground_seconds"]:
+            L.append(f"| {_md_escape(f['app'])} | {f['seconds']} |")
+        L.append("")
+        L.append(f"前台进程切换次数：{s.get('foreground_changes', 0)}。")
+    else:
+        L.append("无。")
+    L.append("")
+
+    L.append("## 观察方法与边界")
+    L.append("")
+    L.append("- 只读观察 `focusflow_hanzi.db` 的行级计数变化（每行 = 本地日期 × 小时 × 应用进程名），不修改库文件；数据库以只读 URI + `query_only` 打开。")
+    L.append("- 只记录进程名与系统空闲时长，不读取窗口标题、屏幕内容、按键序列、剪贴板或输入法原文。")
+    L.append("- “单次大增量”“空闲时新增”“短时高速累计”“计数减少/行消失”“进程消失/重启”“可执行文件哈希变化”“完整性检查失败”是**疑似异常**，不是最终结论；请结合场景标记、是否刚执行清理/重置/导入/升级、是否锁屏或休眠等上下文判断。")
+    L.append("- 本观察器不合成任何键盘/鼠标输入。它只被动接收真实使用产生的计数；标记由观察者或用户在操作前用 `--mark` 写入。")
+    L.append("- 库只有小时级聚合，且每次上屏立即提交；观察器轮询间隔内发生的真实输入会被聚合为一次或多次增量，无法从库反推具体内容或按键。")
+    L.append("")
+    return "\n".join(L) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI 动作
+# ---------------------------------------------------------------------------
+def resolve_db_path(args: argparse.Namespace) -> Path:
+    if args.db:
+        return Path(args.db).expanduser()
+    env_db = os.environ.get("FOCUSFLOW_HANZI_DB")
+    if env_db:
+        return Path(env_db).expanduser()
+    cfg_candidates: list[Path] = []
+    if getattr(args, "config", None):
+        cfg_candidates.append(Path(args.config))
+    env_cfg = os.environ.get("FOCUSFLOW_CONFIG")
+    if env_cfg:
+        cfg_candidates.append(Path(env_cfg))
+    cfg_candidates += [SCRIPT_REPO / "config.ini"]
+    import configparser
+
+    for cfg_path in cfg_candidates:
+        if not cfg_path.is_file():
+            continue
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read(cfg_path, encoding="utf-8-sig")
+            data_home = parser.get("paths", "data_home", fallback="").strip()
+        except Exception:  # noqa: BLE001
+            continue
+        if data_home:
+            candidate = Path(data_home) / "data" / DB_FILE
+            if candidate.is_file():
+                return candidate
+    return SCRIPT_REPO / "data" / DB_FILE
+
+
+def cmd_mark(text: str, session_dir: str) -> int:
+    out = Path(session_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    rec = {"ts": time.time(), "iso": iso_now(), "mark": text}
+    with open(out / "marks.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    print(f"[HANZI-WATCH] mark recorded at {rec['iso']}: {text}")
+    return 0
+
+
+def cmd_once(args: argparse.Namespace) -> int:
+    db_path = resolve_db_path(args)
+    db = DBReader(db_path)
+    exe = Path(args.exe).expanduser() if args.exe else None
+    procs = list_processes()
+    pids: list[int] = []
+    paths: dict[str, str | None] = {}
+    exe_hash = None
+    if exe is not None and exe.is_file():
+        try:
+            exe_hash = file_sha256(exe)
+        except OSError:
+            exe_hash = None
+    if procs is not None:
+        target = (exe.name if exe else "FocusFlow.exe").lower()
+        pids = sorted(pid for pid, name in procs.items() if name.lower() == target)
+        paths = {str(pid): process_image_path(pid) for pid in pids}
+        fg_pid = foreground_pid()
+        fg = procs.get(fg_pid, f"pid:{fg_pid}") if fg_pid else "(none)"
+    else:
+        fg = "(process-enum-failed)"
+    try:
+        rows = db.read_rows()
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}", "db": str(db_path)}, ensure_ascii=False))
+        return 1
+    try:
+        integrity = db.quick_check()
+    except Exception as exc:  # noqa: BLE001
+        integrity = f"error: {type(exc).__name__}: {exc}"
+    today = _local_now().strftime("%Y-%m-%d")
+    out = {
+        "ok": True,
+        "checked_at": iso_now(),
+        "db": {"path": str(db_path), "read_only": True, "integrity": integrity, **summarize_rows(rows, today)},
+        "process": {"watched_exe": str(exe) if exe else None, "pids": pids, "paths": paths, "exe_sha256": exe_hash},
+        "foreground_app": fg,
+        "idle_ms": idle_ms(),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if (not exe or pids) else 2
+
+
+def cmd_self_test() -> int:
+    checks = 0
+
+    def ok(name: str, cond: bool, detail: Any = "") -> None:
+        nonlocal checks
+        if not cond:
+            raise AssertionError(f"self-test failed: {name} {detail}")
+        checks += 1
+        print(f"  ok {checks:02d} {name}")
+
+    print("[self-test] pure logic")
+    old = {("2026-12-20", 1, "a.exe"): 10, ("2026-12-19", 23, "b.exe"): 5}
+    new = {("2026-12-20", 1, "a.exe"): 13, ("2026-12-19", 23, "b.exe"): 2, ("2026-12-20", 2, "c.exe"): 4}
+    inc, dec, rem = diff_rows(old, new)
+    ok("diff increases sorted", [(k, d) for k, _o, _n, d in inc] == [(("2026-12-20", 1, "a.exe"), 3), (("2026-12-20", 2, "c.exe"), 4)], inc)
+    ok("diff decreases", dec == [(("2026-12-19", 23, "b.exe"), 5, 2)], dec)
+    ok("diff removals none", rem == [], rem)
+    inc2, dec2, rem2 = diff_rows(new, old)
+    ok("reverse diff: increases/decreases/removal separated", [(k[2], d) for k, _o, _n, d in inc2] == [("b.exe", 3)] and dec2 == [(("2026-12-20", 1, "a.exe"), 13, 10)] and rem2 == [(("2026-12-20", 2, "c.exe"), 4)], (inc2, dec2, rem2))
+    summ = summarize_rows(new, "2026-12-20")
+    ok("summary totals", summ["rows"] == 3 and summ["total"] == 19 and summ["today"] == 17 and summ["by_app"]["c.exe"] == 4, summ)
+    bt = BurstTracker(gap_sec=3.0)
+    bt.add(100.0, ("2026-12-20", 1, "a.exe"), 2, "a.exe", True, 100)
+    bt.add(101.0, ("2026-12-20", 1, "a.exe"), 3, "a.exe", True, 200)
+    bt.add(103.0, ("2026-12-20", 1, "a.exe"), 4, "b.exe", False, 50)
+    ok("burst merges within gap", len(bt.bursts) == 1 and bt.bursts[0]["total"] == 9 and bt.bursts[0]["fg_mismatch"] == 1, bt.bursts)
+
+    print("[self-test] sqlite fixture + live loop")
+    with tempfile.TemporaryDirectory(prefix="ff_hanzi_watch_selftest_") as td:
+        td_path = Path(td)
+        db_file = td_path / DB_FILE
+        conn = sqlite3.connect(db_file)
+        conn.execute("CREATE TABLE hanzi_counts (day TEXT NOT NULL, hour INTEGER NOT NULL, app TEXT NOT NULL, count INTEGER NOT NULL CHECK (count > 0), PRIMARY KEY (day, hour, app)) WITHOUT ROWID")
+        day = _local_now().strftime("%Y-%m-%d")
+        conn.execute("INSERT INTO hanzi_counts VALUES (?,?,?,?)", (day, 1, "selftest.exe", 10))
+        conn.execute("INSERT INTO hanzi_counts VALUES (?,?,?,?)", (day, 1, "other.exe", 5))
+        conn.commit()
+        conn.close()
+        reader = DBReader(db_file)
+        rows = reader.read_rows()
+        ok("read-only reader reads fixture", rows[(day, 1, "selftest.exe")] == 10 and sum(rows.values()) == 15)
+        ok("quick_check ok", reader.quick_check() == "ok", reader.quick_check())
+        # 只读连接不得能写
+        readonly_blocked = False
+        try:
+            c = reader._connect()
+            try:
+                c.execute("INSERT INTO hanzi_counts VALUES (?,?,?,?)", (day, 2, "evil.exe", 1))
+                c.commit()
+            finally:
+                c.close()
+        except sqlite3.OperationalError:
+            readonly_blocked = True
+        ok("reader connection rejects writes", readonly_blocked)
+
+        out_dir = td_path / "session"
+        ns = argparse.Namespace(
+            poll_ms=80,
+            duration_min=0.035,
+            stop_file=str(td_path / "stop.flag"),
+            stop_on_alert=False,
+            burst_gap_sec=0.5,
+            large_delta=80,
+            burst_window_sec=10.0,
+            burst_limit=100000,
+            idle_alert_ms=10**12,
+            hash_every_sec=5.0,
+            integrity_every_sec=5.0,
+            status_every_sec=0.1,
+            label="self-test",
+        )
+        mon = Monitor(ns, reader, out_dir, exe=None)
+
+        def writer() -> None:
+            time.sleep(0.25)
+            c = sqlite3.connect(db_file, timeout=5.0)
+            c.execute("UPDATE hanzi_counts SET count = count + 3 WHERE app = 'selftest.exe'")
+            c.commit()
+            time.sleep(0.25)
+            c.execute("UPDATE hanzi_counts SET count = count + 90 WHERE app = 'other.exe'")
+            c.commit()
+            time.sleep(0.25)
+            c.execute("DELETE FROM hanzi_counts WHERE app = 'other.exe'")
+            c.commit()
+            time.sleep(0.25)
+            c.execute("INSERT INTO hanzi_counts VALUES (?,?,?,?)", (day, 2, "new.exe", 4))
+            c.commit()
+            c.close()
+            mark = {"ts": time.time(), "iso": iso_now(), "mark": "self-test 唯一标记"}
+            with open(out_dir / "marks.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(mark, ensure_ascii=False) + "\n")
+
+        th = threading.Thread(target=writer, daemon=True)
+        th.start()
+        rc = mon.run()
+        th.join(timeout=2.0)
+        ok("loop exits cleanly", rc == 0 and mon.stop_reason == "duration_reached", (rc, mon.stop_reason))
+        summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+        kinds = [a["kind"] for a in summary["alerts"]]
+        ok("increments observed", summary["observed_increment"] == 97, summary["observed_increment"])
+        ok("large delta alert", "large_delta" in kinds, kinds)
+        ok("removal alert", "row_removed_or_decreased" in kinds, kinds)
+        ok("accounting holds", summary["accounting_holds"] is True and summary["net_change"] == 2 and summary["observed_removed_total"] == 95, (summary["accounting_holds"], summary["net_change"], summary["observed_removed_total"]))
+        ok("mark captured with interval increment", len(summary["marks"]) == 1 and summary["marks"][0]["mark"] == "self-test 唯一标记" and summary["marks"][0]["increment_before_next_mark"] >= 0, summary["marks"])
+        ok("report generated", (out_dir / "report.md").is_file() and "汉字统计日常监测报告" in (out_dir / "report.md").read_text(encoding="utf-8"))
+        ok("events contain delta/burst? delta lines", sum(1 for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if '"kind":"delta"' in line) >= 3)
+        ok("status stopped", json.loads((out_dir / "status.json").read_text(encoding="utf-8"))["state"] == "stopped")
+        ok("baseline snapshot written", json.loads((out_dir / "baseline.json").read_text(encoding="utf-8"))["summary"]["total"] == 15)
+    print(f"SELF_TEST_OK {checks} checks")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="FocusFlow 汉字统计只读日常观察器")
+    p.add_argument("--db", help="focusflow_hanzi.db 路径（默认 FOCUSFLOW_HANZI_DB、配置文件 data_home 或仓库 data/）")
+    p.add_argument("--config", help="用于解析 [paths] data_home 的 config.ini 路径")
+    p.add_argument("--exe", help="被监视的 FocusFlow.exe 路径（用于进程/哈希核对）")
+    p.add_argument("--label", default="", help="本次观察的标签，写进报告")
+    p.add_argument("--out-dir", help="会话输出目录（默认 logs/hanzi-watch/<时间戳>）")
+    p.add_argument("--duration-min", type=float, default=480.0, help="最长观察分钟数，0=不限（默认 480）")
+    p.add_argument("--poll-ms", type=int, default=DEFAULT_POLL_MS, help="轮询间隔毫秒（默认 1000，最小 50）")
+    p.add_argument("--stop-file", help="该文件出现后优雅停止并出报告")
+    p.add_argument("--stop-on-alert", action="store_true", help="出现严重（critical）告警时提前结束并出报告（用于自动叫醒）")
+    p.add_argument("--large-delta", type=int, default=DEFAULT_LARGE_DELTA, help=f"单次采样新增字数告警阈值（默认 {DEFAULT_LARGE_DELTA}）")
+    p.add_argument("--burst-window-sec", type=float, default=DEFAULT_BURST_WINDOW_SEC, help="短时高速累计窗口秒（默认 10）")
+    p.add_argument("--burst-limit", type=int, default=DEFAULT_BURST_LIMIT, help="窗口内累计新增告警阈值（默认 180）")
+    p.add_argument("--idle-alert-ms", type=int, default=DEFAULT_IDLE_ALERT_MS, help="新增发生时系统空闲超过该毫秒数告警（默认 3500）")
+    p.add_argument("--burst-gap-sec", type=float, default=DEFAULT_BURST_GAP_SEC, help="连续输入段合并间隔秒（默认 3）")
+    p.add_argument("--hash-every-sec", type=float, default=DEFAULT_HASH_EVERY_SEC, help="可执行文件哈希复核间隔（默认 30）")
+    p.add_argument("--integrity-every-sec", type=float, default=DEFAULT_INTEGRITY_EVERY_SEC, help="quick_check 周期（默认 300）")
+    p.add_argument("--status-every-sec", type=float, default=DEFAULT_STATUS_EVERY_SEC, help="status.json 刷新间隔（默认 2）")
+    p.add_argument("--once", action="store_true", help="只读取一次快照并打印 JSON，不落盘、不持续监测")
+    p.add_argument("--mark", metavar="TEXT", help="向已有会话追加一条场景标记（配合 --session-dir）")
+    p.add_argument("--session-dir", help="--mark 的会话输出目录")
+    p.add_argument("--self-test", action="store_true", help="用临时夹具自检，不接触生产数据库、不持续监测")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.poll_ms < 50:
+        parser.error("--poll-ms 最小为 50")
+    if args.self_test:
+        try:
+            return cmd_self_test()
+        except AssertionError as exc:
+            print(f"SELF_TEST_FAILED {exc}", file=sys.stderr)
+            return 1
+    if args.mark is not None:
+        if not args.session_dir:
+            parser.error("--mark 需要同时给出 --session-dir")
+        return cmd_mark(args.mark, args.session_dir)
+    if args.once:
+        return cmd_once(args)
+    db_path = resolve_db_path(args)
+    exe = Path(args.exe).expanduser() if args.exe else None
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+    else:
+        out_dir = SCRIPT_REPO / "logs" / "hanzi-watch" / _local_now().strftime("%Y%m%d-%H%M%S")
+    if out_dir.exists() and (out_dir / "events.jsonl").exists():
+        print(f"[HANZI-WATCH][ERROR] 输出目录已经有一次会话：{out_dir}；请换一个空目录或 --out-dir", file=sys.stderr)
+        return 2
+    monitor = Monitor(args, DBReader(db_path), out_dir, exe)
+    return monitor.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
