@@ -3,17 +3,21 @@
 //! 两档：内置页清单（每页一行）与某一页的视图（`ui_model::View` 的渲染）。
 use crate::ui::theme::with_alpha;
 use crate::ui::widgets::{
-    chart_label_at, chart_label_index, chart_label_rect, line_grid_y, line_point_x, line_point_y,
-    line_tick_value, plot_width, plugin_bar_plot, rect, thousands,
+    chart_label_at, chart_label_index, chart_label_rect, heat_level_alpha, heatmap_cell_at,
+    heatmap_cell_rect, heatmap_geom, line_grid_y, line_point_x, line_point_y, line_tick_value,
+    plot_width, plugin_bar_plot, rect, stat_card_rects, thousands, PV_HEAT_PAD_X, PV_HEAT_SWATCH,
+    PV_HEAT_SWATCH_GAP, PV_HEAT_WEEKDAY_W,
 };
 use crate::{
     builtin_page_actions, builtin_page_rect, cleanup_prompt_geometry, clip_text_lines,
     content_card, content_top, draw_vscroll, empty_select_note, modal_content_cap, modal_field_box,
     modal_geom, note_tooltip, plugin_chart_plan, plugin_content_clip, plugin_scroll_visible,
     plugin_view_ops, plugin_view_title_rect, pv_field_value_rect_w, pv_table_row_rect,
-    select_menu_geom, select_value_rect_w, widgets_ops, ModalRef, POp, PvSelect, ViewState, P,
-    PV_TABLE_HEAD_H, PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
+    select_label, select_menu_geom, select_value_rect_w, widgets_ops, ModalRef, POp, PvSelect,
+    ViewState, P, PV_TABLE_HEAD_H, PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL,
+    V_PLUGINS,
 };
+use focusflow_core::ui_model::{HeatGrid, StatCard};
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -337,8 +341,8 @@ pub(crate) fn draw_plugin_ops(
                 label,
                 value,
                 field,
+                options,
                 label_w,
-                ..
             } => {
                 p.text(
                     &p.clip(label, &p.fmt.caption, (*label_w - 6.0).max(20.0)),
@@ -353,8 +357,11 @@ pub(crate) fn draw_plugin_ops(
                 let border = if editable { &p.br.accent } else { &p.br.border };
                 p.round(vb, R_CONTROL, &p.br.card, Some(border));
                 let value_w = vb.right - vb.left - if editable { 28.0 } else { 16.0 };
+                // 值框画选项的标签而不是原始 value：value 是 ASCII 键（today/all），
+                // 直接画出来就是这个页签此前被吐槽的「怎么是英文」。
+                let shown = select_label(value, options);
                 p.text(
-                    &p.clip(value, &p.fmt.caption, value_w),
+                    &p.clip(shown, &p.fmt.caption, value_w),
                     rect(vb.left + 8.0, vb.top + 3.0, value_w, 18.0),
                     &p.fmt.caption,
                     &p.br.fg,
@@ -457,6 +464,8 @@ pub(crate) fn draw_plugin_ops(
                 labels,
                 points,
             } => draw_plugin_chart(p, *r, kind, labels, points),
+            POp::StatCards { rect: r, cards } => draw_stat_cards(p, *r, cards),
+            POp::Heatmap { rect: r, grid } => draw_heatmap(p, *r, grid, vs, tip),
         }
     }
 }
@@ -512,8 +521,15 @@ pub(crate) fn draw_plugin_modal(
         );
         let vb = modal_field_box(*row);
         p.round(vb, R_CONTROL, &p.br.card, Some(&p.br.border));
+        // 弹窗里的下拉字段与正文值框同一口径：显示 options 里的中文标签，
+        // 不把分类 id / 周期键这类内部值直接念给用户。
+        let shown = if f.kind == "select" {
+            select_label(&f.value, &f.options)
+        } else {
+            f.value.as_str()
+        };
         p.text(
-            &p.clip(&f.value, &p.fmt.caption, vb.right - vb.left - 28.0),
+            &p.clip(shown, &p.fmt.caption, vb.right - vb.left - 28.0),
             rect(vb.left + 8.0, vb.top + 3.0, vb.right - vb.left - 28.0, 18.0),
             &p.fmt.caption,
             &p.br.fg,
@@ -699,6 +715,192 @@ pub(crate) fn draw_plugin_chart(
             &p.br.muted,
         );
     }
+}
+
+/// 画一排汇总读数卡（`Widget::StatCards`）：标题 / 大号主读数 + 小号单位 / 副说明。
+///
+/// 每格的矩形来自 `stat_card_rects`（与布局、内容高度同一份）。这里的字全是动态拼的，
+/// 而 `p.text` 不会自己省略：标题、读数、单位、副说明与口径说明一律先 `p.clip` 再画。
+pub(crate) fn draw_stat_cards(p: &P<'_>, r: D2D_RECT_F, cards: &[StatCard]) {
+    for (card, tile) in cards.iter().zip(stat_card_rects(r, cards.len())) {
+        p.card(tile, R_CARD);
+        let inner_l = tile.left + 12.0;
+        let inner_w = (tile.right - tile.left - 24.0).max(1.0);
+        p.text(
+            &p.clip(&card.label, &p.fmt.caption, inner_w),
+            rect(inner_l, tile.top + 10.0, inner_w, 16.0),
+            &p.fmt.caption,
+            &p.br.muted,
+        );
+        let unit = card.unit.trim();
+        let unit_w = if unit.is_empty() {
+            0.0
+        } else {
+            p.measure(unit, &p.fmt.caption)
+                .unwrap_or(unit.chars().count() as f32 * 13.0)
+        };
+        let value_budget = (inner_w - if unit.is_empty() { 0.0 } else { unit_w + 4.0 }).max(1.0);
+        let shown = p.clip(&card.value, &p.fmt.value, value_budget);
+        p.text(
+            &shown,
+            rect(inner_l, tile.top + 25.0, value_budget, 32.0),
+            &p.fmt.value,
+            &p.br.fg,
+        );
+        if !unit.is_empty() {
+            // 单位跟着数字实测宽度往右贴（像仪表盘那样 552 字），数字被夹短时用夹后的预算，
+            // 免得单位叠在被截断的数字上。
+            let value_w = p.measure(&card.value, &p.fmt.value).unwrap_or(0.0);
+            let ux = inner_l + value_w.min(value_budget) + 4.0;
+            let uw = (tile.right - 12.0 - ux).max(1.0);
+            p.text(
+                &p.clip(unit, &p.fmt.caption, uw),
+                rect(ux, tile.top + 39.0, uw, 18.0),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+        if !card.sub.is_empty() {
+            let sub = p.clip(&card.sub, &p.fmt.caption, inner_w);
+            p.text(
+                &sub,
+                rect(inner_l, tile.top + 60.0, inner_w, 16.0),
+                &p.fmt.caption,
+                &p.br.muted,
+            );
+        }
+    }
+}
+
+/// 画日历热力图（`Widget::Heatmap`）：标题与口径、月份刻度、星期文字、五档色块、图例与摘要。
+///
+/// 格子几何来自 `heatmap_geom` / `heatmap_cell_rect`，悬停命中来自 `heatmap_cell_at`，
+/// 两处读同一份矩形。指针压在某一格上时先描一圈边（不用等悬停延时），停稳后由 `note_tooltip`
+/// 把「日期 + 字数」交给整屏统一的浮层画出来。
+pub(crate) fn draw_heatmap(
+    p: &P<'_>,
+    r: D2D_RECT_F,
+    grid: &HeatGrid,
+    vs: ViewState,
+    tip: &mut Option<(String, D2D_RECT_F)>,
+) {
+    p.card(r, R_CARD);
+    let inner_l = r.left + PV_HEAT_PAD_X;
+    let inner_r = r.right - PV_HEAT_PAD_X;
+    let inner_w = (inner_r - inner_l).max(1.0);
+    p.text(
+        "日历热力图",
+        rect(inner_l, r.top + 14.0, 200.0, 24.0),
+        &p.fmt.body,
+        &p.br.fg,
+    );
+    // 右上角那句口径说明：右对齐，预算按标题至少占 96px 扣，窄窗里先夹说明不夹标题。
+    let note_w = (inner_w - 100.0).max(1.0);
+    let note = p.clip(&grid.note, &p.fmt.caption, note_w);
+    p.text(
+        &note,
+        rect(inner_r - note_w, r.top + 16.0, note_w, 18.0),
+        &p.fmt.caption_right,
+        &p.br.muted,
+    );
+
+    let cols = grid.columns.len();
+    let g = heatmap_geom(r, cols);
+    // 月份刻度：画在该月跨的列的正中间（首尾两个月只有半个月，也按自己那几列居中）。
+    for m in &grid.months {
+        if cols == 0 {
+            break;
+        }
+        let last = m.last_col.min(cols - 1);
+        let first = m.first_col.min(last);
+        let span_l = heatmap_cell_rect(&g, first, 0).left;
+        let span_r = heatmap_cell_rect(&g, last, 0).right;
+        let tw = 56.0_f32.min((g.grid.right - g.grid.left).max(1.0));
+        let left = ((span_l + span_r) / 2.0 - tw / 2.0)
+            .clamp(g.grid.left, (g.grid.right - tw).max(g.grid.left));
+        p.text(
+            &p.clip(&m.label, &p.fmt.caption, tw),
+            rect(left, g.grid.top - 20.0, tw, 16.0),
+            &p.fmt.caption_center,
+            &p.br.muted,
+        );
+    }
+    // 星期文字：只标一 / 三 / 五 / 日，四行，左侧右对齐贴着格子。
+    for (row, text) in [(0usize, "一"), (2, "三"), (4, "五"), (6, "日")] {
+        let top = g.grid.top + row as f32 * g.step + g.cell / 2.0 - 8.0;
+        p.text(
+            text,
+            rect(inner_l, top, PV_HEAT_WEEKDAY_W - 6.0, 16.0),
+            &p.fmt.caption_right,
+            &p.br.muted,
+        );
+    }
+    // 格子：0 = 无记录，用网格底色；1..=4 用主色按档叠 alpha。未来日期是 None，留白不画。
+    for (col, week) in grid.columns.iter().enumerate() {
+        for (row, cell) in week.iter().enumerate() {
+            let Some(cell) = cell else { continue };
+            let cr = heatmap_cell_rect(&g, col, row);
+            if cell.level == 0 {
+                p.round(cr, R_MICRO, &p.br.grid, None);
+            } else if let Some(b) = p.brush(with_alpha(p.pal.accent, heat_level_alpha(cell.level)))
+            {
+                p.round(cr, R_MICRO, &b, None);
+            }
+        }
+    }
+    // 悬停：描边立刻给（不用等悬停延时），读数走整屏的 tooltip（停稳后才出）。
+    if let Some((col, row)) = heatmap_cell_at(&g, cols, vs.ptr.0, vs.ptr.1) {
+        if let Some(cell) = grid
+            .columns
+            .get(col)
+            .and_then(|w| w.get(row))
+            .and_then(|c| c.as_ref())
+        {
+            let cr = heatmap_cell_rect(&g, col, row);
+            p.outline(cr, R_MICRO, &p.br.fg, 1.0);
+            if !cell.tip.is_empty() {
+                note_tooltip(tip, vs, cr, &cell.tip, true);
+            }
+        }
+    }
+    // 图例：少 + 五档色块 + 多；右边是近 12 个月的合计摘要。
+    let legend_y = r.bottom - 30.0;
+    let mut lx = inner_l;
+    p.text(
+        "少",
+        rect(lx, legend_y - 2.0, 16.0, 16.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    lx += 20.0;
+    for level in 0..=4u8 {
+        let sw = rect(lx, legend_y, PV_HEAT_SWATCH, PV_HEAT_SWATCH);
+        if level == 0 {
+            p.round(sw, R_MICRO, &p.br.grid, None);
+        } else if let Some(b) = p.brush(with_alpha(p.pal.accent, heat_level_alpha(level))) {
+            p.round(sw, R_MICRO, &b, None);
+        }
+        lx += PV_HEAT_SWATCH + PV_HEAT_SWATCH_GAP;
+    }
+    p.text(
+        "多",
+        rect(lx + 2.0, legend_y - 2.0, 20.0, 16.0),
+        &p.fmt.caption,
+        &p.br.muted,
+    );
+    let summary_budget = (inner_w - (lx + 26.0 - inner_l) - 12.0).max(1.0);
+    let summary = p.clip(&grid.summary, &p.fmt.caption, summary_budget);
+    p.text(
+        &summary,
+        rect(
+            inner_r - summary_budget,
+            legend_y - 2.0,
+            summary_budget,
+            16.0,
+        ),
+        &p.fmt.caption_right,
+        &p.br.muted,
+    );
 }
 
 /// 「清理 30 天前」确认框：遮罩 + 一张小卡 + 两颗按钮（取消在左，是默认结局）。

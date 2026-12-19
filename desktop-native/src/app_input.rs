@@ -103,7 +103,15 @@ impl App {
                     }
                     let clip = plugin_content_clip(card);
                     let targets = self.pv_targets_update(w, h)?;
-                    return pv_target_on(targets, clip, x, y).map(|_| Ctl::Pv);
+                    if pv_target_on(targets, clip, x, y).is_some() {
+                        return Some(Ctl::Pv);
+                    }
+                    // 热力图的日格不可点，但要有悬停读数：给它一个自己的 Ctl，
+                    // 计时器才会把 tooltip_ready 打开（光标在 WM_SETCURSOR 里保持箭头）。
+                    if hit(clip, x, y) && self.pv_hot.iter().any(|r| hit(*r, x, y)) {
+                        return Some(Ctl::PvTip);
+                    }
+                    return None;
                 }
                 if self.view == V_HANZI {
                     return None;
@@ -200,6 +208,7 @@ impl App {
             let Some(view) = view else {
                 self.pv_targets.clear();
                 self.pv_targets_key = None;
+                self.pv_hot.clear();
                 return None;
             };
             let card = content_card(w, h, content_top(V_PLUGINS));
@@ -211,6 +220,7 @@ impl App {
             );
             let ops = plugin_view_ops(&view, area, self.pv_scroll as f32, &self.plugin_sel);
             self.pv_targets = pv_targets_of(&ops);
+            self.pv_hot = pv_hot_rects(&ops);
             self.pv_targets_key = Some(key);
         }
         Some(&self.pv_targets)

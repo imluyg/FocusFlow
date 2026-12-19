@@ -1,29 +1,32 @@
-//! 内置页「汉字统计」：读取 `data/focusflow_hanzi.db`，出周期字数、趋势、时段与应用排行。
+//! 内置页「汉字统计」：读取 data/focusflow_hanzi.db，出今日/累计/日均/连续/最高单日读数、
+//! 近 12 个月日历热力图，以及所选周期内的字数、时段与应用排行。
 //!
-//! 页面只读、只拼 `PluginView`；采集线程在 `crate::hanzi`。页面不自己建库/起线程：
-//! `new()` 无副作用（构造时还没有 app_dir 夹具的单测也能用），真正查询时才按当前数据目录
+//! 页面只读、只拼 PluginView；采集线程在 crate::hanzi。页面不自己建库/起线程：
+//! new() 无副作用（构造时还没有 app_dir 夹具的单测也能用），真正查询时才按当前数据目录
 //! 现算路径（测试可注入路径）。采集未生效/暂停时如实写状态，不拿 0 字冒充结果。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use chrono::{Duration, Local, NaiveDate};
+use chrono::{Datelike, Duration, Local, NaiveDate};
 
 use super::Panel;
 use crate::hanzi::store::{self, PeriodStats};
 use crate::hanzi::{capture_status, CaptureStatus};
-use crate::ui_model::{PluginView, Widget};
+use crate::ui_model::{HeatCell, HeatGrid, HeatMonth, PluginView, StatCard, Widget};
 
 /// 内置页 id。
 pub const PANEL_ID: &str = "hanzi";
 /// 标题条上的名字。
 pub const PANEL_TITLE: &str = "汉字统计";
-/// 应用排行最多取前几名（`query_period` 的 app_limit）。
+/// 应用排行最多取前几名（query_period 的 app_limit）。
 const APP_LIMIT: usize = 12;
-/// 图表最多几个点（与 `ui_model::MAX_CHART_POINTS` 同一把尺子，超出保留最近那段）。
-const CHART_POINT_LIMIT: usize = 90;
+/// 热力图的周列数：53 列 = 本周往前推 52 周，约合近 12 个月（GitHub 贡献图同款口径）。
+const HEAT_WEEKS: usize = 53;
+/// 悬停读数里的星期名：下标 0 = 周一 … 6 = 周日（与热力图的行顺序一致）。
+const WEEKDAY_CN: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
-/// 页面周期药丸（用 Select 选择；值是稳定的 ASCII 键，库里/配置里不落中文）。
+/// 页面周期（用 Select 选择；值是稳定的 ASCII 键，库里/配置里不落中文）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Period {
     #[default]
@@ -69,7 +72,7 @@ impl Period {
             .collect()
     }
 
-    /// 周期的第一天；`All` 无固定起点（`None`）。
+    /// 周期的第一天；All 无固定起点（None）。
     fn start_day(self, today: NaiveDate) -> Option<NaiveDate> {
         match self {
             Period::Today => Some(today),
@@ -83,7 +86,7 @@ impl Period {
 /// 汉字统计页状态。
 pub struct HanziPanel {
     period: Period,
-    /// 测试注入用库路径；`None` 时每次按当前数据目录现算。
+    /// 测试注入用库路径；None 时每次按当前数据目录现算。
     db_path: Option<PathBuf>,
 }
 
@@ -155,35 +158,38 @@ impl Panel for HanziPanel {
                 "汉字采集未生效：{why}。这段时间不会计数，下面的历史数字仍可读。"
             )));
         }
-        widgets.push(Widget::Select {
-            field: "period".to_string(),
-            label: "统计周期".to_string(),
-            value: period.key().to_string(),
-            options: Period::options(),
-            refresh: true,
-        });
 
-        // 今日与历史累计：始终显示（周期选「近 7 天」时也能看到今天）。
-        let today_totals = store::query_totals(&path, Some(&today_str), &today_str);
-        let all_totals = store::query_totals(&path, None, &today_str);
         let mut read_error: Option<String> = None;
-        let today_total = match &today_totals {
+        let today_total = match store::query_totals(&path, Some(&today_str), &today_str) {
             Ok(v) => v.map(|(t, _)| t).unwrap_or(0),
             Err(e) => {
                 read_error = Some(e.to_string());
                 0
             }
         };
-        let all_total = match &all_totals {
-            Ok(v) => v.map(|(t, _)| t).unwrap_or(0),
-            Err(e) => {
-                if read_error.is_none() {
+        // 总览（今日/累计/日均/连续/最高单日 + 热力图）与上方周期药丸无关：它始终看全量记录。
+        let overview = if read_error.is_some() {
+            None
+        } else {
+            match store::query_period(&path, None, &today_str, 0) {
+                Ok(v) => v,
+                Err(e) => {
                     read_error = Some(e.to_string());
+                    None
                 }
-                0
             }
         };
-        let has_history = all_total > 0;
+
+        // 库还没生成时也出五张卡与一张空热力图：卡上写「—」和原因，热力图全 0 档，
+        // 不拿 0 字冒充读数；读库失败（read_error）才整块不出，只留错误行。
+        let has_history = overview.as_ref().is_some_and(|s| s.total > 0);
+        if read_error.is_none() {
+            let all = overview.clone().unwrap_or_default();
+            widgets.push(Widget::StatCards {
+                cards: overview_cards(today, today_total, &all, &status),
+            });
+            widgets.push(Widget::Heatmap(build_heatmap(today, &all.daily)));
+        }
 
         let from_day = period.start_day(today);
         let from_str = from_day.map(|d| d.format("%Y-%m-%d").to_string());
@@ -204,7 +210,24 @@ impl Panel for HanziPanel {
             )));
         }
 
-        if let Some(stats) = &stats {
+        widgets.push(Widget::Separator);
+        widgets.push(Widget::Select {
+            field: "period".to_string(),
+            label: "统计周期".to_string(),
+            value: period.key().to_string(),
+            options: Period::options(),
+            refresh: true,
+        });
+
+        // 库还没生成时（query_period 返回 Ok(None)）也按一份全 0 的统计出占位行：
+        // 「暂无（采集未启动）」比整块消失更能说明当前状态。读库失败才不画明细。
+        let empty = PeriodStats::default();
+        let shown = if read_error.is_none() {
+            Some(stats.as_ref().unwrap_or(&empty))
+        } else {
+            None
+        };
+        if let Some(stats) = shown {
             widgets.push(Widget::KeyValue(
                 format!("{}字数", period.label()),
                 count_text(stats.total, &status, has_history),
@@ -217,29 +240,24 @@ impl Panel for HanziPanel {
                 "有记录日均".to_string(),
                 avg_text(stats.total, stats.active_days),
             ));
-        }
-        widgets.push(Widget::KeyValue(
-            "今日".to_string(),
-            count_text(today_total, &status, has_history),
-        ));
-        widgets.push(Widget::KeyValue(
-            "历史累计".to_string(),
-            count_text(all_total, &status, has_history),
-        ));
-
-        if let Some(stats) = &stats {
             if stats.total > 0 {
-                if period == Period::Today {
-                    widgets.push(Widget::Separator);
-                    widgets.push(Widget::Heading("今日各小时字数（0–23 时）".to_string()));
-                    widgets.push(hour_chart(stats));
-                } else {
-                    widgets.push(Widget::Separator);
-                    widgets.push(Widget::Heading(trend_heading(period)));
-                    widgets.push(trend_chart(period, today, stats));
-                    if period != Period::All {
-                        // 近 7/30 天也给出所选周期的时段分布；「全部」不画 24 小时图避免整年混在一起失真。
-                        widgets.push(Widget::Heading("时段分布（0–23 时）".to_string()));
+                // 「全部逐月字数」已经退役：长周期看上面的日历热力图；这里只留真正的分布。
+                match period {
+                    Period::Today => {
+                        widgets.push(Widget::Separator);
+                        widgets.push(Widget::Heading(hour_heading(period)));
+                        widgets.push(hour_chart(stats));
+                    }
+                    Period::Last7 | Period::Last30 => {
+                        widgets.push(Widget::Separator);
+                        widgets.push(Widget::Heading(format!("{}每日字数", period.label())));
+                        widgets.push(daily_chart(period, today, stats));
+                        widgets.push(Widget::Heading(hour_heading(period)));
+                        widgets.push(hour_chart(stats));
+                    }
+                    Period::All => {
+                        widgets.push(Widget::Separator);
+                        widgets.push(Widget::Heading(hour_heading(period)));
                         widgets.push(hour_chart(stats));
                     }
                 }
@@ -280,6 +298,266 @@ fn status_text(status: &CaptureStatus) -> String {
         CaptureStatus::Paused => "已暂停（暂停期间不计入，恢复键鼠采集后继续）".to_string(),
         CaptureStatus::NotStarted => "尚未启动（打开键鼠采集后才会开始计数）".to_string(),
         CaptureStatus::Unavailable(_) => "未生效".to_string(),
+    }
+}
+
+/// 采集没在跑、又没有历史时，卡片上那句简短原因（不拿 0 字冒充读数）。
+fn status_hint(status: &CaptureStatus) -> &'static str {
+    match status {
+        CaptureStatus::Active => "",
+        CaptureStatus::Paused => "采集已暂停，暂无记录",
+        CaptureStatus::NotStarted => "采集未启动，暂无记录",
+        CaptureStatus::Unavailable(_) => "采集未生效，暂无记录",
+    }
+}
+
+/// 总览五张卡：今日输入 / 累计输入 / 日均输入 / 连续输入 / 最高单日。
+///
+/// 口径：
+/// * 日均输入 = 累计字数 ÷ 有记录天数（与旧「有记录日均」同一个除法，不按自然日摊薄）；
+/// * 连续输入 = 从今天（今天还没记就退到昨天）往前连着有记录的天数；跨过没记录的那天就断；
+/// * 最高单日 = 单日字数最大的一天（并列取较早那天）。
+///
+/// 没在采集、也没有历史时不写 0：主读数画「—」，副说明写清是未启动/已暂停/未生效。
+fn overview_cards(
+    today: NaiveDate,
+    today_total: u64,
+    all: &PeriodStats,
+    status: &CaptureStatus,
+) -> Vec<StatCard> {
+    let active = matches!(status, CaptureStatus::Active);
+    let observed = all.total > 0 || active;
+    let hint = status_hint(status);
+
+    // 只认形状正确的日期：手改/损坏的行不能把连续天数或最高日算到一句乱码上。
+    let mut valid: Vec<(NaiveDate, u64)> = all
+        .daily
+        .iter()
+        .filter_map(|(d, c)| {
+            NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                .ok()
+                .map(|dt| (dt, *c))
+        })
+        .filter(|(_, c)| *c > 0)
+        .collect();
+    valid.sort_by_key(|(d, _)| *d);
+    let first_day = valid.first().map(|(d, _)| *d);
+    let peak = valid
+        .iter()
+        .fold(None::<(NaiveDate, u64)>, |best, &(d, c)| match best {
+            Some((_, bc)) if bc >= c => best,
+            _ => Some((d, c)),
+        });
+    let (streak_now, streak_best) = streaks(today, &valid);
+    let avg = if all.active_days > 0 {
+        all.total / u64::from(all.active_days)
+    } else {
+        0
+    };
+
+    // 今日输入：主读数是今天的字数，副说明拿它跟有记录日均比一句。
+    let (today_value, today_unit, today_sub) = if observed {
+        let sub = if today_total == 0 {
+            "今天还没有记录".to_string()
+        } else if all.active_days == 0 {
+            "今天起开始记录".to_string()
+        } else if today_total > avg {
+            format!("高于日均 {} 字", thousands(today_total - avg))
+        } else if today_total < avg {
+            format!("低于日均 {} 字", thousands(avg - today_total))
+        } else {
+            "与日均持平".to_string()
+        };
+        (thousands(today_total), "字", sub)
+    } else {
+        ("—".to_string(), "", hint.to_string())
+    };
+
+    // 累计输入：副说明是「有记录天数 · 起始日」。
+    let (total_value, total_unit, total_sub) = if observed {
+        let sub = match first_day {
+            Some(d) => format!("{} 天 · 自 {}", all.active_days, d.format("%Y-%m-%d")),
+            None if all.total > 0 => "记录日期无法识别".to_string(),
+            None => "还没有记录".to_string(),
+        };
+        (thousands(all.total), "字", sub)
+    } else {
+        ("—".to_string(), "", hint.to_string())
+    };
+
+    // 日均输入：口径写在副说明里，避免被读成「按自然日摊」。
+    let (avg_value, avg_unit, avg_sub) = if all.active_days > 0 {
+        (
+            thousands(avg),
+            "字/天",
+            format!("按 {} 个有记录日", all.active_days),
+        )
+    } else if observed {
+        ("0".to_string(), "字/天", "还没有可平均的记录".to_string())
+    } else {
+        ("—".to_string(), "", hint.to_string())
+    };
+
+    // 连续输入：当前连续天数，副说明给历史最长。
+    let (streak_value, streak_unit, streak_sub) = if observed {
+        (
+            streak_now.to_string(),
+            "天",
+            format!("历史最长 {streak_best} 天"),
+        )
+    } else {
+        ("—".to_string(), "", hint.to_string())
+    };
+
+    // 最高单日：副说明是那一天。
+    let (peak_value, peak_unit, peak_sub) = if let Some((d, c)) = peak {
+        (thousands(c), "字", d.format("%Y-%m-%d").to_string())
+    } else if all.total > 0 {
+        ("—".to_string(), "", "记录日期无法识别".to_string())
+    } else if observed {
+        ("0".to_string(), "字", "还没有记录".to_string())
+    } else {
+        ("—".to_string(), "", hint.to_string())
+    };
+
+    vec![
+        stat("今日输入", today_value, today_unit, today_sub),
+        stat("累计输入", total_value, total_unit, total_sub),
+        stat("日均输入", avg_value, avg_unit, avg_sub),
+        stat("连续输入", streak_value, streak_unit, streak_sub),
+        stat("最高单日", peak_value, peak_unit, peak_sub),
+    ]
+}
+
+fn stat(label: &str, value: impl Into<String>, unit: &str, sub: impl Into<String>) -> StatCard {
+    StatCard {
+        label: label.to_string(),
+        value: value.into(),
+        unit: unit.to_string(),
+        sub: sub.into(),
+    }
+}
+
+/// 连续有记录的天数：返回（当前连续，历史最长）。
+///
+/// 当前连续从今天往前数；今天还没记（一天还没过完）不算断，退到昨天接着数。
+/// 昨天也没有就是 0。days 需按日期升序、已去重。
+pub(crate) fn streaks(today: NaiveDate, days: &[(NaiveDate, u64)]) -> (u32, u32) {
+    let dates: Vec<NaiveDate> = days.iter().map(|(d, _)| *d).collect();
+    if dates.is_empty() {
+        return (0, 0);
+    }
+    let mut longest = 0u32;
+    let mut run = 0u32;
+    let mut prev: Option<NaiveDate> = None;
+    for &d in &dates {
+        run = match prev {
+            Some(p) if d == p + Duration::days(1) => run + 1,
+            _ => 1,
+        };
+        longest = longest.max(run);
+        prev = Some(d);
+    }
+    let mut cursor = if dates.binary_search(&today).is_ok() {
+        Some(today)
+    } else {
+        today.checked_sub_signed(Duration::days(1))
+    };
+    let mut current = 0u32;
+    while let Some(d) = cursor {
+        if dates.binary_search(&d).is_err() {
+            break;
+        }
+        current += 1;
+        cursor = d.checked_sub_signed(Duration::days(1));
+    }
+    (current, longest)
+}
+
+/// 近 12 个月热力图：53 列（周）× 7 行（周一..周日），最后一列是本周。
+///
+/// 起点是本周一往前推 52 周；今天之后的格子是 None（不画）。只含形状正确的本地日期，
+/// 窗口外的旧记录不进热力图。强度按「当日字数 ÷ 窗口内最高单日」四等分向上取整到 1..=4 档：
+/// 只要当天有字就至少 1 档，越接近最高日越深。
+fn build_heatmap(today: NaiveDate, daily: &[(String, u64)]) -> HeatGrid {
+    let monday = today - Duration::days(today.weekday().num_days_from_monday() as i64);
+    let start = monday - Duration::days(((HEAT_WEEKS as i64) - 1) * 7);
+    let mut counts: HashMap<NaiveDate, u64> = HashMap::new();
+    for (day, count) in daily {
+        let Ok(d) = NaiveDate::parse_from_str(day, "%Y-%m-%d") else {
+            continue;
+        };
+        if d >= start && d <= today {
+            *counts.entry(d).or_insert(0) += *count;
+        }
+    }
+    let max = counts.values().copied().max().unwrap_or(0);
+
+    let mut columns: Vec<[Option<HeatCell>; 7]> = Vec::with_capacity(HEAT_WEEKS);
+    let mut months: Vec<((i32, u32), HeatMonth)> = Vec::new();
+    for col in 0..HEAT_WEEKS {
+        let mut week: [Option<HeatCell>; 7] = std::array::from_fn(|_| None);
+        for (row, slot) in week.iter_mut().enumerate() {
+            let d = start + Duration::days((col * 7 + row) as i64);
+            if d > today {
+                continue;
+            }
+            let count = counts.get(&d).copied().unwrap_or(0);
+            *slot = Some(HeatCell {
+                level: heat_level(count, max),
+                tip: heat_tip(d, count),
+            });
+            let key = (d.year(), d.month());
+            match months.last_mut() {
+                Some((k, m)) if *k == key => m.last_col = col,
+                _ => months.push((
+                    key,
+                    HeatMonth {
+                        first_col: col,
+                        last_col: col,
+                        label: format!("{}月", d.month()),
+                    },
+                )),
+            }
+        }
+        columns.push(week);
+    }
+    let months: Vec<HeatMonth> = months.into_iter().map(|(_, m)| m).collect();
+    let window_total: u64 = counts.values().copied().sum();
+    let window_days = counts.values().filter(|c| **c > 0).count();
+    HeatGrid {
+        columns,
+        months,
+        note: "近 12 个月，颜色越深输入越多".to_string(),
+        summary: format!(
+            "近 12 个月 {} 字 · {} 天有记录",
+            thousands(window_total),
+            window_days
+        ),
+    }
+}
+
+/// 单日字数 → 强度档 0..=4：0 字 = 0 档；有字按最高单日的四等分向上取整（1..=4）。
+pub(crate) fn heat_level(count: u64, max: u64) -> u8 {
+    if count == 0 || max == 0 {
+        return 0;
+    }
+    let scaled = (u128::from(count) * 4).div_ceil(u128::from(max));
+    scaled.clamp(1, 4) as u8
+}
+
+/// 悬停读数：「2026-12-19 周六 · 552 字」/「… · 无记录」。
+fn heat_tip(day: NaiveDate, count: u64) -> String {
+    let wd = WEEKDAY_CN[day.weekday().num_days_from_monday() as usize];
+    if count > 0 {
+        format!(
+            "{} {} · {} 字",
+            day.format("%Y-%m-%d"),
+            wd,
+            thousands(count)
+        )
+    } else {
+        format!("{} {} · 无记录", day.format("%Y-%m-%d"), wd)
     }
 }
 
@@ -337,10 +615,12 @@ fn empty_note(period: Period, status: &CaptureStatus) -> String {
     }
 }
 
-fn trend_heading(period: Period) -> String {
+/// 时段分布图的小标题：三个口径分开说清（今日 / 所选周期 / 全部累计）。
+fn hour_heading(period: Period) -> String {
     match period {
-        Period::All => "全部逐月字数".to_string(),
-        _ => format!("{}每日字数", period.label()),
+        Period::Today => "今日各小时字数（0–23 时）".to_string(),
+        Period::All => "全部时段分布（0–23 时，累计）".to_string(),
+        _ => "时段分布（0–23 时）".to_string(),
     }
 }
 
@@ -357,72 +637,29 @@ fn hour_chart(stats: &PeriodStats) -> Widget {
     }
 }
 
-/// 周期趋势柱状图：近 7/30 天逐日（缺日补 0），全部按月合计（只到当前月）。
-fn trend_chart(period: Period, today: NaiveDate, stats: &PeriodStats) -> Widget {
+/// 近 7 / 近 30 天的逐日柱状图（缺日补 0）。「全部」不再出逐月图 —— 长周期交给热力图。
+fn daily_chart(period: Period, today: NaiveDate, stats: &PeriodStats) -> Widget {
+    let days = if period == Period::Last7 { 7 } else { 30 };
+    let start = today - Duration::days(days - 1);
+    let map: HashMap<&str, u64> = stats.daily.iter().map(|(d, c)| (d.as_str(), *c)).collect();
     let (mut labels, mut points): (Vec<String>, Vec<i64>) = (Vec::new(), Vec::new());
-    match period {
-        Period::Last7 | Period::Last30 => {
-            let days = if period == Period::Last7 { 7 } else { 30 };
-            let start = today - Duration::days(days - 1);
-            let map: HashMap<&str, u64> =
-                stats.daily.iter().map(|(d, c)| (d.as_str(), *c)).collect();
-            let mut day = start;
-            while day <= today {
-                let key = day.format("%Y-%m-%d").to_string();
-                labels.push(day.format("%m-%d").to_string());
-                points.push(
-                    map.get(key.as_str())
-                        .copied()
-                        .unwrap_or(0)
-                        .min(i64::MAX as u64) as i64,
-                );
-                day += Duration::days(1);
-            }
-        }
-        Period::All | Period::Today => {
-            let mut months: Vec<String> = Vec::new();
-            let mut totals: HashMap<String, u64> = HashMap::new();
-            for (day, count) in &stats.daily {
-                // 日期串正常是采集侧生成的 YYYY-MM-DD；手改/损坏的行不能在这里
-                // 按字节切到汉字中间（那会 panic 掉整个界面），形状不对就跳过。
-                let Some(month) = month_key(day) else {
-                    continue;
-                };
-                let month = month.to_string();
-                if !totals.contains_key(&month) {
-                    months.push(month.clone());
-                }
-                *totals.entry(month).or_insert(0) += *count;
-            }
-            months.sort();
-            if months.len() > CHART_POINT_LIMIT {
-                months = months.split_off(months.len() - CHART_POINT_LIMIT);
-            }
-            for month in months {
-                let value = totals.get(&month).copied().unwrap_or(0);
-                labels.push(month);
-                points.push(value.min(i64::MAX as u64) as i64);
-            }
-        }
+    let mut day = start;
+    while day <= today {
+        let key = day.format("%Y-%m-%d").to_string();
+        labels.push(day.format("%m-%d").to_string());
+        points.push(
+            map.get(key.as_str())
+                .copied()
+                .unwrap_or(0)
+                .min(i64::MAX as u64) as i64,
+        );
+        day += Duration::days(1);
     }
     Widget::Chart {
         kind: "bar".to_string(),
         labels,
         points,
     }
-}
-
-/// `YYYY-MM-DD` 的前七位月份键；形状不是 ASCII 年月日时返回 None（不按字节硬切）。
-fn month_key(day: &str) -> Option<&str> {
-    let bytes = day.as_bytes();
-    if bytes.len() < 7
-        || !bytes[..4].iter().all(|b| b.is_ascii_digit())
-        || bytes[4] != b'-'
-        || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    day.get(..7)
 }
 
 /// 应用排行表：应用 / 字数 / 占比。只读表（无行内动作）。

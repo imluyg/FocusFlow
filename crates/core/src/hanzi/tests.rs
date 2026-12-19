@@ -838,7 +838,8 @@ fn store_records_counts_and_aggregates_by_period_hour_and_app() {
 
 use crate::panels::hanzi::HanziPanel;
 use crate::panels::Panel;
-use crate::ui_model::{PluginView, Widget};
+use crate::ui_model::{HeatCell, HeatGrid, PluginView, StatCard, Widget};
+use chrono::{Datelike, Duration, Local, NaiveDate};
 
 fn kv(view: &PluginView, key: &str) -> Option<String> {
     view.widgets.iter().find_map(|w| match w {
@@ -867,6 +868,16 @@ fn tables(view: &PluginView) -> Vec<(Vec<String>, Vec<Vec<String>>)> {
         .collect()
 }
 
+fn headings(view: &PluginView) -> Vec<String> {
+    view.widgets
+        .iter()
+        .filter_map(|w| match w {
+            Widget::Heading(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn select_value(view: &PluginView) -> Option<String> {
     view.widgets.iter().find_map(|w| match w {
         Widget::Select { field, value, .. } if field == "period" => Some(value.clone()),
@@ -874,10 +885,74 @@ fn select_value(view: &PluginView) -> Option<String> {
     })
 }
 
+fn select_options(view: &PluginView) -> Vec<(String, String)> {
+    view.widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Select { field, options, .. } if field == "period" => Some(options.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn cards(view: &PluginView) -> Vec<StatCard> {
+    view.widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::StatCards { cards } => Some(cards.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn card(view: &PluginView, label: &str) -> StatCard {
+    cards(view)
+        .into_iter()
+        .find(|c| c.label == label)
+        .unwrap_or_else(|| panic!("缺少汇总卡 {label}"))
+}
+
+fn assert_card(view: &PluginView, label: &str, value: &str, unit: &str, sub: &str) {
+    let c = card(view, label);
+    assert_eq!(c.value, value, "{label} 主读数");
+    assert_eq!(c.unit, unit, "{label} 单位");
+    assert_eq!(c.sub, sub, "{label} 副说明");
+}
+
+fn heat(view: &PluginView) -> HeatGrid {
+    view.widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Heatmap(g) => Some(g.clone()),
+            _ => None,
+        })
+        .expect("页面缺少日历热力图")
+}
+
+/// 热力图第一列（周一）的日期：本周一往前推 52 周，与面板同一口径。
+fn heat_start(today: NaiveDate) -> NaiveDate {
+    let monday = today - Duration::days(today.weekday().num_days_from_monday() as i64);
+    monday - Duration::days(52 * 7)
+}
+
+fn heat_cell(grid: &HeatGrid, today: NaiveDate, day: NaiveDate) -> Option<&HeatCell> {
+    let offset = (day - heat_start(today)).num_days();
+    if offset < 0 {
+        return None;
+    }
+    let col = (offset / 7) as usize;
+    let row = (offset % 7) as usize;
+    grid.columns
+        .get(col)
+        .and_then(|w| w.get(row))
+        .and_then(|c| c.as_ref())
+}
+
+const WD_CN: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
 #[test]
-fn panel_shows_period_summary_charts_and_app_ranking() {
+fn panel_shows_overview_cards_heatmap_and_period_details() {
     use super::store::{db_path, ensure_schema, record_count};
-    use chrono::{Duration, Local};
 
     let _lock = crate::paths::test_app_dir_lock();
     let _dir = crate::paths::test_app_dir("hanzi_panel");
@@ -897,15 +972,107 @@ fn panel_shows_period_summary_charts_and_app_ranking() {
     assert_eq!(panel.title(), "汉字统计");
     assert_eq!(panel.refresh_ms(), 1000);
 
-    // 今日：200 字，时段图 24 个点，应用排行两张行。
+    // ---- 今日（默认周期）：总览卡 + 热力图 + 今日时段 + 今日应用排行 ----
     let v = panel.view();
     assert_eq!(v.title, "汉字统计");
     assert_eq!(select_value(&v).as_deref(), Some("today"));
+    let options = select_options(&v);
+    assert_eq!(
+        options,
+        vec![
+            ("today".to_string(), "今日".to_string()),
+            ("last7".to_string(), "近 7 天".to_string()),
+            ("last30".to_string(), "近 30 天".to_string()),
+            ("all".to_string(), "全部".to_string()),
+        ],
+        "周期的值是稳定 ASCII 键，标签必须是中文（原生端按标签画值框）"
+    );
+    for (key, label) in &options {
+        assert_ne!(key, label, "选项标签不能是英文键本身");
+    }
+
+    let card_list = cards(&v);
+    let labels: Vec<&str> = card_list.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["今日输入", "累计输入", "日均输入", "连续输入", "最高单日"]
+    );
+    // 今日 200；累计 550 / 3 天 = 183（整数除）；昨天 300 是最高单日；今日与昨天连续 2 天，10 天前断档。
+    assert_card(&v, "今日输入", "200", "字", "高于日均 17 字");
+    assert_card(&v, "累计输入", "550", "字", &format!("3 天 · 自 {d10}"));
+    assert_card(&v, "日均输入", "183", "字/天", "按 3 个有记录日");
+    assert_card(&v, "连续输入", "2", "天", "历史最长 2 天");
+    assert_card(&v, "最高单日", "300", "字", &d1);
+
+    // 热力图：53 列 × 7 行；今天之后的格子留空；强度按最高单日 300 四等分。
+    let g = heat(&v);
+    assert_eq!(g.columns.len(), 53);
+    assert_eq!(g.note, "近 12 个月，颜色越深输入越多");
+    assert_eq!(g.summary, "近 12 个月 550 字 · 3 天有记录");
+    let today_row = today.weekday().num_days_from_monday() as usize;
+    for row in 0..7 {
+        assert!(
+            g.columns[51][row].is_some(),
+            "上周每一格（含周末）都已是过去，应该画出来"
+        );
+    }
+    for row in today_row + 1..7 {
+        assert!(
+            g.columns[52][row].is_none(),
+            "本周里今天之后的第 {row} 行不该画"
+        );
+    }
+    let cell0 = heat_cell(&g, today, today).expect("今天的格子");
+    assert_eq!(cell0.level, 3, "200 / 300 → ceil(2.67) = 3 档");
+    assert_eq!(
+        cell0.tip,
+        format!(
+            "{} {} · 200 字",
+            d0,
+            WD_CN[today.weekday().num_days_from_monday() as usize]
+        )
+    );
+    let cell1 = heat_cell(&g, today, today - Duration::days(1)).unwrap();
+    assert_eq!(cell1.level, 4, "最高的那一天是第 4 档");
+    let yesterday_row = (today_row + 6) % 7;
+    assert_eq!(cell1.tip, format!("{d1} {} · 300 字", WD_CN[yesterday_row]));
+    let cell10 = heat_cell(&g, today, today - Duration::days(10)).unwrap();
+    assert_eq!(cell10.level, 1, "50 / 300 → ceil(0.67) = 1 档");
+    assert!(cell10.tip.ends_with(" · 50 字"));
+    let blank = heat_cell(&g, today, today - Duration::days(2)).unwrap();
+    assert_eq!(blank.level, 0, "没记录的那天是 0 档");
+    assert!(blank.tip.ends_with(" · 无记录"), "tip={}", blank.tip);
+    assert!(heat_cell(&g, today, today + Duration::days(1)).is_none());
+    // 月份刻度：从展示窗口第一天所在的月份开始，到本月结束；列区间单调向前。
+    assert!(!g.months.is_empty());
+    assert_eq!(g.months[0].first_col, 0);
+    assert_eq!(
+        g.months[0].label,
+        format!("{}月", heat_start(today).month())
+    );
+    assert_eq!(
+        g.months.last().unwrap().label,
+        format!("{}月", today.month())
+    );
+    for pair in g.months.windows(2) {
+        assert!(
+            pair[0].last_col <= pair[1].first_col,
+            "月份列区间不能重叠: {:?} / {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    for m in &g.months {
+        assert!(m.first_col <= m.last_col, "{m:?}");
+        assert!(m.label.ends_with('月'), "{m:?}");
+    }
+
+    // 周期明细仍在：今日 200 字 / 1 天 / 日均 200；时段图 24 根；今日应用排行两行。
     assert_eq!(kv(&v, "今日字数").as_deref(), Some("200 字"));
     assert_eq!(kv(&v, "有记录天数").as_deref(), Some("1 天"));
     assert_eq!(kv(&v, "有记录日均").as_deref(), Some("200 字/天"));
-    assert_eq!(kv(&v, "今日").as_deref(), Some("200 字"));
-    assert_eq!(kv(&v, "历史累计").as_deref(), Some("550 字"));
+    assert_eq!(kv(&v, "今日"), None, "旧的平面键值总览已被五张卡替换");
+    assert_eq!(kv(&v, "历史累计"), None);
     let cs = charts(&v);
     assert_eq!(cs.len(), 1);
     assert_eq!(cs[0].0.len(), 24);
@@ -913,6 +1080,7 @@ fn panel_shows_period_summary_charts_and_app_ranking() {
     assert_eq!(cs[0].1[10], 120);
     assert_eq!(cs[0].1[11], 80);
     assert_eq!(cs[0].1.iter().sum::<i64>(), 200);
+    assert!(headings(&v).contains(&"今日各小时字数（0–23 时）".to_string()));
     let ts = tables(&v);
     assert_eq!(ts.len(), 1);
     assert_eq!(ts[0].0, vec!["应用", "字数", "占比"]);
@@ -931,16 +1099,29 @@ fn panel_shows_period_summary_charts_and_app_ranking() {
             ],
         ]
     );
+    let base_cards = cards(&v);
+    let base_heat = g.clone();
 
-    // 近 7 天：200 + 300 = 500（10 天前的 50 不算），逐日图 7 点 + 时段图 24 点。
+    // ---- 近 7 天：总览不跟着周期变；周期明细换成 7 天口径 ----
     panel.set_field("period", "last7");
     let v = panel.view();
     assert_eq!(select_value(&v).as_deref(), Some("last7"));
+    assert_eq!(
+        cards(&v),
+        base_cards,
+        "今日/累计/日均/连续/最高单日是全局总览"
+    );
+    assert_eq!(
+        heat(&v),
+        base_heat,
+        "热力图固定看近 12 个月，不随周期药丸变"
+    );
     assert_eq!(kv(&v, "近 7 天字数").as_deref(), Some("500 字"));
     assert_eq!(kv(&v, "有记录天数").as_deref(), Some("2 天"));
     assert_eq!(kv(&v, "有记录日均").as_deref(), Some("250 字/天"));
-    assert_eq!(kv(&v, "今日").as_deref(), Some("200 字"));
-    assert_eq!(kv(&v, "历史累计").as_deref(), Some("550 字"));
+    let hs = headings(&v);
+    assert!(hs.contains(&"近 7 天每日字数".to_string()));
+    assert!(hs.contains(&"时段分布（0–23 时）".to_string()));
     let cs = charts(&v);
     assert_eq!(cs.len(), 2);
     assert_eq!(cs[0].0.len(), 7);
@@ -951,6 +1132,7 @@ fn panel_shows_period_summary_charts_and_app_ranking() {
         Some(today_label.as_str())
     );
     assert_eq!(cs[1].0.len(), 24);
+    assert_eq!(cs[1].1.iter().sum::<i64>(), 500);
     let ts = tables(&v);
     assert_eq!(ts[0].1[0][0], "chrome.exe");
     assert_eq!(ts[0].1[0][1], "420");
@@ -958,37 +1140,53 @@ fn panel_shows_period_summary_charts_and_app_ranking() {
     assert_eq!(ts[0].1[1][1], "80");
     assert_eq!(ts[0].1[1][2], "16.0%");
 
-    // 近 30 天：三天全含 → 550 字；逐日图 30 点。
+    // ---- 近 30 天：三天全含 → 550 字；逐日图 30 点 ----
     panel.set_field("period", "last30");
     let v = panel.view();
+    assert_eq!(select_value(&v).as_deref(), Some("last30"));
+    assert_eq!(cards(&v), base_cards);
+    assert_eq!(heat(&v), base_heat);
     assert_eq!(kv(&v, "近 30 天字数").as_deref(), Some("550 字"));
     assert_eq!(kv(&v, "有记录天数").as_deref(), Some("3 天"));
+    assert_eq!(kv(&v, "有记录日均").as_deref(), Some("183 字/天"));
     let cs = charts(&v);
     assert_eq!(cs.len(), 2);
     assert_eq!(cs[0].0.len(), 30);
     assert_eq!(cs[0].1.iter().sum::<i64>(), 550);
+    assert_eq!(cs[1].1.iter().sum::<i64>(), 550);
 
-    // 全部：数据到本月，逐月图；应用排行里出现 wechat.exe（10 天前那条）。
+    // ---- 全部：不再画「全部逐月字数」；只留全部时段分布 + 全部应用排行 ----
     panel.set_field("period", "all");
     let v = panel.view();
+    assert_eq!(select_value(&v).as_deref(), Some("all"));
+    assert_eq!(cards(&v), base_cards);
+    assert_eq!(heat(&v), base_heat);
     assert_eq!(kv(&v, "全部字数").as_deref(), Some("550 字"));
-    assert_eq!(kv(&v, "历史累计").as_deref(), Some("550 字"));
+    assert_eq!(kv(&v, "有记录天数").as_deref(), Some("3 天"));
+    assert_eq!(kv(&v, "有记录日均").as_deref(), Some("183 字/天"));
+    let hs = headings(&v);
+    assert!(
+        hs.iter().all(|h| !h.contains("逐月")),
+        "逐月字数图已退役: {hs:?}"
+    );
+    assert!(hs.contains(&"全部时段分布（0–23 时，累计）".to_string()));
     let cs = charts(&v);
-    assert_eq!(cs.len(), 1, "全部只画逐月趋势，不把整年混进 24 小时图");
+    assert_eq!(cs.len(), 1, "全部只剩 24 小时分布这一张图: {cs:?}");
+    assert_eq!(cs[0].0.len(), 24);
     assert_eq!(cs[0].1.iter().sum::<i64>(), 550);
-    assert!(!cs[0].0.is_empty());
     let ts = tables(&v);
     let apps: Vec<&str> = ts[0].1.iter().map(|r| r[0].as_str()).collect();
-    assert!(apps.contains(&"wechat.exe"), "{apps:?}");
+    assert_eq!(apps, vec!["chrome.exe", "obsidian.exe", "wechat.exe"]);
+    assert_eq!(ts[0].1[0][1], "420");
+    assert_eq!(ts[0].1[0][2], "76.4%");
 
     // 页面可见文字里不出现任何被统计的原文/窗口内容（本页只拼数字与应用名）。
     let rendered_debug = format!("{:?}", v.widgets);
     assert!(!rendered_debug.contains("旧句子"));
 
-    // 未知取值不改变当前周期。
+    // 未知取值不改变当前周期；其它字段与本页无关。
     panel.set_field("period", "bogus");
     assert_eq!(select_value(&panel.view()).as_deref(), Some("all"));
-    // 其它字段与本页无关，忽略。
     panel.set_field("something_else", "last7");
     assert_eq!(select_value(&panel.view()).as_deref(), Some("all"));
 
@@ -1003,19 +1201,40 @@ fn panel_without_database_does_not_create_file_or_fake_zero() {
     assert!(!path.exists());
     let mut panel = HanziPanel::with_db_path(path.clone());
     let v = panel.view();
-    assert!(v.widgets.len() >= 4);
+    assert!(v.widgets.len() >= 6);
     assert!(!path.exists(), "只读页面不得为了出图创建空库");
-    // 测试进程里采集线程从未启动：为 0 的今日/历史累计要写「采集未启动」，不能写 0 字冒充。
-    let today = kv(&v, "今日").unwrap_or_default();
+
+    // 没库也出五张卡与一张全 0 档的热力图，但主读数写「—」与原因，不能拿 0 字冒充。
+    let cs = cards(&v);
+    assert_eq!(cs.len(), 5);
+    for c in &cs {
+        assert!(!c.sub.is_empty(), "{} 少了副说明", c.label);
+        assert_eq!(c.value, "—", "{} 不该在有采集/有历史之前显示 0", c.label);
+        assert!(c.unit.is_empty(), "{} 占位不该带单位", c.label);
+        assert!(
+            c.sub.contains("采集"),
+            "{} 副说明要说清为什么没有数: {}",
+            c.label,
+            c.sub
+        );
+    }
+    let g = heat(&v);
+    assert_eq!(g.columns.len(), 53);
+    assert_eq!(g.summary, "近 12 个月 0 字 · 0 天有记录");
+    assert!(
+        g.columns.iter().flatten().flatten().all(|c| c.level == 0),
+        "没有记录时每一格都该是 0 档（未来日期是 None，不画）"
+    );
+
+    // 旧的诚实占位仍在周期明细里：今日未启动写「暂无」，不是 0 字。
+    let today = kv(&v, "今日字数").unwrap_or_default();
     assert!(
         today.contains("暂无") || today.contains('—'),
         "today={today}"
     );
     assert!(!today.starts_with('0'), "today={today}");
-    let all = kv(&v, "历史累计").unwrap_or_default();
-    assert!(!all.starts_with('0'), "all={all}");
-    // 没有数据时不出误导性的排行表。
-    assert!(tables(&v).is_empty());
+    assert!(tables(&v).is_empty(), "没有数据时不出误导性的排行表");
+    assert!(charts(&v).is_empty(), "没有数据时不出空图");
 }
 
 #[test]
@@ -1026,16 +1245,107 @@ fn panel_skips_malformed_dates_instead_of_slicing_inside_utf8() {
     let _dir = crate::paths::test_app_dir("hanzi_panel_bad_day");
     let path = db_path();
     ensure_schema(&path).unwrap();
-    // 库只由采集侧写时不会长这样；这里模拟手改/损坏行（7 字节处正好落在汉字中间，
-    // 且日期排序落在今天之前，会真的进月度图的分支）。
+    // 库只由采集侧写时不会长这样；这里模拟手改/损坏行（7 字节处正好落在汉字中间）。
     record_count(&path, "2025-1汉字", 8, "chrome.exe", 5).unwrap();
     let mut panel = HanziPanel::with_db_path(path);
     panel.set_field("period", "all");
     let v = panel.view();
+    // 总数照旧算进周期与累计（这是库里真实存着的计数），但日期相关的读数不能被乱码带偏。
     assert_eq!(kv(&v, "全部字数").as_deref(), Some("5 字"));
+    assert_card(&v, "累计输入", "5", "字", "记录日期无法识别");
+    assert_card(&v, "最高单日", "—", "", "记录日期无法识别");
+    assert_card(&v, "连续输入", "0", "天", "历史最长 0 天");
+    let g = heat(&v);
+    assert_eq!(g.columns.len(), 53);
+    assert_eq!(g.summary, "近 12 个月 0 字 · 0 天有记录");
+    let debug = format!("{:?}", g);
+    assert!(!debug.contains("汉字"), "坏日期不该进热力图读数: {debug}");
+    assert!(
+        debug.contains(" · 无记录"),
+        "坏日期那条 5 字不能算到任何一天头上"
+    );
     let cs = charts(&v);
     assert_eq!(cs.len(), 1);
-    assert!(cs[0].0.is_empty(), "坏日期不该变成月份标签: {:?}", cs[0].0);
-    assert!(cs[0].1.is_empty());
+    assert_eq!(cs[0].0.len(), 24, "全部只画 24 小时分布，不出逐月图");
+    assert_eq!(cs[0].1.iter().sum::<i64>(), 5);
     crate::db::connection::clear_aux_cache();
+}
+
+#[test]
+fn panel_streak_falls_back_to_yesterday_and_reports_longest() {
+    use super::store::{db_path, ensure_schema, record_count};
+
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("hanzi_panel_streak");
+    let path = db_path();
+    ensure_schema(&path).unwrap();
+    let today = Local::now().date_naive();
+    // 今天还没记：昨天、前天连着 → 当前连续 2；5/6/7 天前另有一段 3 天 → 历史最长 3。
+    for days_ago in [1i64, 2, 5, 6, 7] {
+        let d = (today - Duration::days(days_ago))
+            .format("%Y-%m-%d")
+            .to_string();
+        record_count(&path, &d, 9, "chrome.exe", 100).unwrap();
+    }
+    let mut panel = HanziPanel::with_db_path(path);
+    let v = panel.view();
+    assert_card(&v, "连续输入", "2", "天", "历史最长 3 天");
+    assert_card(&v, "今日输入", "0", "字", "今天还没有记录");
+    assert_card(
+        &v,
+        "累计输入",
+        "500",
+        "字",
+        &format!(
+            "5 天 · 自 {}",
+            (today - Duration::days(7)).format("%Y-%m-%d")
+        ),
+    );
+    assert_card(&v, "日均输入", "100", "字/天", "按 5 个有记录日");
+    crate::db::connection::clear_aux_cache();
+}
+
+#[test]
+fn heat_levels_split_the_busiest_day_into_four_quartiles() {
+    use crate::panels::hanzi::heat_level;
+    assert_eq!(heat_level(0, 1000), 0, "没记录是 0 档");
+    assert_eq!(heat_level(0, 0), 0, "没有任何记录时全是 0 档");
+    assert_eq!(heat_level(1, 1000), 1, "有字就至少亮 1 档");
+    assert_eq!(heat_level(250, 1000), 1, "正好四分之一仍是 1 档");
+    assert_eq!(heat_level(251, 1000), 2);
+    assert_eq!(heat_level(500, 1000), 2, "一半是 2 档");
+    assert_eq!(heat_level(501, 1000), 3);
+    assert_eq!(heat_level(750, 1000), 3, "四分之三是 3 档");
+    assert_eq!(heat_level(751, 1000), 4);
+    assert_eq!(heat_level(1000, 1000), 4, "最高单日是最深一档");
+    assert_eq!(heat_level(u64::MAX, u64::MAX), 4, "用 u128 算，不溢出");
+}
+
+#[test]
+fn streaks_count_calendar_days_and_allow_today_to_be_empty_so_far() {
+    use crate::panels::hanzi::streaks;
+    let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+    assert_eq!(streaks(d("2026-12-19"), &[]), (0, 0));
+    // 今天还没记（一天没过完）不算断：从昨天往前数 16/17/18 连着 → 当前 3。
+    let days = vec![
+        (d("2026-12-16"), 5),
+        (d("2026-12-17"), 6),
+        (d("2026-12-18"), 7),
+    ];
+    assert_eq!(streaks(d("2026-12-19"), &days), (3, 3));
+    // 今天与昨天都没记 → 当前 0，但历史最长仍是那一段 3 天。
+    let days = vec![
+        (d("2026-12-10"), 5),
+        (d("2026-12-11"), 6),
+        (d("2026-12-12"), 7),
+        (d("2026-12-17"), 8),
+    ];
+    assert_eq!(streaks(d("2026-12-19"), &days), (0, 3));
+    // 跨年按日历日连续，不按 365 天一块切。
+    let days = vec![
+        (d("2026-12-30"), 1),
+        (d("2026-12-31"), 2),
+        (d("2027-01-01"), 3),
+    ];
+    assert_eq!(streaks(d("2027-01-01"), &days), (3, 3));
 }

@@ -42,6 +42,55 @@ pub struct FormField {
 /// 趋势图被夹掉的一定是最早那几个点，留最近这段才是读者要看的那一段。
 pub const MAX_CHART_POINTS: usize = 90;
 
+/// 汇总读数卡的一格（[`Widget::StatCards`] 的一项）。
+///
+/// 数字与单位分开：渲染器把 `value` 用大号粗体画、`unit` 用小字贴在同一行，
+/// 像仪表盘那样读起来是「552 字」而不是「552字」一坨。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatCard {
+    /// 卡片标题（如「今日输入」）。
+    pub label: String,
+    /// 主读数，只放数字或占位符（如 `552`、`3,423`、`—`）；单位另放 `unit`。
+    pub value: String,
+    /// 主读数的单位（如「字」「字/天」「天」）；空串 = 不带单位。
+    pub unit: String,
+    /// 读数下面那行补充说明（如「共记录 83 天」）。
+    pub sub: String,
+}
+
+/// 日历热力图的一格。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeatCell {
+    /// 强度 0..=4：0 = 当日无记录，1..=4 颜色越来越深。
+    pub level: u8,
+    /// 悬停时显示的读数（日期 + 字数），空串不弹。
+    pub tip: String,
+}
+
+/// 日历热力图的月份刻度：`first_col..=last_col` 这些列属于同一个月，文字居中画在这段上面。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeatMonth {
+    pub first_col: usize,
+    pub last_col: usize,
+    pub label: String,
+}
+
+/// 日历热力图（GitHub 贡献图那种）：按周分列、周一在上、一格一天。
+///
+/// 数据在页面侧按本地日期算好：哪些天有记录、强度几档、悬停念什么。
+/// 渲染器只管几何、配色与命中 —— 画与悬停读同一份格子矩形，不再自己解释日期。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeatGrid {
+    /// 每一列（一周）7 格，下标 0 = 周一 … 6 = 周日；`None` = 不画（未来日期）。
+    pub columns: Vec<[Option<HeatCell>; 7]>,
+    /// 顶部月份刻度（按 `first_col` 升序）。
+    pub months: Vec<HeatMonth>,
+    /// 右上角的口径说明（如「近 12 个月，颜色越深输入越多」）。
+    pub note: String,
+    /// 图例右端的摘要（如「近 12 个月 550 字 · 3 天有记录」）。
+    pub summary: String,
+}
+
 /// 声明式控件。
 #[derive(Debug, Clone)]
 pub enum Widget {
@@ -149,4 +198,8 @@ pub enum Widget {
         /// 不许留一块空白。
         points: Vec<i64>,
     },
+    /// 汇总读数卡：一排等宽小卡，放不下就自动换行；每张是 标题 / 主读数+单位 / 副说明。
+    StatCards { cards: Vec<StatCard> },
+    /// 日历热力图：按周分列，五档强度（0 = 无记录），悬停看某天字数。
+    Heatmap(HeatGrid),
 }

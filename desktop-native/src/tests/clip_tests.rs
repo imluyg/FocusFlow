@@ -340,7 +340,7 @@ fn four_more_fixed_width_cells_clip_their_own_text() {
             // Select 的值格：可编辑时右边让 28 px 给箭头，只读时只留 16 —— 夹取与画它的
             // 矩形共用同一个 value_w（从前两处都写死 28，只读那一档会白留一段）。
             (
-                "p.clip(value,&p.fmt.caption,value_w),rect(vb.left+8.0,vb.top+3.0,value_w,18.0)",
+                "p.clip(shown,&p.fmt.caption,value_w),rect(vb.left+8.0,vb.top+3.0,value_w,18.0)",
                 1,
             ),
             ("p.clip(htxt,&p.fmt.caption,cw-12.0),rect(r.left+6.0+iasf32*cw,r.top+4.0,cw-12.0,16.0)", 1),
@@ -348,7 +348,7 @@ fn four_more_fixed_width_cells_clip_their_own_text() {
             // 下拉菜单的每一项：选项文字是插件给的（分类名可以很长）
             ("p.clip(label,&p.fmt.caption,ir.right-ir.left-12.0),rect(ir.left+6.0,ir.top+3.0,ir.right-ir.left-12.0,18.0)", 1),
             ("p.clip(&f.label,&p.fmt.caption,136.0),rect(row.left,row.top+7.0,136.0,18.0)", 1),
-            ("p.clip(&f.value,&p.fmt.caption,vb.right-vb.left-28.0),rect(vb.left+8.0,vb.top+3.0,vb.right-vb.left-28.0,18.0)", 1),
+            ("p.clip(shown,&p.fmt.caption,vb.right-vb.left-28.0),rect(vb.left+8.0,vb.top+3.0,vb.right-vb.left-28.0,18.0)", 1),
             ("p.clip(m.title,&p.fmt.body,g.dialog.right-g.dialog.left-72.0)", 1),
             // 基础行的说明列不再写死 560/640：那比按钮前的实际空位宽出一百多像素，
             // 长路径/长热键会压到右边那颗按钮上。每一处都吃 `note_w`，宽度与矩形同一个数。

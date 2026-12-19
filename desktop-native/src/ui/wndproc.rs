@@ -863,8 +863,9 @@ pub(crate) unsafe extern "system" fn wndproc(
                     let (cw, ch) = app.client_dip(hwnd);
                     hand = app
                         .control_at(cw, ch, pt.x as f32 / s, pt.y as f32 / s)
-                        // 窗口按钮保持箭头：系统标题栏上那三颗也不是手型。
-                        .is_some_and(|c| !matches!(c, Ctl::WinBtn(_)));
+                        // 窗口按钮保持箭头：系统标题栏上那三颗也不是手型；
+                        // 热力图日格只出悬停读数、点不动，同样不给手型。
+                        .is_some_and(|c| !matches!(c, Ctl::WinBtn(_) | Ctl::PvTip));
                 }
             }
             let cur = if hand { IDC_HAND } else { IDC_ARROW };

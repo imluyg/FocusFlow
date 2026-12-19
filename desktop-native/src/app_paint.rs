@@ -441,6 +441,7 @@ impl App {
                 plugin_sel: HashMap::new(),
                 pv_targets: Vec::new(),
                 pv_targets_key: None,
+                pv_hot: Vec::new(),
                 pv_hover: None,
                 scroll_drag: None,
                 kbd_focus: None,

@@ -479,6 +479,7 @@ impl App {
         self.plugin_sel.clear();
         self.pv_targets.clear();
         self.pv_targets_key = None;
+        self.pv_hot.clear();
         self.pv_hover = None;
     }
 }

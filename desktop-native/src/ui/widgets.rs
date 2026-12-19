@@ -745,3 +745,131 @@ pub(crate) fn rhythm_tip_text(wd: usize, hour: usize, count: i64, total: i64) ->
         share_text(count, total)
     )
 }
+
+// ===== 汇总读数卡（Widget::StatCards）的几何 =====
+// 画、命中与内容高度三处读同一份：卡片高度、列数、每格的矩形都从下面这几个函数来。
+
+/// 一张汇总卡片的高度（标题 / 大号主读数+单位 / 副说明 三行）。与主界面顶部的五张统计卡同一种比例。
+pub(crate) const PV_STAT_CARD_H: f32 = 84.0;
+/// 卡片之间的横、纵间隙。
+pub(crate) const PV_STAT_CARD_GAP: f32 = 10.0;
+/// 一张卡最窄能压到多少：再窄标题和数字就该换行了，所以宁可少放一张。
+pub(crate) const PV_STAT_CARD_MIN_W: f32 = 150.0;
+
+/// 一行放几张：按可用宽算，至少 1 张、至多 `n` 张（不放大地硬撑满一行）。
+pub(crate) fn stat_card_per_row(w: f32, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let fit = ((w + PV_STAT_CARD_GAP) / (PV_STAT_CARD_MIN_W + PV_STAT_CARD_GAP)).floor();
+    (fit.max(1.0) as usize).min(n)
+}
+
+/// `n` 张卡在 `w` 宽里排成 `rows` 行时总共占多高（`emit` 用它推进 y，画只读 POp 的矩形）。
+pub(crate) fn stat_cards_height(w: f32, n: usize) -> f32 {
+    let per_row = stat_card_per_row(w, n);
+    if per_row == 0 {
+        return 0.0;
+    }
+    let rows = n.div_ceil(per_row);
+    rows as f32 * PV_STAT_CARD_H + (rows.saturating_sub(1)) as f32 * PV_STAT_CARD_GAP
+}
+
+/// 每张卡的矩形（先行后列，与 `cards` 的下标一一对应）。
+pub(crate) fn stat_card_rects(r: D2D_RECT_F, n: usize) -> Vec<D2D_RECT_F> {
+    let per_row = stat_card_per_row(r.right - r.left, n);
+    if per_row == 0 {
+        return Vec::new();
+    }
+    let row_w = r.right - r.left;
+    let tile_w = ((row_w - (per_row as f32 - 1.0) * PV_STAT_CARD_GAP) / per_row as f32).max(1.0);
+    (0..n)
+        .map(|i| {
+            let row = i / per_row;
+            let col = i % per_row;
+            rect(
+                r.left + col as f32 * (tile_w + PV_STAT_CARD_GAP),
+                r.top + row as f32 * (PV_STAT_CARD_H + PV_STAT_CARD_GAP),
+                tile_w,
+                PV_STAT_CARD_H,
+            )
+        })
+        .collect()
+}
+
+// ===== 日历热力图（Widget::Heatmap）的几何 =====
+
+/// 整块热力图卡片的高度（含标题、月份刻度、格子、图例）。
+pub(crate) const PV_HEATMAP_H: f32 = 236.0;
+/// 卡片左右内边距。
+pub(crate) const PV_HEAT_PAD_X: f32 = 20.0;
+/// 左侧星期文字那一列的宽度（一 / 三 / 五 / 日）。
+pub(crate) const PV_HEAT_WEEKDAY_W: f32 = 26.0;
+/// 月份刻度行到卡片顶边的距离（也是格子的顶边）。
+pub(crate) const PV_HEAT_GRID_TOP: f32 = 52.0;
+/// 图例色块边长与间隔。
+pub(crate) const PV_HEAT_SWATCH: f32 = 12.0;
+pub(crate) const PV_HEAT_SWATCH_GAP: f32 = 4.0;
+
+/// 热力图网格的几何：画格、悬停命中与月份刻度定位共用这一份。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeatGeom {
+    /// 网格左上角与整体宽高（`step * (cols-1) + cell` 宽，`step * 6 + cell` 高）。
+    pub(crate) grid: D2D_RECT_F,
+    /// 相邻两列（或两行）左/上边之间的距离。
+    pub(crate) step: f32,
+    /// 格子边长；`gap = step - cell`。
+    pub(crate) cell: f32,
+}
+
+/// 热力图网格：列数随数据来（窗口 53 列 ≈ 近 12 个月），格子大小由可用宽导出并封顶。
+/// 可用宽再窄也至少给 6px 的步距，宁可让调用方裁也不返回 0（0 会让除法炸）。
+pub(crate) fn heatmap_geom(r: D2D_RECT_F, cols: usize) -> HeatGeom {
+    let cols = cols.max(1);
+    let grid_left = r.left + PV_HEAT_PAD_X + PV_HEAT_WEEKDAY_W;
+    let avail = (r.right - PV_HEAT_PAD_X - grid_left).max(1.0);
+    let step = (avail / cols as f32).clamp(6.0, 22.0);
+    let gap = (step * 0.24).clamp(1.0, 4.5);
+    let cell = (step - gap).max(1.0);
+    let width = step * (cols - 1) as f32 + cell;
+    let height = step * 6.0 + cell;
+    HeatGeom {
+        grid: rect(grid_left, r.top + PV_HEAT_GRID_TOP, width, height),
+        step,
+        cell,
+    }
+}
+
+/// 第 `col` 列、第 `row` 行（0 = 周一）那一格的矩形。
+pub(crate) fn heatmap_cell_rect(g: &HeatGeom, col: usize, row: usize) -> D2D_RECT_F {
+    rect(
+        g.grid.left + col as f32 * g.step,
+        g.grid.top + row as f32 * g.step,
+        g.cell,
+        g.cell,
+    )
+}
+
+/// 指针落在哪一格：格子之间的缝不算（与 `slot_nearest` / `calendar_cell_at` 同一条口径）。
+pub(crate) fn heatmap_cell_at(g: &HeatGeom, cols: usize, x: f32, y: f32) -> Option<(usize, usize)> {
+    for col in 0..cols {
+        for row in 0..7 {
+            if hit(heatmap_cell_rect(g, col, row), x, y) {
+                return Some((col, row));
+            }
+        }
+    }
+    None
+}
+
+/// 强度档 → 主色叠在卡片上的 alpha：0 档不在这里（画空格子的底色），1..=4 越来越深。
+/// 越界值按最深一档画：渲染器不该因为数据多了一档就消失一块。
+pub(crate) fn heat_level_alpha(level: u8) -> f32 {
+    match level {
+        0 => 0.0,
+        1 => 0.22,
+        2 => 0.42,
+        3 => 0.68,
+        _ => 1.0,
+    }
+}

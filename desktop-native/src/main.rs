@@ -292,6 +292,9 @@ pub(crate) enum Ctl {
     PluginPage(u16),
     /// 插件页里能点的格子（返回、安装、视图控件、详情页按钮）。
     Pv,
+    /// 插件视图里只出悬停读数、不可点的格子（目前是日历热力图的日格）。
+    /// 用来让 tooltip 的等待计时有一个落点；光标保持箭头，不假装能点。
+    PvTip,
     /// 剪贴板管理页：三个模式页签、工具钮、行、搜索框。
     ClipTab(u8),
     ClipRow(u16),
@@ -477,6 +480,8 @@ struct App {
     /// 视图名 + 尺寸 + 滚动位置 —— 选中只影响画出来的底色。
     pv_targets: Vec<PvTarget>,
     pv_targets_key: Option<(String, u32, u32, i32)>,
+    /// 插件视图里只出悬停读数、不可点的格子（日历热力图的日格），与 pv_targets 同一趟重排。
+    pv_hot: Vec<D2D_RECT_F>,
     /// 指针此刻压在插件视图的哪一格（行 / 控件）。
     pv_hover: Option<PvTarget>,
     /// 正在拖的滚动条滑块（None = 没在拖）。
@@ -1084,6 +1089,10 @@ mod weekday_label_tests;
 #[cfg(test)]
 #[path = "tests/clip_tests.rs"]
 mod clip_tests;
+
+#[cfg(test)]
+#[path = "tests/hanzi_widget_tests.rs"]
+mod hanzi_widget_tests;
 
 #[cfg(test)]
 #[path = "tests/theme_drift_tests.rs"]

@@ -3,7 +3,7 @@
 //! 绘制与命中测试共用同一份 `POp`（避免两套坐标）；滚动、键盘分块、表格/图表/表单/分页的几何都在这里，
 //! 只有 `draw_vscroll` 是对外可见的那一个。
 use crate::*;
-use focusflow_core::ui_model::Widget;
+use focusflow_core::ui_model::{HeatGrid, StatCard, Widget};
 
 // ===== 插件视图（widget 树） =====
 
@@ -86,6 +86,17 @@ pub(crate) enum POp {
         labels: Vec<String>,
         points: Vec<i64>,
     },
+    /// 汇总读数卡：一排等宽小卡，纯展示（与图表一样不认领点击）。
+    StatCards {
+        rect: D2D_RECT_F,
+        cards: Vec<StatCard>,
+    },
+    /// 日历热力图：按周分列，纯展示 + 悬停读数；悬停由画格那一侧顺手记 tip，
+    /// 与图表同一口径不认领点击（不然一整块会吃掉下面控件的点击）。
+    Heatmap {
+        rect: D2D_RECT_F,
+        grid: HeatGrid,
+    },
 }
 
 impl POp {
@@ -100,7 +111,9 @@ impl POp {
             | POp::Select { rect, .. }
             | POp::Button { rect, .. }
             | POp::Table { rect, .. }
-            | POp::Chart { rect, .. } => *rect,
+            | POp::Chart { rect, .. }
+            | POp::StatCards { rect, .. }
+            | POp::Heatmap { rect, .. } => *rect,
         }
     }
 }
@@ -209,6 +222,27 @@ pub(crate) fn pv_targets_of(ops: &[POp]) -> Vec<PvTarget> {
                 }
             }
             _ => {}
+        }
+    }
+    out
+}
+
+/// 只出悬停读数、不可点的日格矩形（日历热力图）：给 tooltip 的等待计时一个落点。
+///
+/// 与 `pv_targets_of` 分开：那些是能点的格子（会亮手型），这些不是。
+/// 53 列 × 7 行都收进来（含今天之后的空格），缓存就不必因为跨了一天而失效；
+/// 真正的读数仍由画格那一侧按 cell.tip 决定。
+pub(crate) fn pv_hot_rects(ops: &[POp]) -> Vec<D2D_RECT_F> {
+    let mut out = Vec::new();
+    for op in ops {
+        if let POp::Heatmap { rect, grid } = op {
+            let cols = grid.columns.len();
+            let g = heatmap_geom(*rect, cols);
+            for col in 0..cols {
+                for row in 0..7 {
+                    out.push(heatmap_cell_rect(&g, col, row));
+                }
+            }
         }
     }
     out
@@ -770,6 +804,24 @@ pub(crate) fn emit(
             });
             *y += PV_CHART_H + 8.0;
         }
+        Widget::StatCards { cards } => {
+            // 空清单不占一行（不画一块没有内容的留白）。
+            if !cards.is_empty() {
+                let h = stat_cards_height(w, cards.len());
+                ops.push(POp::StatCards {
+                    rect: rect(x, *y, w, h),
+                    cards: cards.clone(),
+                });
+                *y += h + 8.0;
+            }
+        }
+        Widget::Heatmap(grid) => {
+            ops.push(POp::Heatmap {
+                rect: rect(x, *y, w, PV_HEATMAP_H),
+                grid: grid.clone(),
+            });
+            *y += PV_HEATMAP_H + 8.0;
+        }
         Widget::Row { children } => {
             // 横排：按每个子控件的自然宽度从左往右摆，放不下就换行。
             // 从前这里是"先按纵向堆"—— 作者写的一整排按钮与筛选框于是各占一行：
@@ -887,6 +939,20 @@ pub(crate) fn select_menu_geom(
 /// 的小白卡——与「点了没反应 / 控件坏了」分不开。与图表空数据写「暂无数据」同一条。
 pub(crate) fn empty_select_note(options: usize) -> Option<&'static str> {
     (options == 0).then_some("没有可选项")
+}
+
+/// 下拉框收起时该显示的文字：拿当前 `value` 去 `options` 里查它自己的 `label`。
+///
+/// `value` 是稳定的 ASCII 键（`today` / `all` / 分类 id），中文是 `options` 里的标签。
+/// 从前值框直接画 `value`：下拉里明明是「今日 / 全部」，收起后却露出 `all`，
+/// 用户看到的是一个自己没选过的英文词。查不到（视图换了一拍、选项被删）才退回原值，
+/// 不空着也不猜。弹窗字段（`FormField.options`）与内置页下拉共用这一个口径。
+pub(crate) fn select_label<'a>(value: &'a str, options: &'a [(String, String)]) -> &'a str {
+    options
+        .iter()
+        .find(|(v, _)| v == value)
+        .map(|(_, label)| label.as_str())
+        .unwrap_or(value)
 }
 
 /// 这个下拉菜单归不归当前页面：`PvSelect.plugin` 存的是页面的稳定 id，
