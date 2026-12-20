@@ -287,6 +287,12 @@ pub(crate) fn prune_orphan_devices(conn: &Connection) -> Result<usize, String> {
 pub fn vacuum_path(path: &Path) -> bool {
     let result = (|| -> anyhow::Result<()> {
         let conn = connection::open_rw(path)?;
+        // 旧库或表被手工删过的库可能没有 meta 表：缺少它时压缩后的时间戳写不进去，
+        // last_vacuum_stamp 每次报错→vacuum_due 永远按到期处理→每次启动重复全库 VACUUM。
+        // 维护路径顺手补建这张小表（与 connection::ensure_schema 的定义一致）。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
+        )?;
         conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
         conn.execute("VACUUM;", [])?;
         conn.execute("PRAGMA optimize;", [])?;

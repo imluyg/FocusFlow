@@ -429,6 +429,34 @@ fn auto_vacuum_treats_subday_future_stamp_as_due() {
     );
 }
 
+/// 缺 meta 表的旧库压缩后必须补上时间戳，否则 vacuum_due 每次都按到期处理，自动 VACUUM 永远重复。
+#[test]
+fn vacuum_restores_missing_meta_table_so_timestamp_is_recorded() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("vacuum_missing_meta");
+    let cur = Local::now().year();
+    let path = paths::year_db_path(cur);
+    {
+        let conn = connection::open_rw(&path).expect("建当年库");
+        connection::ensure_schema(&conn, cur).expect("建表");
+        conn.execute_batch("DROP TABLE meta;")
+            .expect("模拟旧库没有 meta 表");
+    }
+    assert!(
+        super::super::cleanup::vacuum_due(&path, 7),
+        "没有 meta 表时读不到上次压缩戳，本轮按到期处理"
+    );
+    assert!(vacuum_path(&path), "压缩应成功");
+    assert!(
+        last_vacuum_stamp(&path).unwrap().is_some(),
+        "压缩后应补建 meta 并写入 last_vacuum"
+    );
+    assert!(
+        !super::super::cleanup::vacuum_due(&path, 7),
+        "写上了新鲜时间戳，下一轮不应再把同一库判成到期"
+    );
+}
+
 /// 保留天数这把尺子（随函数从命令行搬过来：界面上的「按日期清理」用的是同一份）。
 #[test]
 fn keep_days_argument_is_bounded() {
