@@ -103,7 +103,8 @@ pub fn reset_all_data() -> MaintenanceReport {
         }
     }
     queries::invalidate_years_cache();
-    if report.failed_years.is_empty() && report.failed_aux.is_empty() {
+    if report.dir_error.is_none() && report.failed_years.is_empty() && report.failed_aux.is_empty()
+    {
         tracing::info!(
             "已清空全部统计数据（键鼠/活跃时长/前台应用 {} 行 + 汉字统计 {} 行）",
             report.deleted,

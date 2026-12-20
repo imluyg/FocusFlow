@@ -481,6 +481,27 @@ fn keep_days_argument_is_bounded() {
     assert!(parse_keep_days("999999").unwrap_err().contains("--reset"));
 }
 
+/// 数据目录枚举失败时 reset 不能打「已清空全部统计数据」：年度库一套都没碰，
+/// 成功日志却会说全清空了（incomplete 为 true 也挡不住只盯着日志的人）。
+#[test]
+fn reset_does_not_log_all_cleared_when_data_dir_is_unreadable() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let scratch = crate::paths::test_app_dir("reset_enum_fail_log");
+    let file = scratch.path().join("not_a_dir");
+    std::fs::write(&file, b"x").unwrap();
+    crate::paths::set_app_dir(&file);
+    let (report, logs) = crate::logger::capture_logs(reset_all_data);
+    crate::paths::set_app_dir(crate::paths::test_scratch_app_dir());
+    assert!(
+        report.dir_error.is_some(),
+        "夹具前提：年度库枚举失败: {report:?}"
+    );
+    assert!(
+        !logs.iter().any(|m| m.contains("已清空全部统计数据")),
+        "年度库一套没碰却打了全部清空成功日志: {logs:?}"
+    );
+}
+
 /// `--cleanup` 的成功读数要让人判断得了后果：删到哪天、单位是什么、动了哪几个年度库。
 /// 旧句子只有「已删除 30 天前的记录 5,782 条」，而 2026-10-26 实测那是 **1,166,643 次活动**
 /// ——`deleted` 数的是"每天每键一行"。这条命令又天天挂在计划任务上，"删到哪天"正是它
