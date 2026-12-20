@@ -2472,6 +2472,26 @@ def cmd_self_test() -> int:
             and (bad_mark_dir / "marks.jsonl").is_dir(),
             (mark_dir_rc, mark_err.getvalue()),
         )
+        # --repair-session 遇到 events.jsonl 是同名目录：在改写 report/status 前报错退 1，不抛 traceback。
+        repair_ev_out = td_path / "session_repair_events_dir"
+        rmon_ev = Monitor(ns, DBReader(render_db), repair_ev_out, exe=None)
+        rmon_ev.observe()
+        rmon_ev.finalize("stopped")
+        status_before_bytes = (repair_ev_out / "status.json").read_bytes()
+        repair_ev = repair_ev_out / "events.jsonl"
+        repair_ev.unlink()
+        repair_ev.mkdir()
+        repair_ev_err = io.StringIO()
+        with contextlib.redirect_stderr(repair_ev_err):
+            repair_ev_rc = cmd_repair_session(str(repair_ev_out))
+        ok(
+            "repair-session rejects events.jsonl directory before rewriting status",
+            repair_ev_rc == 1
+            and "events.jsonl 不是普通文件" in repair_ev_err.getvalue()
+            and repair_ev.is_dir()
+            and (repair_ev_out / "status.json").read_bytes() == status_before_bytes,
+            (repair_ev_rc, repair_ev_err.getvalue()),
+        )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
 
@@ -2488,6 +2508,11 @@ def cmd_repair_session(session_dir: str) -> int:
         report = render_report(summary)
     except Exception as exc:  # noqa: BLE001
         print(f"[HANZI-WATCH][ERROR] 读取 summary.json 或渲染报告失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    # 先确认 events.jsonl 不是目录等非普通文件，避免已改写 report/status 后才在追加 stop 事件时抛异常。
+    events_path = out / "events.jsonl"
+    if events_path.exists() and not events_path.is_file():
+        print(f"[HANZI-WATCH][ERROR] 事件文件 events.jsonl 不是普通文件：{events_path}", file=sys.stderr)
         return 1
     tmp = out / "report.md.tmp"
     tmp.write_text(report, encoding="utf-8")
@@ -2540,7 +2565,6 @@ def cmd_repair_session(session_dir: str) -> int:
         status["delayed_increment"] = summary["delayed_increment"]
     write_json_atomic(status_path, status)
 
-    events_path = out / "events.jsonl"
     has_stop = False
     prefix_newline = False
     if events_path.is_file():
