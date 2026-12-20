@@ -738,6 +738,8 @@ class Monitor:
                 self._marks_error_logged = True
                 self.emit("mark_read_error", error=str(exc))
             return
+        # 读成功即恢复：下一次再读不到是新的故障，要重新留一条 mark_read_error。
+        self._marks_error_logged = False
         lines = text.splitlines()
         ended_with_newline = text.endswith(("\n", "\r"))
         if len(lines) < self._marks_seen:  # 文件被截短：从头再读
@@ -2125,6 +2127,33 @@ def cmd_self_test() -> int:
             "invalid UTF-8 in marks file is skipped without crashing and later marks load",
             umarks == ["good"] and any("JSONDecodeError" in e for e in utf_invalid),
             (umarks, utf_invalid),
+        )
+        # 标记文件暂时读不到时只记一次事件；恢复成功后再坏，应再次留痕。
+        err_out = td_path / "session_mark_read_err"
+        err_out.mkdir()
+        err_marks = err_out / "marks.jsonl"
+        err_marks.mkdir()  # 同名目录：读它触发 OSError，不依赖文件锁
+        emon2 = Monitor(ns, DBReader(render_db), err_out, exe=None)
+        emon2.process_marks()
+        err_marks.rmdir()
+        err_marks.write_text(json.dumps({"ts": good_ts, "iso": iso_from_epoch(good_ts), "mark": "ok"}, ensure_ascii=False) + "\n", encoding="utf-8")
+        emon2.process_marks()
+        err_marks.unlink()
+        err_marks.mkdir()
+        emon2.process_marks()
+        emon2.events_file.close()
+        mark_read_errors = []
+        for raw_line in (err_out / "events.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("kind") == "mark_read_error":
+                mark_read_errors.append(event)
+        ok(
+            "mark read error event is emitted again after a successful read in between",
+            len(mark_read_errors) == 2,
+            len(mark_read_errors),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
