@@ -57,6 +57,16 @@ DEFAULT_HASH_EVERY_SEC = 30.0
 DEFAULT_INTEGRITY_EVERY_SEC = 300.0
 DEFAULT_STATUS_EVERY_SEC = 2.0
 DEFAULT_BURST_GAP_SEC = 3.0
+WIN_ERROR_NO_MORE_FILES = 18
+
+
+def _toolhelp_next_is_end(win_error: int) -> bool:
+    """Toolhelp 遍历结束的唯一合法判据：ERROR_NO_MORE_FILES（Win32 18）。
+
+    其它错误表示枚举被中途截断；必须返回 None 让上层保留上一份完整快照，
+    不能返回半张表——那会让 FocusFlow 进程凭空消失、前台应用变成 pid:N。
+    """
+    return win_error == WIN_ERROR_NO_MORE_FILES
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +167,10 @@ if IS_WINDOWS:
             out: dict[int, str] = {}
             while True:
                 out[int(entry.th32ProcessID)] = entry.szExeFile
+                ctypes.set_last_error(0)
                 if not _k32.Process32NextW(snap, ctypes.byref(entry)):
+                    if not _toolhelp_next_is_end(ctypes.get_last_error()):
+                        return None
                     break
             return out
         finally:
@@ -2233,6 +2246,29 @@ def cmd_self_test() -> int:
             pmis_kinds.count("process_path_mismatch") == 2,
             pmis_kinds,
         )
+        # Toolhelp 遍历中途失败（非 ERROR_NO_MORE_FILES）必须判为枚举失败，不能交回半张表。
+        if IS_WINDOWS:
+            orig_next_proc = _k32.Process32NextW  # type: ignore[name-defined]
+
+            def abort_next_w(_snap: Any, _entry: Any) -> int:
+                ctypes.set_last_error(5)
+                return 0
+
+            ctypes.set_last_error(0)
+            _k32.Process32NextW = abort_next_w  # type: ignore[name-defined]
+            try:
+                partial_processes = list_processes()
+            finally:
+                _k32.Process32NextW = orig_next_proc  # type: ignore[name-defined]
+            ok(
+                "truncated process enumeration returns failure rather than a partial map",
+                partial_processes is None
+                and _toolhelp_next_is_end(WIN_ERROR_NO_MORE_FILES)
+                and not _toolhelp_next_is_end(5),
+                partial_processes if partial_processes is None else len(partial_processes),
+            )
+        else:
+            ok("truncated process enumeration returns failure rather than a partial map", True)
     print(f"SELF_TEST_OK {checks} checks")
     return 0
 
