@@ -1398,15 +1398,21 @@ def cmd_once(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         integrity = f"error: {type(exc).__name__}: {exc}"
     today = _local_now().strftime("%Y-%m-%d")
+    integrity_ok = integrity == "ok"
     out = {
-        "ok": True,
+        "ok": integrity_ok,
         "checked_at": iso_now(),
         "db": {"path": str(db_path), "read_only": True, "integrity": integrity, **summarize_rows(rows, today)},
         "process": {"watched_exe": str(exe) if exe else None, "pids": pids, "paths": paths, "exe_sha256": exe_hash},
         "foreground_app": fg,
         "idle_ms": idle_ms(),
     }
+    if not integrity_ok:
+        # `--once` 是诊断命令：读得出部分行不等于库健康，完整性没过不能报 ok 并退 0。
+        out["error"] = f"数据库完整性检查未通过：{integrity}"
     print(json.dumps(out, ensure_ascii=False, indent=2))
+    if not integrity_ok:
+        return 1
     return 0 if (not exe or pids) else 2
 
 
@@ -1622,6 +1628,33 @@ def cmd_self_test() -> int:
             and "RuntimeError" in fallback_report
             and '"kind":"stop"' in (render_out / "events.jsonl").read_text(encoding="utf-8"),
             (fallback_report[:160], (render_out / "summary.json").is_file()),
+        )
+        # --once 是诊断命令：quick_check 不是 ok 时不能报 ok=true 并退 0（哪怕部分行读得出来）。
+        import contextlib
+        import io
+
+        good_buf = io.StringIO()
+        with contextlib.redirect_stdout(good_buf):
+            good_rc = cmd_once(argparse.Namespace(db=str(render_db), exe=None, config=None))
+        good_payload = json.loads(good_buf.getvalue())
+        orig_quick = DBReader.quick_check
+        DBReader.quick_check = lambda self: "*** in database main ***"
+        bad_buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(bad_buf):
+                bad_rc = cmd_once(argparse.Namespace(db=str(render_db), exe=None, config=None))
+        finally:
+            DBReader.quick_check = orig_quick
+        bad_payload = json.loads(bad_buf.getvalue())
+        ok(
+            "--once is not ok / exits non-zero when quick_check is not ok",
+            good_rc == 0
+            and good_payload.get("ok") is True
+            and bad_rc == 1
+            and bad_payload.get("ok") is False
+            and bad_payload.get("db", {}).get("rows") == 1
+            and "完整性" in bad_payload.get("error", ""),
+            (good_rc, good_payload.get("ok"), bad_rc, bad_payload.get("ok"), bad_payload.get("error")),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
