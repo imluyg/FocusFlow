@@ -688,12 +688,14 @@ class Monitor:
         if not self.marks_path.exists():
             return
         try:
-            lines = self.marks_path.read_text(encoding="utf-8").splitlines()
+            text = self.marks_path.read_text(encoding="utf-8")
         except OSError as exc:
             if not self._marks_error_logged:
                 self._marks_error_logged = True
                 self.emit("mark_read_error", error=str(exc))
             return
+        lines = text.splitlines()
+        ended_with_newline = text.endswith(("\n", "\r"))
         if len(lines) < self._marks_seen:  # 文件被截短：从头再读
             self._marks_seen = 0
         while self._marks_seen < len(lines):
@@ -704,7 +706,14 @@ class Monitor:
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
-                break  # 可能正在写入半行，下一拍再读
+                # 只有「最后一行且还没换行」才可能是正在写的半行，下一拍再读；
+                # 已经换行的坏行若也 break，会永远卡在这里，后面的合法标记全读不到。
+                if self._marks_seen == len(lines) - 1 and not ended_with_newline:
+                    break
+                bad_line = self._marks_seen + 1
+                self._marks_seen += 1
+                self.emit("mark_invalid", line=bad_line, error="JSONDecodeError")
+                continue
             self._marks_seen += 1
             if not isinstance(rec, dict) or not isinstance(rec.get("mark"), str):
                 continue
@@ -879,8 +888,9 @@ class Monitor:
                     f"{self.burst_window_sec:.0f} 秒内累计新增达到 {rolling_sum} 字（阈值 {self.burst_limit}）；若非极速连续输入/粘贴，请核查。",
                     {"window_sec": self.burst_window_sec, "sum": rolling_sum, "threshold": self.burst_limit, "foreground": fg},
                 )
-            if self.should_stop:
-                break
+            # 即使 `stop_on_alert` 已置位，也要把同一拍里其余增长行记完再停：
+            # `last_rows` 已经整表换成新快照，半途 break 会让没进 observed_increment/
+            # delta_log 的行在收尾对账时变成「账不平」，报告也会少算这一拍的新增。
 
         if increases:
             self.maybe_write_status(force=True)
@@ -1462,6 +1472,7 @@ def cmd_self_test() -> int:
             c.close()
             mark = {"ts": time.time(), "iso": iso_now(), "mark": "self-test 唯一标记"}
             with open(out_dir / "marks.jsonl", "a", encoding="utf-8") as f:
+                f.write("not-a-json\n")  # 已换行的坏行：应跳过且不妨碍后面的合法标记
                 f.write(json.dumps(mark, ensure_ascii=False) + "\n")
 
         th = threading.Thread(target=writer, daemon=True)
@@ -1476,10 +1487,40 @@ def cmd_self_test() -> int:
         ok("removal alert", "row_removed_or_decreased" in kinds, kinds)
         ok("accounting holds", summary["accounting_holds"] is True and summary["net_change"] == 2 and summary["observed_removed_total"] == 95, (summary["accounting_holds"], summary["net_change"], summary["observed_removed_total"]))
         ok("mark captured with interval increment", len(summary["marks"]) == 1 and summary["marks"][0]["mark"] == "self-test 唯一标记" and summary["marks"][0]["increment_before_next_mark"] >= 0, summary["marks"])
+        events_text = (out_dir / "events.jsonl").read_text(encoding="utf-8")
+        ok("malformed complete mark line skipped without blocking later marks", '"kind":"mark_invalid"' in events_text and len(summary["marks"]) == 1, summary["marks"])
         ok("report generated", (out_dir / "report.md").is_file() and "汉字统计日常监测报告" in (out_dir / "report.md").read_text(encoding="utf-8"))
         ok("events contain delta/burst? delta lines", sum(1 for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if '"kind":"delta"' in line) >= 3)
         ok("status stopped", json.loads((out_dir / "status.json").read_text(encoding="utf-8"))["state"] == "stopped")
         ok("baseline snapshot written", json.loads((out_dir / "baseline.json").read_text(encoding="utf-8"))["summary"]["total"] == 15)
+        # stop_on_alert：同一拍里两行都增长、第一行已触发 critical 时，余下的增长仍要
+        # 计入 observed_increment / 报告，不能半途 break 造成账不平。
+        stop_db = td_path / "stop_on_alert.db"
+        c = sqlite3.connect(stop_db)
+        c.execute("CREATE TABLE hanzi_counts (day TEXT NOT NULL, hour INTEGER NOT NULL, app TEXT NOT NULL, count INTEGER NOT NULL CHECK (count > 0), PRIMARY KEY (day, hour, app)) WITHOUT ROWID")
+        c.execute("INSERT INTO hanzi_counts VALUES (?,?,?,?)", (day, 1, "a.exe", 1))
+        c.execute("INSERT INTO hanzi_counts VALUES (?,?,?,?)", (day, 1, "b.exe", 1))
+        c.commit()
+        stop_ns = argparse.Namespace(**{**vars(ns), "stop_on_alert": True, "large_delta": 5})
+        stop_mon = Monitor(stop_ns, DBReader(stop_db), td_path / "session_stop", exe=None)
+        stop_mon.observe()
+        c.execute("UPDATE hanzi_counts SET count = count + 10 WHERE app IN ('a.exe','b.exe')")
+        c.commit()
+        c.close()
+        stop_mon.observe()
+        stop_summary = None
+        if stop_mon.should_stop:
+            stop_mon.finalize(stop_mon.stop_reason or "stopped")
+            stop_summary = json.loads((td_path / "session_stop" / "summary.json").read_text(encoding="utf-8"))
+        ok(
+            "stop_on_alert still accounts every increase in the same poll",
+            stop_summary is not None
+            and stop_summary["observed_increment"] == 20
+            and stop_summary["net_change"] == 20
+            and stop_summary["accounting_holds"] is True
+            and [a["kind"] for a in stop_summary["alerts"]].count("accounting_mismatch") == 0,
+            None if stop_summary is None else (stop_summary["observed_increment"], stop_summary["net_change"], stop_summary["accounting_holds"], [a["kind"] for a in stop_summary["alerts"]]),
+        )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
 
