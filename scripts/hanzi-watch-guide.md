@@ -38,6 +38,7 @@ python scripts/hanzi_watch.py --label <本次标签> \
 | `app_mismatch_large`（提示） | 单次新增 ≥ 25 字且归属应用 ≠ 当前前台进程 | 可能只是采样间隙刚切窗口；持续或大额不符才值得追 |
 
 **正常使用预期不触发任何告警**；普通打字、切应用、复制、粘贴（不计）、锁屏解锁、暂停恢复不会触发上述条件。
+采样延迟（如睡眠/卡顿后补读）产生的增量单独列出，不参与 `large_delta` / `delta_while_idle` / `burst_rate` 判断，避免把整段补读错当成瞬时高速输入。
 
 ## 三、建议优先尝试的 8 件事（按对可信度的重要性排序）
 
@@ -73,7 +74,7 @@ python scripts/hanzi_watch.py --label <本次标签> \
 
 ## 六、监测器自身验证记录（构建时，不等同于真实监测）
 
-- `python scripts/hanzi_watch.py --self-test`：纯逻辑 + SQLite 临时夹具 + 进程内真实轮询循环共 39 项断言通过；临时夹具在系统临时目录自动清理，不接触生产库。
+- `python scripts/hanzi_watch.py --self-test`：纯逻辑 + SQLite 临时夹具 + 进程内真实轮询循环共 40 项断言通过；临时夹具在系统临时目录自动清理，不接触生产库。
 - `python scripts/hanzi_watch.py --once ...`：对线上库做只读一次采样成功；只打印 JSON，不落盘、不进入持续监测。
 - 监测在您说「开始」之前不会启动；`--self-test` 与 `--once` 都不写 `logs/hanzi-watch/` 下的会话。
 - 首轮真实观察（会话 `logs/hanzi-watch/20261220-015924`，806 秒）结束后，修复了「未显式传 `--stop-file` 时 stop.flag 不生效」的缺陷（现默认监听会话目录的 `stop.flag`），并新增 `--repair-session <目录>` 从已落盘 `summary.json` 补出 `report.md` 与停止状态；自检 19 项重新通过。

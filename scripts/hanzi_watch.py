@@ -927,19 +927,22 @@ class Monitor:
                         f"新增 {delta} 字记在 {app} 名下，但当前前台进程是 {fg}（可能刚切过窗口；若持续不符请记录）。",
                         {"day": day, "hour": hour, "app": app, "delta": delta, "foreground": fg},
                     )
-            self.rolling.append((epoch, delta))
-            cutoff = epoch - self.burst_window_sec
-            while self.rolling and self.rolling[0][0] < cutoff:
-                self.rolling.popleft()
-            rolling_sum = sum(d for _t, d in self.rolling)
-            if not delayed and rolling_sum >= self.burst_limit and epoch - self._last_rate_alert_ts >= 30.0:
-                self._last_rate_alert_ts = epoch
-                self.alert(
-                    "burst_rate",
-                    "critical",
-                    f"{self.burst_window_sec:.0f} 秒内累计新增达到 {rolling_sum} 字（阈值 {self.burst_limit}）；若非极速连续输入/粘贴，请核查。",
-                    {"window_sec": self.burst_window_sec, "sum": rolling_sum, "threshold": self.burst_limit, "foreground": fg},
-                )
+                # 延迟采样里的增量不能进滚动窗口：它们被记在补读拍的时刻上，
+                # 单独看不会告警，却会在下一拍正常采样时凑满窗口触发 burst_rate
+                # 假严重告警（甚至带 stop_on_alert 提前结束）。报告里已单独列 delayed_increment。
+                self.rolling.append((epoch, delta))
+                cutoff = epoch - self.burst_window_sec
+                while self.rolling and self.rolling[0][0] < cutoff:
+                    self.rolling.popleft()
+                rolling_sum = sum(d for _t, d in self.rolling)
+                if rolling_sum >= self.burst_limit and epoch - self._last_rate_alert_ts >= 30.0:
+                    self._last_rate_alert_ts = epoch
+                    self.alert(
+                        "burst_rate",
+                        "critical",
+                        f"{self.burst_window_sec:.0f} 秒内累计新增达到 {rolling_sum} 字（阈值 {self.burst_limit}）；若非极速连续输入/粘贴，请核查。",
+                        {"window_sec": self.burst_window_sec, "sum": rolling_sum, "threshold": self.burst_limit, "foreground": fg},
+                    )
             # 即使 `stop_on_alert` 已置位，也要把同一拍里其余增长行记完再停：
             # `last_rows` 已经整表换成新快照，半途 break 会让没进 observed_increment/
             # delta_log 的行在收尾对账时变成「账不平」，报告也会少算这一拍的新增。
@@ -1296,7 +1299,7 @@ def render_report(s: dict[str, Any]) -> str:
     else:
         L.append("- 未能取得初始基线；本报告只包含进程/标记等有限信息。")
     if s.get("delayed_polls"):
-        L.append(f"- 有 {s['delayed_polls']} 次采样间隔超过预期（监测进程被挂起或数据库短暂不可读），期间累计新增 {s['delayed_increment']} 字不参与大增量/空闲告警判断，单独列出。")
+        L.append(f"- 有 {s['delayed_polls']} 次采样间隔超过预期（监测进程被挂起或数据库短暂不可读），期间累计新增 {s['delayed_increment']} 字不参与大增量/空闲/短时高速告警判断，单独列出。")
     L.append("")
 
     L.append("## 按应用汇总（观察期间新增）")
@@ -2046,6 +2049,24 @@ def cmd_self_test() -> int:
             and enum_kinds.count("process_enum_failed") == 1
             and enum_failures == 1,
             (enum_ok_before, enum_bad, enum_ok_after, enum_kinds, enum_failures),
+        )
+        # 延迟采样的大额增量不能进滚动窗口；否则下一拍正常采样会用它凑满阈值触发 burst_rate。
+        burst_ns = argparse.Namespace(**{**vars(ns), "burst_limit": 180, "stop_on_alert": False})
+        burst_out = td_path / "session_delayed_burst"
+        burst_mon = Monitor(burst_ns, DBReader(render_db), burst_out, exe=None)
+        dkey = ("2026-12-20", 1, "a.exe")
+        t0_epoch = time.time() - 30.0
+        t0_mono = time.monotonic() - 30.0
+        burst_mon._handle_db_success({dkey: 10}, t0_epoch, t0_mono)
+        burst_mon._handle_db_success({dkey: 210}, t0_epoch + 20.0, t0_mono + 20.0)  # 延迟 +200
+        burst_mon._handle_db_success({dkey: 211}, t0_epoch + 21.0, t0_mono + 21.0)  # 正常 +1
+        burst_kinds = [a["kind"] for a in burst_mon.alerts]
+        burst_delayed = burst_mon.delayed_increment
+        burst_mon.events_file.close()
+        ok(
+            "delayed poll increments do not feed the burst-rate rolling window",
+            burst_delayed == 200 and "burst_rate" not in burst_kinds and "large_delta" not in burst_kinds,
+            (burst_delayed, burst_kinds),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
