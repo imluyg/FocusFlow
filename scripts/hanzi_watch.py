@@ -1296,6 +1296,27 @@ def render_report(s: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # CLI 动作
 # ---------------------------------------------------------------------------
+def expand_configured_data_home(configured: str, app_dir: Path) -> Path:
+    """把 `[paths] data_home` 展开成绝对路径，与 core `paths::expand_configured_dir` 同一口径。
+
+    相对路径以程序目录为基准；Windows 的盘符相对 `C:foo` 与根相对 `\\foo` 不是相对路径。
+    观察器若直接把 `data_home` 交给 `Path`，相对写法会按启动时的 cwd 解析，去读一个不存在的
+    位置（随后悄悄回落到仓库/data 或别的候选）。
+    """
+    raw = configured.strip()
+    p = Path(raw)
+    if p.is_absolute():
+        return p
+    if IS_WINDOWS:
+        drive, tail = os.path.splitdrive(raw)
+        if drive:
+            return Path(drive + os.sep) / tail.lstrip("\\/")
+        if raw.startswith(("\\", "/")):
+            app_drive, _ = os.path.splitdrive(str(app_dir))
+            return Path(app_drive + os.sep) / raw.lstrip("\\/")
+    return app_dir / raw
+
+
 def resolve_db_path(args: argparse.Namespace) -> Path:
     if args.db:
         return Path(args.db).expanduser()
@@ -1321,7 +1342,8 @@ def resolve_db_path(args: argparse.Namespace) -> Path:
         except Exception:  # noqa: BLE001
             continue
         if data_home:
-            candidate = Path(data_home) / "data" / DB_FILE
+            app_dir = cfg_path.expanduser().resolve().parent
+            candidate = expand_configured_data_home(data_home, app_dir) / "data" / DB_FILE
             if candidate.is_file():
                 return candidate
     return SCRIPT_REPO / "data" / DB_FILE
@@ -1520,6 +1542,20 @@ def cmd_self_test() -> int:
             and stop_summary["accounting_holds"] is True
             and [a["kind"] for a in stop_summary["alerts"]].count("accounting_mismatch") == 0,
             None if stop_summary is None else (stop_summary["observed_increment"], stop_summary["net_change"], stop_summary["accounting_holds"], [a["kind"] for a in stop_summary["alerts"]]),
+        )
+        app_dir = td_path / "app"
+        cfg_ok = (
+            expand_configured_data_home("MyData", app_dir) == app_dir / "MyData"
+            and expand_configured_data_home(str(td_path / "absolute"), app_dir) == td_path / "absolute"
+        )
+        if IS_WINDOWS:
+            cfg_ok = cfg_ok and expand_configured_data_home("D:rel", app_dir) == Path("D:" + os.sep + "rel")
+            app_drive, _ = os.path.splitdrive(str(app_dir))
+            cfg_ok = cfg_ok and expand_configured_data_home(os.sep + "rooted", app_dir) == Path(app_drive + os.sep) / "rooted"
+        ok(
+            "configured data_home expands against app dir (relative/absolute/drive/root)",
+            cfg_ok,
+            (str(expand_configured_data_home("MyData", app_dir)), str(expand_configured_data_home("D:rel", app_dir))),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
