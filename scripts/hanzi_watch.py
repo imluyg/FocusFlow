@@ -1413,19 +1413,26 @@ def cmd_once(args: argparse.Namespace) -> int:
         integrity = f"error: {type(exc).__name__}: {exc}"
     today = _local_now().strftime("%Y-%m-%d")
     integrity_ok = integrity == "ok"
+    procs_ok = procs is not None
     out = {
-        "ok": integrity_ok,
+        "ok": integrity_ok and procs_ok,
         "checked_at": iso_now(),
         "db": {"path": str(db_path), "read_only": True, "integrity": integrity, **summarize_rows(rows, today)},
-        "process": {"watched_exe": str(exe) if exe else None, "pids": pids, "paths": paths, "exe_sha256": exe_hash},
+        "process": {"enumeration_ok": procs_ok, "watched_exe": str(exe) if exe else None, "pids": pids, "paths": paths, "exe_sha256": exe_hash},
         "foreground_app": fg,
         "idle_ms": idle_ms(),
     }
+    problems: list[str] = []
     if not integrity_ok:
         # `--once` 是诊断命令：读得出部分行不等于库健康，完整性没过不能报 ok 并退 0。
-        out["error"] = f"数据库完整性检查未通过：{integrity}"
+        problems.append(f"数据库完整性检查未通过：{integrity}")
+    if not procs_ok:
+        # 前台应用这一格填的是 process-enum-failed：诊断项没测成，同样不能算整体 ok。
+        problems.append("进程枚举失败：无法确认 FocusFlow 进程与前台应用")
+    if problems:
+        out["error"] = "；".join(problems)
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    if not integrity_ok:
+    if not (integrity_ok and procs_ok):
         return 1
     return 0 if (not exe or pids) else 2
 
@@ -1747,6 +1754,24 @@ def cmd_self_test() -> int:
             and bad_payload.get("db", {}).get("rows") == 1
             and "完整性" in bad_payload.get("error", ""),
             (good_rc, good_payload.get("ok"), bad_rc, bad_payload.get("ok"), bad_payload.get("error")),
+        )
+        # 进程枚举失败时 --once 也不能报 ok / 退 0：前台应用这一格并没有测成。
+        orig_once_list = globals()["list_processes"]
+        try:
+            globals()["list_processes"] = lambda: None
+            enum_buf = io.StringIO()
+            with contextlib.redirect_stdout(enum_buf):
+                enum_rc = cmd_once(argparse.Namespace(db=str(render_db), exe=None, config=None))
+        finally:
+            globals()["list_processes"] = orig_once_list
+        enum_payload = json.loads(enum_buf.getvalue())
+        ok(
+            "--once reports non-ok when process enumeration fails",
+            enum_rc == 1
+            and enum_payload.get("ok") is False
+            and enum_payload.get("process", {}).get("enumeration_ok") is False
+            and "进程枚举失败" in enum_payload.get("error", ""),
+            (enum_rc, enum_payload.get("ok"), enum_payload.get("error")),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
