@@ -423,6 +423,7 @@ class Monitor:
         self.last_hash_mono: float | None = None
         self.exe_hash_start: str | None = None
         self.exe_hash_current: str | None = None
+        self.exe_hash_ok: bool | None = None
         self._hash_alerted: set[str] = set()
         self.last_integrity_result: str | None = None
 
@@ -545,10 +546,16 @@ class Monitor:
                 "paths": dict(self.paths),
                 "exe_sha256": self.exe_hash_current,
                 "exe_sha256_at_start": self.exe_hash_start,
-            "event_count": self.process_count,
-            "enumeration_ok": self.process_enum_ok,
+                "exe_hash_ok": self.exe_hash_ok,
+                "event_count": self.process_count,
+                "enumeration_ok": self.process_enum_ok,
             },
-            "foreground": {"app": self.fg_app, "since": iso_from_epoch(time.time() - ((time.monotonic() - (self.fg_since_mono or time.monotonic())))) if self.fg_app else None},
+            "foreground": {
+                "app": self.fg_app,
+                "since": iso_from_epoch(
+                    time.time() - (time.monotonic() - self.fg_since_mono)
+                ) if self.fg_app and self.fg_since_mono is not None else (iso_now() if self.fg_app else None),
+            },
             "idle_ms": self.idle_ms,
             "delta_events": self.delta_events,
             "observed_increment": self.observed_increment,
@@ -610,9 +617,13 @@ class Monitor:
         try:
             digest = file_sha256(self.exe)
         except OSError as exc:
+            # 读不到时 exe_hash_current 还是上次的旧摘要，不能让它看起来像当前实测；
+            # status.process.exe_hash_ok 明确给 false，恢复成功后再回 true。
+            self.exe_hash_ok = False
             self.alert("exe_hash_unreadable", "warning", f"无法读取 FocusFlow.exe 计算哈希：{exc}", once_key="exe_hash_unreadable")
             return
         # 恢复读取后把「本轮已告警过读不到」清掉：下一次再读不到是新的故障。
+        self.exe_hash_ok = True
         self._once.discard("exe_hash_unreadable")
         if self.exe_hash_start is None:
             self.exe_hash_start = digest
@@ -1189,6 +1200,7 @@ class Monitor:
             "exe_path": str(self.exe) if self.exe else None,
             "exe_sha256_at_start": self.exe_hash_start,
             "exe_sha256_current": self.exe_hash_current,
+            "exe_hash_ok": self.exe_hash_ok,
             "baseline": self.baseline_summary,
             "final": final_summary,
             "integrity_final": integrity_final,
@@ -2345,6 +2357,33 @@ def cmd_self_test() -> int:
             and final_integrity_alerts[0]["severity"] == "critical"
             and str(final_summary.get("integrity_final", "")).startswith("error: boom"),
             (final_integrity_alerts, final_summary.get("integrity_final")),
+        )
+        # 哈希读不到时 status.process.exe_hash_ok=false（不把上一次旧摘要当当前实测），恢复后 true。
+        orig_fsha = globals()["file_sha256"]
+        hm = Monitor(ns, DBReader(render_db), td_path / "session_exe_hash_health", exe=hash_exe)
+        hm.check_exe_hash(force=True)
+        hash_ok_before = hm.status_payload("running")["process"].get("exe_hash_ok")
+
+        def locked_sha(_p: Any) -> str:
+            raise OSError("locked")
+
+        globals()["file_sha256"] = locked_sha
+        try:
+            hm.check_exe_hash(force=True)
+            hash_ok_during = hm.status_payload("running")["process"].get("exe_hash_ok")
+            hash_kinds = [a["kind"] for a in hm.alerts]
+        finally:
+            globals()["file_sha256"] = orig_fsha
+        hm.check_exe_hash(force=True)
+        hash_ok_after = hm.status_payload("running")["process"].get("exe_hash_ok")
+        hm.events_file.close()
+        ok(
+            "status process.exe_hash_ok is false while exe hash unreadable and true after recovery",
+            hash_ok_before is True
+            and hash_ok_during is False
+            and hash_ok_after is True
+            and hash_kinds.count("exe_hash_unreadable") == 1,
+            (hash_ok_before, hash_ok_during, hash_ok_after, hash_kinds),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
