@@ -1126,11 +1126,15 @@ class Monitor:
         integrity_final = self.last_integrity_result
         try:
             integrity_final = self.db.quick_check()
+            # 最终结论要写回 last_integrity_result：alert/最终 status.json 都读它，
+            # 否则收尾查出坏库时 status 仍显示上一次周期检查的 ok。
+            self.last_integrity_result = integrity_final
             self.emit("integrity", phase="final", result=integrity_final)
             if integrity_final != "ok":
                 self.alert("integrity_failed", "critical", f"结束时的完整性检查未通过：{integrity_final}", {"phase": "final", "result": integrity_final})
         except Exception as exc:  # noqa: BLE001
             integrity_final = f"error: {exc}"
+            self.last_integrity_result = integrity_final
             self.emit("integrity", phase="final", result=integrity_final)
             # 返回非 ok 的字符串时会发 critical 告警；quick_check 直接抛异常时同样
             # 是完整性结论不可信，不能只写进报告而漏掉告警（告警明细/计数也要一致）。
@@ -2384,6 +2388,20 @@ def cmd_self_test() -> int:
             and hash_ok_after is True
             and hash_kinds.count("exe_hash_unreadable") == 1,
             (hash_ok_before, hash_ok_during, hash_ok_after, hash_kinds),
+        )
+        # 收尾最终完整性结论必须写进最终 status.json 的 db.integrity_last，不能停留在周期 ok。
+        stmon = Monitor(ns, DBReader(render_db), td_path / "session_final_integrity_status", exe=None)
+        stmon.observe()
+        stmon.db.quick_check = lambda: "*** bad db ***"  # type: ignore[method-assign]
+        stmon.finalize("stopped")
+        st_status = json.loads((stmon.out_dir / "status.json").read_text(encoding="utf-8"))
+        st_summary = json.loads((stmon.out_dir / "summary.json").read_text(encoding="utf-8"))
+        ok(
+            "final integrity result is reflected in final status.json db.integrity_last",
+            st_status.get("state") == "stopped"
+            and st_status.get("db", {}).get("integrity_last") == "*** bad db ***"
+            and st_summary.get("integrity_final") == "*** bad db ***",
+            (st_status.get("db", {}).get("integrity_last"), st_summary.get("integrity_final")),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
