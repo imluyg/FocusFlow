@@ -1121,6 +1121,14 @@ class Monitor:
         except Exception as exc:  # noqa: BLE001
             integrity_final = f"error: {exc}"
             self.emit("integrity", phase="final", result=integrity_final)
+            # 返回非 ok 的字符串时会发 critical 告警；quick_check 直接抛异常时同样
+            # 是完整性结论不可信，不能只写进报告而漏掉告警（告警明细/计数也要一致）。
+            self.alert(
+                "integrity_failed",
+                "critical",
+                f"结束时的完整性检查失败：{integrity_final}",
+                {"phase": "final", "result": integrity_final},
+            )
 
         ended_epoch = time.time()
         mono_now = time.monotonic()
@@ -2316,6 +2324,27 @@ def cmd_self_test() -> int:
             and ne_kinds.count("process_enum_failed") == 1
             and ne_recovered,
             (ne_bad, ne_status_bad, ne_ok, ne_status_ok, ne_failures, ne_kinds, ne_recovered),
+        )
+        # 收尾 quick_check 直接抛异常也要像返回坏结果一样记 critical 告警，不能只写 error 字符串。
+        finmon = Monitor(ns, DBReader(render_db), td_path / "session_final_integrity_err", exe=None)
+        finmon.observe()
+
+        def boom_quick_check() -> str:
+            raise RuntimeError("boom")
+
+        finmon.db.quick_check = boom_quick_check  # type: ignore[method-assign]
+        finmon.finalize("stopped")
+        final_integrity_alerts = [
+            a for a in finmon.alerts
+            if a["kind"] == "integrity_failed" and a.get("details", {}).get("phase") == "final"
+        ]
+        final_summary = json.loads((finmon.out_dir / "summary.json").read_text(encoding="utf-8"))
+        ok(
+            "final integrity check exception raises integrity_failed alert like a bad result",
+            len(final_integrity_alerts) == 1
+            and final_integrity_alerts[0]["severity"] == "critical"
+            and str(final_summary.get("integrity_final", "")).startswith("error: boom"),
+            (final_integrity_alerts, final_summary.get("integrity_final")),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
