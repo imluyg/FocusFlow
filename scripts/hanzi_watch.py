@@ -397,6 +397,8 @@ class Monitor:
         self.should_stop = False
         self._finished = False
         self._finalizing = False
+        self.process_enum_ok: bool | None = None
+        self.process_enum_failures = 0
 
         self.baseline_rows: dict[tuple[str, int, str], int] | None = None
         self.baseline_summary: dict[str, Any] | None = None
@@ -528,7 +530,8 @@ class Monitor:
                 "paths": dict(self.paths),
                 "exe_sha256": self.exe_hash_current,
                 "exe_sha256_at_start": self.exe_hash_start,
-                "event_count": self.process_count,
+            "event_count": self.process_count,
+            "enumeration_ok": self.process_enum_ok,
             },
             "foreground": {"app": self.fg_app, "since": iso_from_epoch(time.time() - ((time.monotonic() - (self.fg_since_mono or time.monotonic())))) if self.fg_app else None},
             "idle_ms": self.idle_ms,
@@ -622,10 +625,23 @@ class Monitor:
     def poll_processes(self, mono: float) -> None:
         procs = list_processes()
         if procs is None:
-            if not self._proc_events_initialized:
-                self._proc_events_initialized = True
+            self._proc_events_initialized = True
+            if self.process_enum_ok is not False:
+                # 原先只在整轮会话第一次失败时发一条事件且永不告警；之后枚举坏掉
+                # 完全静默，status/summary 看起来仍正常。现在每次故障起点出提示级
+                # 告警（恢复后才重置），状态里也明确 enumeration_ok=false。
+                self.process_enum_ok = False
+                self.process_enum_failures += 1
                 self.emit("process_enum_failed")
+                self.alert(
+                    "process_enum_failed",
+                    "warning",
+                    "进程枚举失败：无法确认 FocusFlow 进程与前台应用（沿用上一份成功快照，若有）",
+                )
             return
+        if self.process_enum_ok is False:
+            self.emit("process_enum_recovered")
+        self.process_enum_ok = True
         # 枚举偶发失败时保留上一份成功快照：update_foreground 要靠它把 pid 翻成应用名，
         # 清成 None 会让同一枚前台 pid 这拍叫 pid:222、下拍又叫 probe.exe，白记一次切换。
         self.last_procs = procs
@@ -1149,6 +1165,7 @@ class Monitor:
             "delayed_increment": self.delayed_increment,
             "db_error_count": self.db_error_count,
             "process_event_count": self.process_count,
+            "process_enum_failures": self.process_enum_failures,
             "process_pids": list(self.pids),
             "process_paths": dict(self.paths),
             "options": {
@@ -1994,6 +2011,41 @@ def cmd_self_test() -> int:
             "markdown cell escaping doubles backslashes before escaping pipes and strips CRLF",
             escaped_md == expected_md,
             (escaped_md, expected_md),
+        )
+        # 实时监测：进程枚举坏掉应发一次提示告警并在 status 里标 enumeration_ok=false，恢复后重置。
+        orig_pe_list = globals()["list_processes"]
+        orig_pe_fg = globals()["foreground_pid"]
+        orig_pe_path = globals()["process_image_path"]
+        pe_out = td_path / "session_enum_alert"
+        try:
+            globals()["list_processes"] = lambda: {111: hash_exe.name}
+            globals()["foreground_pid"] = lambda: 111
+            globals()["process_image_path"] = lambda _pid: str(hash_exe)
+            pmon = Monitor(ns, DBReader(render_db), pe_out, exe=hash_exe)
+            pmon.poll_processes(time.monotonic())
+            enum_ok_before = pmon.process_enum_ok
+            globals()["list_processes"] = lambda: None
+            pmon.poll_processes(time.monotonic())
+            enum_bad = pmon.status_payload("running")["process"].get("enumeration_ok")
+            pmon.poll_processes(time.monotonic())  # 同一故障期不重复告警
+            globals()["list_processes"] = lambda: {111: hash_exe.name}
+            pmon.poll_processes(time.monotonic())
+            enum_ok_after = pmon.process_enum_ok
+            enum_kinds = [a["kind"] for a in pmon.alerts]
+            enum_failures = pmon.process_enum_failures
+        finally:
+            globals()["list_processes"] = orig_pe_list
+            globals()["foreground_pid"] = orig_pe_fg
+            globals()["process_image_path"] = orig_pe_path
+        pmon.events_file.close()
+        ok(
+            "live process enumeration failure alerts once and clears on recovery",
+            enum_ok_before is True
+            and enum_bad is False
+            and enum_ok_after is True
+            and enum_kinds.count("process_enum_failed") == 1
+            and enum_failures == 1,
+            (enum_ok_before, enum_bad, enum_ok_after, enum_kinds, enum_failures),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0

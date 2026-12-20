@@ -31,6 +31,7 @@ python scripts/hanzi_watch.py --label <本次标签> \
 | `delta_while_idle`（严重） | 计数出现时，系统距最后一次键鼠输入 ≥ max(3.5 秒, 1.5 秒 + 本次采样间隔) | 上屏计数需要刚发生的键入；闲置这么久后增长可疑 |
 | `row_removed_or_decreased`（严重） | 任一行计数变小或消失 | 重置、清理、导入、换库等非键入变化 |
 | `process_not_found/down/restarted`（严重） | 开始时找不到 FocusFlow；运行中进程消失或 PID 变化 | 程序没在跑或重启/崩溃，期间不会计数 |
+| `process_enum_failed`（提示） | 进程枚举失败（CreateToolhelp32Snapshot/Process32 遍历错误） | 无法核对 FocusFlow 进程与前台应用；沿用上一份成功快照，恢复后继续；同一故障期只提示一次 |
 | `exe_hash_changed`（严重） | 监测期间 FocusFlow.exe 的 SHA-256 改变 | 程序被替换/升级；旧实例状态可能不再对应磁盘文件 |
 | `integrity_failed`（严重） | `quick_check` 不是 `ok` | 数据库结构/页损坏信号，应保留现场排查 |
 | `db_read_error`（严重） | 连续 ≥ 3 次读取失败 | 库被替换/锁住/移走，监测读数中断 |
@@ -72,7 +73,7 @@ python scripts/hanzi_watch.py --label <本次标签> \
 
 ## 六、监测器自身验证记录（构建时，不等同于真实监测）
 
-- `python scripts/hanzi_watch.py --self-test`：纯逻辑 + SQLite 临时夹具 + 进程内真实轮询循环共 38 项断言通过；临时夹具在系统临时目录自动清理，不接触生产库。
+- `python scripts/hanzi_watch.py --self-test`：纯逻辑 + SQLite 临时夹具 + 进程内真实轮询循环共 39 项断言通过；临时夹具在系统临时目录自动清理，不接触生产库。
 - `python scripts/hanzi_watch.py --once ...`：对线上库做只读一次采样成功；只打印 JSON，不落盘、不进入持续监测。
 - 监测在您说「开始」之前不会启动；`--self-test` 与 `--once` 都不写 `logs/hanzi-watch/` 下的会话。
 - 首轮真实观察（会话 `logs/hanzi-watch/20261220-015924`，806 秒）结束后，修复了「未显式传 `--stop-file` 时 stop.flag 不生效」的缺陷（现默认监听会话目录的 `stop.flag`），并新增 `--repair-session <目录>` 从已落盘 `summary.json` 补出 `report.md` 与停止状态；自检 19 项重新通过。
