@@ -1199,6 +1199,24 @@ def _fmt_duration(seconds: float) -> str:
     return f"{s} 秒"
 
 
+def _percents(counts: list[int], total: int) -> list[float]:
+    """把各应用新增字数换成合计恰为 100.0% 的一位小数占比（最大余数法）。
+
+    逐行 `cnt * 100 / total` 各自四舍五入时，6 个等量应用各报 16.7%，合计 100.2%，
+    与报告同页「逐拍正增量之和 / 账一致」对不上。先按 0.1% 整数分配，再把不能整除的
+    剩余单位按余数从大到小（并列按原顺序）各补 1，保证显示合计恒为 100.0%。
+    """
+    if total <= 0 or not counts:
+        return [0.0 for _ in counts]
+    units = [c * 1000 for c in counts]
+    tenths = [u // total for u in units]
+    remaining = 1000 - sum(tenths)
+    order = sorted(range(len(counts)), key=lambda i: (-(units[i] % total), i))
+    for i in order[: max(0, remaining)]:
+        tenths[i] += 1
+    return [t / 10.0 for t in tenths]
+
+
 def render_report(s: dict[str, Any]) -> str:
     L: list[str] = []
     title = s.get("label") or s.get("session") or "汉字统计观察"
@@ -1242,8 +1260,9 @@ def render_report(s: dict[str, Any]) -> str:
         L.append("| 应用 | 新增字数 | 占比 |")
         L.append("|---|---:|---:|")
         total = max(1, s["observed_increment"])
-        for app, cnt in s["delta_by_app"].items():
-            L.append(f"| {_md_escape(app)} | {cnt} | {cnt * 100.0 / total:.1f}% |")
+        perc = _percents(list(s["delta_by_app"].values()), total)
+        for (app, cnt), pct in zip(s["delta_by_app"].items(), perc):
+            L.append(f"| {_md_escape(app)} | {cnt} | {pct:.1f}% |")
     else:
         L.append("观察期间没有检测到任何计数增量。")
     L.append("")
@@ -1845,6 +1864,17 @@ def cmd_self_test() -> int:
             "pid placeholder resolving to exe name is not counted as an app switch",
             rn_app == "probe.exe" and rn_changes == 0 and "pid:333" not in rn_durations,
             (rn_app, rn_changes, rn_durations),
+        )
+        # 报告里的应用占比显示合计必须是 100.0%，不能因逐行四舍五入变成 100.2%。
+        pct_summary = json.loads(json.dumps(clock_summary))
+        pct_summary["delta_by_app"] = {f"app{i}.exe": 1 for i in range(6)}
+        pct_summary["observed_increment"] = 6
+        pct_report = render_report(pct_summary)
+        pct_vals = [float(line.split("|")[3].strip().rstrip("%")) for line in pct_report.splitlines() if line.startswith("| app")]
+        ok(
+            "report application percentages sum to exactly 100.0% after rounding",
+            len(pct_vals) == 6 and round(sum(pct_vals), 1) == 100.0 and pct_vals == _percents([1, 1, 1, 1, 1, 1], 6),
+            pct_vals,
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
