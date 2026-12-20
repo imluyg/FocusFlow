@@ -1333,6 +1333,7 @@ def resolve_db_path(args: argparse.Namespace) -> Path:
     import configparser
 
     for cfg_path in cfg_candidates:
+        cfg_path = cfg_path.expanduser()
         if not cfg_path.is_file():
             continue
         parser = configparser.ConfigParser(interpolation=None)
@@ -1341,11 +1342,13 @@ def resolve_db_path(args: argparse.Namespace) -> Path:
             data_home = parser.get("paths", "data_home", fallback="").strip()
         except Exception:  # noqa: BLE001
             continue
+        # 第一份读得出来的配置就是权威来源（--config > FOCUSFLOW_CONFIG > 仓库）：
+        # 不能因为它的库暂时不存在就跳到下一候选 —— 那会让显式指定的配置失效，
+        # 静默监视另一个目录里的库；库缺失应在读取时报错。
+        app_dir = cfg_path.resolve().parent
         if data_home:
-            app_dir = cfg_path.expanduser().resolve().parent
-            candidate = expand_configured_data_home(data_home, app_dir) / "data" / DB_FILE
-            if candidate.is_file():
-                return candidate
+            return expand_configured_data_home(data_home, app_dir) / "data" / DB_FILE
+        return app_dir / "data" / DB_FILE
     return SCRIPT_REPO / "data" / DB_FILE
 
 
@@ -1556,6 +1559,35 @@ def cmd_self_test() -> int:
             "configured data_home expands against app dir (relative/absolute/drive/root)",
             cfg_ok,
             (str(expand_configured_data_home("MyData", app_dir)), str(expand_configured_data_home("D:rel", app_dir))),
+        )
+        # 显式 --config 的库暂时不存在时，不能落到环境变量里另一份 config 的库。
+        cfg1_dir = td_path / "cfg1"
+        cfg1_dir.mkdir()
+        cfg1 = cfg1_dir / "config.ini"
+        cfg1.write_text("[paths]\ndata_home = MissingHome\n", encoding="utf-8")
+        cfg2_dir = td_path / "cfg2"
+        cfg2_data = cfg2_dir / "Other" / "data"
+        cfg2_data.mkdir(parents=True)
+        sqlite3.connect(cfg2_data / DB_FILE).close()
+        cfg2 = cfg2_dir / "config.ini"
+        cfg2.write_text("[paths]\ndata_home = Other\n", encoding="utf-8")
+        env_db_saved = os.environ.pop("FOCUSFLOW_HANZI_DB", None)
+        env_cfg_saved = os.environ.get("FOCUSFLOW_CONFIG")
+        resolved_cfg = None
+        try:
+            os.environ["FOCUSFLOW_CONFIG"] = str(cfg2)
+            resolved_cfg = resolve_db_path(argparse.Namespace(db=None, config=str(cfg1)))
+        finally:
+            if env_db_saved is not None:
+                os.environ["FOCUSFLOW_HANZI_DB"] = env_db_saved
+            if env_cfg_saved is None:
+                os.environ.pop("FOCUSFLOW_CONFIG", None)
+            else:
+                os.environ["FOCUSFLOW_CONFIG"] = env_cfg_saved
+        ok(
+            "explicit --config stays authoritative even when its DB does not exist yet",
+            resolved_cfg == cfg1_dir / "MissingHome" / "data" / DB_FILE,
+            resolved_cfg,
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
