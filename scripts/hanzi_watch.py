@@ -1523,14 +1523,19 @@ def cmd_mark(text: str, session_dir: str) -> int:
             prefix_newline = bool(raw) and not raw.endswith((b"\n", b"\r"))
         except OSError:
             prefix_newline = False
-    with open(marks_path, "a", encoding="utf-8") as f:
-        # 上次写标记时中途崩掉可能留下没有换行的半行；直接追加会把新标记粘在半行后面，
-        # 两条都变坏而被 process_marks 跳过。先补换行，把已坏的半行与这条合法记录隔开。
-        if prefix_newline:
-            f.write("\n")
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+    try:
+        with open(marks_path, "a", encoding="utf-8") as f:
+            # 上次写标记时中途崩掉可能留下没有换行的半行；直接追加会把新标记粘在半行后面，
+            # 两条都变坏而被 process_marks 跳过。先补换行，把已坏的半行与这条合法记录隔开。
+            if prefix_newline:
+                f.write("\n")
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as exc:
+        # 会话目录里的 marks.jsonl 是目录/只读/被占用时，写标记命令不能直接 traceback。
+        print(f"[HANZI-WATCH][ERROR] 写标记失败（{marks_path}）：{exc}", file=sys.stderr)
+        return 1
     print(f"[HANZI-WATCH] mark recorded at {rec['iso']}: {text}")
     return 0
 
@@ -2453,6 +2458,19 @@ def cmd_self_test() -> int:
             and "不是目录" in err_buf.getvalue()
             and not_dir.is_file(),
             (mark_file_rc, main_file_rc, err_buf.getvalue()),
+        )
+        # 会话目录里 marks.jsonl 被建成同名目录时，cmd_mark 给干净错误退 1 而不是抛 IsADirectoryError。
+        bad_mark_dir = td_path / "session_mark_path_is_dir"
+        (bad_mark_dir / "marks.jsonl").mkdir(parents=True)
+        mark_err = io.StringIO()
+        with contextlib.redirect_stderr(mark_err):
+            mark_dir_rc = cmd_mark("标记", str(bad_mark_dir))
+        ok(
+            "cmd_mark reports clean error when marks.jsonl path is a directory",
+            mark_dir_rc == 1
+            and "写标记失败" in mark_err.getvalue()
+            and (bad_mark_dir / "marks.jsonl").is_dir(),
+            (mark_dir_rc, mark_err.getvalue()),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
