@@ -637,14 +637,14 @@ class Monitor:
             )
             self.emit("exe_hash", phase="changed", path=str(self.exe), sha256=digest)
 
-    def poll_processes(self, mono: float) -> None:
-        procs = list_processes()
+    def _track_process_enum(self, procs: dict[int, str] | None) -> bool:
+        """统一记录进程枚举健康度（有/无 --exe 两条观察分支都必须走这里）。
+
+        原先 poll_processes 的失败告警只覆盖指定 --exe 的分支；没给 --exe 时
+        observe() 直接 list_processes() 并只在成功时更新 last_procs，失败完全静默，
+        status.process.enumeration_ok 一直是 null。"""
         if procs is None:
-            self._proc_events_initialized = True
             if self.process_enum_ok is not False:
-                # 原先只在整轮会话第一次失败时发一条事件且永不告警；之后枚举坏掉
-                # 完全静默，status/summary 看起来仍正常。现在每次故障起点出提示级
-                # 告警（恢复后才重置），状态里也明确 enumeration_ok=false。
                 self.process_enum_ok = False
                 self.process_enum_failures += 1
                 self.emit("process_enum_failed")
@@ -653,10 +653,18 @@ class Monitor:
                     "warning",
                     "进程枚举失败：无法确认 FocusFlow 进程与前台应用（沿用上一份成功快照，若有）",
                 )
-            return
+            return False
         if self.process_enum_ok is False:
             self.emit("process_enum_recovered")
         self.process_enum_ok = True
+        return True
+
+    def poll_processes(self, mono: float) -> None:
+        procs = list_processes()
+        if not self._track_process_enum(procs):
+            self._proc_events_initialized = True
+            return
+        assert procs is not None
         # 枚举偶发失败时保留上一份成功快照：update_foreground 要靠它把 pid 翻成应用名，
         # 清成 None 会让同一枚前台 pid 这拍叫 pid:222、下拍又叫 probe.exe，白记一次切换。
         self.last_procs = procs
@@ -999,7 +1007,8 @@ class Monitor:
             self.poll_processes(mono)
         else:
             procs = list_processes()
-            if procs is not None:
+            if self._track_process_enum(procs):
+                assert procs is not None
                 self.last_procs = procs
             self.check_exe_hash()
         self.update_foreground(mono)
@@ -2269,6 +2278,45 @@ def cmd_self_test() -> int:
             )
         else:
             ok("truncated process enumeration returns failure rather than a partial map", True)
+        # 未指定 --exe 的默认观察也必须跟踪进程枚举失败/恢复，不能静默沿用旧快照。
+        orig_ne_list = globals()["list_processes"]
+        orig_ne_fg = globals()["foreground_pid"]
+        try:
+            globals()["list_processes"] = lambda: None
+            globals()["foreground_pid"] = lambda: 0
+            noexe = Monitor(ns, DBReader(render_db), td_path / "session_noexe_enum", exe=None)
+            noexe.observe()
+            ne_bad = noexe.process_enum_ok
+            ne_status_bad = noexe.status_payload("running")["process"].get("enumeration_ok")
+            globals()["list_processes"] = lambda: {7: "x.exe"}
+            noexe.observe()
+            ne_ok = noexe.process_enum_ok
+            ne_status_ok = noexe.status_payload("running")["process"].get("enumeration_ok")
+            ne_kinds = [a["kind"] for a in noexe.alerts]
+            ne_failures = noexe.process_enum_failures
+        finally:
+            globals()["list_processes"] = orig_ne_list
+            globals()["foreground_pid"] = orig_ne_fg
+        noexe.events_file.close()
+        ne_recovered = False
+        for raw_line in (noexe.out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("kind") == "process_enum_recovered":
+                ne_recovered = True
+        ok(
+            "exe-less live monitor tracks process enumeration failure and recovery",
+            ne_bad is False
+            and ne_status_bad is False
+            and ne_ok is True
+            and ne_status_ok is True
+            and ne_failures == 1
+            and ne_kinds.count("process_enum_failed") == 1
+            and ne_recovered,
+            (ne_bad, ne_status_bad, ne_ok, ne_status_ok, ne_failures, ne_kinds, ne_recovered),
+        )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
 
