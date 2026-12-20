@@ -729,7 +729,10 @@ class Monitor:
                 self.marks.clear()
             return
         try:
-            text = self.marks_path.read_text(encoding="utf-8")
+            # 写标记中途崩掉可能留下半个 UTF-8 多字节字符；严格解码会抛
+            # UnicodeDecodeError（不是 OSError），直接把观察循环带走。这里用替换字符
+            # 解码，坏行按 JSONDecodeError 跳过，后面的合法标记照样读。
+            text = self.marks_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             if not self._marks_error_logged:
                 self._marks_error_logged = True
@@ -2100,6 +2103,28 @@ def cmd_self_test() -> int:
             "status db.read_ok is false during read errors and true after recovery",
             read_ok_during_error is False and read_ok_after_recovery is True,
             (read_ok_during_error, read_ok_after_recovery),
+        )
+        # 标记文件里有写半截的非法 UTF-8 字节不能带走观察循环：坏行跳过，后续合法标记仍读。
+        bad_utf_out = td_path / "session_mark_bad_utf8"
+        bad_utf_out.mkdir()
+        good_utf_line = json.dumps({"ts": good_ts, "iso": iso_from_epoch(good_ts), "mark": "good"}, ensure_ascii=False).encode("utf-8") + b"\n"
+        (bad_utf_out / "marks.jsonl").write_bytes(b'\xff\xfe{"bad":1\n' + good_utf_line)
+        umon = Monitor(ns, DBReader(render_db), bad_utf_out, exe=None)
+        umon.process_marks()
+        umarks = [m["mark"] for m in umon.marks]
+        umon.events_file.close()
+        utf_invalid = []
+        for raw_line in (bad_utf_out / "events.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("kind") == "mark_invalid":
+                utf_invalid.append(str(event.get("error", "")))
+        ok(
+            "invalid UTF-8 in marks file is skipped without crashing and later marks load",
+            umarks == ["good"] and any("JSONDecodeError" in e for e in utf_invalid),
+            (umarks, utf_invalid),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
