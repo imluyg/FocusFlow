@@ -305,7 +305,7 @@ class BurstTracker:
         idle: int | None,
     ) -> dict[str, Any]:
         b = self._cur
-        if b is not None and b["_key"] == key and ts - b["end_ts"] <= self.gap:
+        if b is not None and b["_key"] == key and 0.0 <= ts - b["end_ts"] <= self.gap:
             b["total"] += delta
             b["events"] += 1
             b["end_ts"] = ts
@@ -347,7 +347,7 @@ class BurstTracker:
             "app": b["app"],
             "start": iso_from_epoch(b["start_ts"]),
             "end": iso_from_epoch(b["end_ts"]),
-            "duration_sec": round(b["end_ts"] - b["start_ts"], 2),
+            "duration_sec": round(max(0.0, b["end_ts"] - b["start_ts"]), 2),
             "total": b["total"],
             "events": b["events"],
             "max_single_delta": b["max_single_delta"],
@@ -1568,6 +1568,20 @@ def cmd_self_test() -> int:
     bt.add(101.0, ("2026-12-20", 1, "a.exe"), 3, "a.exe", True, 200)
     bt.add(103.0, ("2026-12-20", 1, "a.exe"), 4, "b.exe", False, 50)
     ok("burst merges within gap", len(bt.bursts) == 1 and bt.bursts[0]["total"] == 9 and bt.bursts[0]["fg_mismatch"] == 1, bt.bursts)
+    # 墙钟被往回调时，后到的早时间戳不能并进前一段（否则 end_ts < start_ts，duration 为负）。
+    bt_back = BurstTracker(gap_sec=3.0)
+    bt_key = ("2026-12-20", 1, "a.exe")
+    bt_now = time.time()
+    bt_back.add(bt_now + 3.0, bt_key, 2, "a.exe", True, 100)
+    bt_back.add(bt_now, bt_key, 3, "a.exe", True, 200)
+    bt_back_pub = [BurstTracker.public(b) for b in bt_back.bursts]
+    ok(
+        "backward clock timestamp starts a new burst with non-negative duration",
+        len(bt_back.bursts) == 2
+        and [b["total"] for b in bt_back_pub] == [2, 3]
+        and all(b["duration_sec"] >= 0 for b in bt_back_pub),
+        bt_back_pub,
+    )
 
     print("[self-test] sqlite fixture + live loop")
     with tempfile.TemporaryDirectory(prefix="ff_hanzi_watch_selftest_") as td:
