@@ -685,6 +685,13 @@ class Monitor:
             self.emit("foreground", previous=None, current=fg, initial=True)
             return
         if fg != self.fg_app:
+            if pid and self.fg_app == f"pid:{pid}":
+                # 同一个进程只是从「pid:N」占位名补成了真实 exe 名（刚启动/上次枚举失败）：
+                # 不是切换应用，保留起始时刻与累计时长，别把这段时间拆到假应用 pid:N 上。
+                prev = self.fg_app
+                self.fg_app = fg
+                self.emit("foreground", previous=prev, current=fg, renamed=True)
+                return
             if self.fg_since_mono is not None:
                 self.fg_durations[self.fg_app] += max(0.0, mono - self.fg_since_mono)
             prev = self.fg_app
@@ -1815,6 +1822,29 @@ def cmd_self_test() -> int:
             "final duration uses monotonic clock when wall clock rolls backward",
             9.0 <= clock_duration <= 12.0,
             (clock_duration, clock_summary.get("started_at"), clock_summary.get("ended_at")),
+        )
+        # 同一前台进程开始时只能查到 pid、下一拍才有 exe 名：这是补标签，不是切换应用。
+        orig_rn_list = globals()["list_processes"]
+        orig_rn_fg = globals()["foreground_pid"]
+        rn_out = td_path / "session_fg_rename"
+        try:
+            globals()["list_processes"] = lambda: {}
+            globals()["foreground_pid"] = lambda: 333
+            rn_mon = Monitor(ns, DBReader(render_db), rn_out, exe=None)
+            rn_mon.observe()
+            globals()["list_processes"] = lambda: {333: "probe.exe"}
+            rn_mon.observe()
+        finally:
+            globals()["list_processes"] = orig_rn_list
+            globals()["foreground_pid"] = orig_rn_fg
+        rn_app = rn_mon.fg_app
+        rn_changes = rn_mon.fg_changes
+        rn_durations = dict(rn_mon.fg_durations)
+        rn_mon.events_file.close()
+        ok(
+            "pid placeholder resolving to exe name is not counted as an app switch",
+            rn_app == "probe.exe" and rn_changes == 0 and "pid:333" not in rn_durations,
+            (rn_app, rn_changes, rn_durations),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
