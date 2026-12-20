@@ -66,8 +66,17 @@ struct DataHomeCache {
 /// 本次进程里「配置的数据目录用不了、已经回落到程序目录」这句话（`None` = 没回落）。
 ///
 /// 它跟着 [`DATA_HOME`] 一起作废：那件事实就是那一次解析留下的，换了 app_dir 或改口
-/// 钉死数据目录之后，旧的那句就不再描述本进程正在用的目录了。
-static DATA_HOME_FALLBACK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+/// 钉死数据目录之后，旧的那句就不再描述本进程正在用的目录了。与 `DATA_HOME` 一样
+/// 连同 app_dir 一起记：并发读者用旧 app_dir 写回的回落提示不能念给新数据根。
+static DATA_HOME_FALLBACK: OnceLock<Mutex<Option<DataHomeFallback>>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+struct DataHomeFallback {
+    /// 解析出这句回落提示时的 app_dir。
+    app: PathBuf,
+    /// 给界面/日志看的那句话。
+    note: String,
+}
 
 fn app_dir_override() -> &'static Mutex<Option<PathBuf>> {
     APP_DIR_OVERRIDE.get_or_init(|| Mutex::new(None))
@@ -77,7 +86,7 @@ fn data_home_cache() -> &'static Mutex<Option<DataHomeCache>> {
     DATA_HOME.get_or_init(|| Mutex::new(None))
 }
 
-fn data_home_fallback_slot() -> &'static Mutex<Option<String>> {
+fn data_home_fallback_slot() -> &'static Mutex<Option<DataHomeFallback>> {
     DATA_HOME_FALLBACK.get_or_init(|| Mutex::new(None))
 }
 
@@ -462,7 +471,10 @@ fn resolve_data_home_for(app: &Path) -> PathBuf {
             tracing::error!("{note}");
             *data_home_fallback_slot()
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(note);
+                .unwrap_or_else(|e| e.into_inner()) = Some(DataHomeFallback {
+                app: app.to_path_buf(),
+                note,
+            });
             None
         }
     };
@@ -498,7 +510,10 @@ fn resolve_data_home_for(app: &Path) -> PathBuf {
             // 这句同时交给启动时那条状态行（`desktop-native` 的 boot 状态）显示。
             *data_home_fallback_slot()
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(note);
+                .unwrap_or_else(|e| e.into_inner()) = Some(DataHomeFallback {
+                app: app.to_path_buf(),
+                note,
+            });
             app.to_path_buf()
         }
     }
@@ -509,10 +524,13 @@ fn resolve_data_home_for(app: &Path) -> PathBuf {
 /// 与 [`data_home`] 同一个口径：一次解析、一次运行只认一个数据目录，所以这条事实也是
 /// 进程级的，并且跟着那枚缓存一起作废（`None` = 当前生效的目录不是回落来的）。
 pub fn data_home_fallback_notice() -> Option<String> {
+    let app = app_dir();
     data_home_fallback_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+        .filter(|cached| cached.app == app)
+        .map(|cached| cached.note)
 }
 
 /// 建目录；失败时把路径与原因说出来。

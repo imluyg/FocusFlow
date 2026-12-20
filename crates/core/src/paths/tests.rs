@@ -223,6 +223,31 @@ fn data_home_cache_resolved_for_an_old_app_dir_does_not_leak_into_the_new_one() 
     );
 }
 
+/// 与 data_home 缓存同一条竞态：旧 app_dir 的解析者写回的「配置读不出来/数据目录不可用」
+/// 回落提示，不能念给刚切过去、配置完全正常的新 app_dir。
+#[test]
+fn a_fallback_notice_resolved_for_an_old_app_dir_does_not_leak_into_the_new_one() {
+    let _lock = test_app_dir_lock();
+    let app = test_app_dir("home_stale_notice");
+    let custom = app.path().join("custom_home");
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(
+        app.path().join("config.ini"),
+        format!("[paths]\ndata_home = {}\n", custom.display()),
+    )
+    .unwrap();
+    let stale_app = test_scratch_app_dir();
+    *data_home_fallback_slot().lock().unwrap() = Some(DataHomeFallback {
+        app: stale_app,
+        note: "旧哨兵的回落提示".to_string(),
+    });
+    assert_eq!(data_home(), custom);
+    assert!(
+        data_home_fallback_notice().is_none(),
+        "新 app_dir 的数据目录正常，旧 app_dir 的回落提示不能漏出来"
+    );
+}
+
 /// 两处插件目录的归属：内置跟程序目录，用户装的跟数据目录，运行时数据在数据目录的 `state/` 下。
 ///
 /// 这不是审美问题，是三条后果：
