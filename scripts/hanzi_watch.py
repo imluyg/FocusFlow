@@ -1402,7 +1402,19 @@ def cmd_mark(text: str, session_dir: str) -> int:
     out = Path(session_dir)
     out.mkdir(parents=True, exist_ok=True)
     rec = {"ts": time.time(), "iso": iso_now(), "mark": text}
-    with open(out / "marks.jsonl", "a", encoding="utf-8") as f:
+    marks_path = out / "marks.jsonl"
+    prefix_newline = False
+    if marks_path.is_file():
+        try:
+            raw = marks_path.read_bytes()
+            prefix_newline = bool(raw) and not raw.endswith((b"\n", b"\r"))
+        except OSError:
+            prefix_newline = False
+    with open(marks_path, "a", encoding="utf-8") as f:
+        # 上次写标记时中途崩掉可能留下没有换行的半行；直接追加会把新标记粘在半行后面，
+        # 两条都变坏而被 process_marks 跳过。先补换行，把已坏的半行与这条合法记录隔开。
+        if prefix_newline:
+            f.write("\n")
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -1875,6 +1887,20 @@ def cmd_self_test() -> int:
             "report application percentages sum to exactly 100.0% after rounding",
             len(pct_vals) == 6 and round(sum(pct_vals), 1) == 100.0 and pct_vals == _percents([1, 1, 1, 1, 1, 1], 6),
             pct_vals,
+        )
+        # 上次写标记留下的半行（无换行）不能吞掉下一条合法标记。
+        mark_dir = td_path / "session_mark_partial"
+        mark_dir.mkdir()
+        (mark_dir / "marks.jsonl").write_bytes(b'{"ts": 1, "mark": "partial')
+        mark_buf = io.StringIO()
+        with contextlib.redirect_stdout(mark_buf):
+            mark_rc = cmd_mark("after crash", str(mark_dir))
+        mark_lines = (mark_dir / "marks.jsonl").read_text(encoding="utf-8").splitlines()
+        second_mark = json.loads(mark_lines[1]) if len(mark_lines) >= 2 else {}
+        ok(
+            "new mark is written on a fresh line after a partial trailing line",
+            mark_rc == 0 and len(mark_lines) == 2 and second_mark.get("mark") == "after crash",
+            (mark_rc, mark_lines),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
