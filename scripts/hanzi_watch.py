@@ -1510,6 +1510,9 @@ def resolve_db_path(args: argparse.Namespace) -> Path:
 
 def cmd_mark(text: str, session_dir: str) -> int:
     out = Path(session_dir)
+    if out.exists() and not out.is_dir():
+        print(f"[HANZI-WATCH][ERROR] 会话输出路径不是目录：{out}", file=sys.stderr)
+        return 2
     out.mkdir(parents=True, exist_ok=True)
     rec = {"ts": time.time(), "iso": iso_now(), "mark": text}
     marks_path = out / "marks.jsonl"
@@ -2435,6 +2438,22 @@ def cmd_self_test() -> int:
                 repaired_status.get("alert_counts"),
             ),
         )
+        # --out-dir / --mark --session-dir 指向已有普通文件时给干净错误并退 2，不再抛 traceback。
+        not_dir = td_path / "not_a_directory.txt"
+        not_dir.write_text("占用", encoding="utf-8")
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            mark_file_rc = cmd_mark("m", str(not_dir))
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            main_file_rc = main(["--out-dir", str(not_dir), "--db", str(render_db)])
+        ok(
+            "file path used as session dir returns clean error exit 2 for monitor and mark",
+            mark_file_rc == 2
+            and main_file_rc == 2
+            and "不是目录" in err_buf.getvalue()
+            and not_dir.is_file(),
+            (mark_file_rc, main_file_rc, err_buf.getvalue()),
+        )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
 
@@ -2591,6 +2610,9 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = Path(args.out_dir)
     else:
         out_dir = SCRIPT_REPO / "logs" / "hanzi-watch" / _local_now().strftime("%Y%m%d-%H%M%S")
+    if out_dir.exists() and not out_dir.is_dir():
+        print(f"[HANZI-WATCH][ERROR] 输出路径不是目录：{out_dir}；请换一个新的会话目录", file=sys.stderr)
+        return 2
     if out_dir.exists() and (out_dir / "events.jsonl").exists():
         print(f"[HANZI-WATCH][ERROR] 输出目录已经有一次会话：{out_dir}；请换一个空目录或 --out-dir", file=sys.stderr)
         return 2
