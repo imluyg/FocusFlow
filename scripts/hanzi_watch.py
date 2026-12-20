@@ -901,7 +901,11 @@ class Monitor:
                 delayed_read=delayed,
                 poll_gap_sec=round(since_last, 2),
             )
-            self.bursts.add(epoch, key, delta, fg, fg_match, idle)
+            if not delayed:
+                # 连续输入段靠相邻采样的时间间隔合并；延迟补读的增量时间戳只代表「读到」的
+                # 时刻，既不能自成一拍连续段，也不能和下一拍正常增量拼成一段（否则报告会把
+                # 20 秒前积压的 200 字写成 1 秒内连续输入 201 字）。它只进 delayed_increment。
+                self.bursts.add(epoch, key, delta, fg, fg_match, idle)
 
             if not delayed:
                 if delta >= self.large_delta:
@@ -1299,7 +1303,7 @@ def render_report(s: dict[str, Any]) -> str:
     else:
         L.append("- 未能取得初始基线；本报告只包含进程/标记等有限信息。")
     if s.get("delayed_polls"):
-        L.append(f"- 有 {s['delayed_polls']} 次采样间隔超过预期（监测进程被挂起或数据库短暂不可读），期间累计新增 {s['delayed_increment']} 字不参与大增量/空闲/短时高速告警判断，单独列出。")
+        L.append(f"- 有 {s['delayed_polls']} 次采样间隔超过预期（监测进程被挂起或数据库短暂不可读），期间累计新增 {s['delayed_increment']} 字不参与大增量/空闲/短时高速告警判断，也不纳入连续输入段，单独列出。")
     L.append("")
 
     L.append("## 按应用汇总（观察期间新增）")
@@ -2067,6 +2071,18 @@ def cmd_self_test() -> int:
             "delayed poll increments do not feed the burst-rate rolling window",
             burst_delayed == 200 and "burst_rate" not in burst_kinds and "large_delta" not in burst_kinds,
             (burst_delayed, burst_kinds),
+        )
+        # 延迟补读的增量同样不能进连续输入段，避免把 20 秒积压写成 1 秒连续输入。
+        burst2_mon = Monitor(burst_ns, DBReader(render_db), td_path / "session_delayed_burst2", exe=None)
+        burst2_mon._handle_db_success({dkey: 10}, t0_epoch, t0_mono)
+        burst2_mon._handle_db_success({dkey: 210}, t0_epoch + 20.0, t0_mono + 20.0)
+        burst2_mon._handle_db_success({dkey: 211}, t0_epoch + 21.0, t0_mono + 21.0)
+        burst_totals = [b["total"] for b in burst2_mon.bursts.bursts]
+        burst2_mon.events_file.close()
+        ok(
+            "delayed poll increments are not merged into continuous typing bursts",
+            burst_totals == [1],
+            burst_totals,
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
