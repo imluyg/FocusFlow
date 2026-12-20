@@ -1490,7 +1490,13 @@ def cmd_once(args: argparse.Namespace) -> int:
     paths: dict[str, str | None] = {}
     exe_hash = None
     exe_hash_error = None
-    if exe is not None and exe.is_file():
+    exe_exists = exe.is_file() if exe is not None else None
+    exe_missing_error = None
+    if exe_exists is False:
+        # 显式指定了 --exe 却找不到文件：与「存在但读不了」一样是诊断失败，
+        # 不能因为下面 pids 恰好为空而只退 2（或名字碰巧匹配时退 0 且 ok=true）。
+        exe_missing_error = f"被监视程序不存在或不是普通文件：{exe}"
+    if exe_exists:
         try:
             exe_hash = file_sha256(exe)
         except OSError as exc:
@@ -1516,12 +1522,12 @@ def cmd_once(args: argparse.Namespace) -> int:
     today = _local_now().strftime("%Y-%m-%d")
     integrity_ok = integrity == "ok"
     procs_ok = procs is not None
-    ok_all = integrity_ok and procs_ok and exe_hash_error is None
+    ok_all = integrity_ok and procs_ok and exe_hash_error is None and exe_missing_error is None
     out = {
         "ok": ok_all,
         "checked_at": iso_now(),
         "db": {"path": str(db_path), "read_only": True, "integrity": integrity, **summarize_rows(rows, today)},
-        "process": {"enumeration_ok": procs_ok, "watched_exe": str(exe) if exe else None, "pids": pids, "paths": paths, "exe_sha256": exe_hash, "exe_sha256_error": exe_hash_error},
+        "process": {"enumeration_ok": procs_ok, "watched_exe": str(exe) if exe else None, "exe_exists": exe_exists, "pids": pids, "paths": paths, "exe_sha256": exe_hash, "exe_sha256_error": exe_hash_error},
         "foreground_app": fg,
         "idle_ms": idle_ms(),
     }
@@ -1534,6 +1540,8 @@ def cmd_once(args: argparse.Namespace) -> int:
         problems.append("进程枚举失败：无法确认 FocusFlow 进程与前台应用")
     if exe_hash_error is not None:
         problems.append(f"读取被监视程序哈希失败：{exe_hash_error}")
+    if exe_missing_error is not None:
+        problems.append(exe_missing_error)
     if problems:
         out["error"] = "；".join(problems)
     print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -2168,6 +2176,31 @@ def cmd_self_test() -> int:
             "mark read error event is emitted again after a successful read in between",
             len(mark_read_errors) == 2,
             len(mark_read_errors),
+        )
+        # --exe 指向不存在的路径时是诊断失败，不能因为同名进程恰好存在就报 ok=true / 退 0。
+        orig_miss_list = globals()["list_processes"]
+        orig_miss_fg = globals()["foreground_pid"]
+        orig_miss_path = globals()["process_image_path"]
+        missing_watched = td_path / "MissingFocusFlow.exe"
+        try:
+            globals()["list_processes"] = lambda: {999: missing_watched.name}
+            globals()["foreground_pid"] = lambda: 999
+            globals()["process_image_path"] = lambda _pid: None
+            miss_buf = io.StringIO()
+            with contextlib.redirect_stdout(miss_buf):
+                miss_rc = cmd_once(argparse.Namespace(db=str(render_db), exe=str(missing_watched), config=None))
+        finally:
+            globals()["list_processes"] = orig_miss_list
+            globals()["foreground_pid"] = orig_miss_fg
+            globals()["process_image_path"] = orig_miss_path
+        miss_payload = json.loads(miss_buf.getvalue())
+        ok(
+            "--once reports non-ok when watched exe path does not exist",
+            miss_rc == 1
+            and miss_payload.get("ok") is False
+            and miss_payload.get("process", {}).get("exe_exists") is False
+            and "不存在" in miss_payload.get("error", ""),
+            (miss_rc, miss_payload.get("ok"), miss_payload.get("error")),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
