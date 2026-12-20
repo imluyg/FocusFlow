@@ -1042,6 +1042,9 @@ class Monitor:
 
         ended_epoch = time.time()
         mono_now = time.monotonic()
+        # 时长用单调时钟：观察期间系统时钟被往回调（NTP/手动）时墙钟差会变成负数，
+        # 汇报出 -99.9 秒的 duration_sec，而 status.json 的 elapsed_sec 又是正的。
+        duration_sec = round(max(0.0, mono_now - self.started_mono), 1)
         if self.fg_app is not None and self.fg_since_mono is not None:
             self.fg_durations[self.fg_app] += max(0.0, mono_now - self.fg_since_mono)
             # 不把 fg_since_mono 改成收尾时刻：status.json 的 foreground.since 是「这个前台
@@ -1091,7 +1094,7 @@ class Monitor:
             "stop_reason": reason,
             "started_at": self.started_iso,
             "ended_at": iso_from_epoch(ended_epoch),
-            "duration_sec": round(ended_epoch - self.started_epoch, 1),
+            "duration_sec": duration_sec,
             "db_path": str(self.db.path),
             "exe_path": str(self.exe) if self.exe else None,
             "exe_sha256_at_start": self.exe_hash_start,
@@ -1799,6 +1802,19 @@ def cmd_self_test() -> int:
             and "PermissionError" in str(hash_payload.get("process", {}).get("exe_sha256_error"))
             and "哈希" in hash_payload.get("error", ""),
             (hash_rc, hash_payload.get("ok"), hash_payload.get("error")),
+        )
+        # 观察期间系统时钟被回拨：最终 duration_sec 仍须按单调时钟为正，不能出现负数。
+        clock_out = td_path / "session_clock_rollback"
+        clock_mon = Monitor(ns, DBReader(render_db), clock_out, exe=None)
+        clock_mon.started_mono = time.monotonic() - 10.0
+        clock_mon.started_epoch = time.time() + 100.0
+        clock_mon.finalize("stopped")
+        clock_summary = json.loads((clock_out / "summary.json").read_text(encoding="utf-8"))
+        clock_duration = clock_summary["duration_sec"]
+        ok(
+            "final duration uses monotonic clock when wall clock rolls backward",
+            9.0 <= clock_duration <= 12.0,
+            (clock_duration, clock_summary.get("started_at"), clock_summary.get("ended_at")),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
