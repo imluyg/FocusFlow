@@ -2403,6 +2403,38 @@ def cmd_self_test() -> int:
             and st_summary.get("integrity_final") == "*** bad db ***",
             (st_status.get("db", {}).get("integrity_last"), st_summary.get("integrity_final")),
         )
+        # --repair-session 补齐的停止状态应沿用 summary 最终完整性/告警/时长，而非上次周期旧值。
+        rep_out = td_path / "session_repair_status"
+        repmon = Monitor(ns, DBReader(render_db), rep_out, exe=None)
+        repmon.observe()
+        repmon.db.quick_check = lambda: "*** bad repaired db ***"  # type: ignore[method-assign]
+        repmon.finalize("stopped")
+        summary_before = json.loads((rep_out / "summary.json").read_text(encoding="utf-8"))
+        # 模拟收尾中断：最终 status 没写成，只剩周期 running 旧状态。
+        stale_status = repmon.status_payload("running")
+        stale_status["state"] = "running"
+        stale_status["db"] = dict(stale_status.get("db", {}))
+        stale_status["db"]["integrity_last"] = "ok"
+        write_json_atomic(rep_out / "status.json", stale_status)
+        rep_buf = io.StringIO()
+        with contextlib.redirect_stdout(rep_buf):
+            rep_rc = cmd_repair_session(str(rep_out))
+        repaired_status = json.loads((rep_out / "status.json").read_text(encoding="utf-8"))
+        ok(
+            "repaired session status syncs final integrity alerts and elapsed time from summary",
+            rep_rc == 0
+            and repaired_status.get("state") == "stopped"
+            and repaired_status.get("db", {}).get("integrity_last") == "*** bad repaired db ***"
+            and repaired_status.get("elapsed_sec") == summary_before.get("duration_sec")
+            and repaired_status.get("alert_counts", {}).get("total") == len(summary_before.get("alerts", [])),
+            (
+                rep_rc,
+                repaired_status.get("db", {}).get("integrity_last"),
+                repaired_status.get("elapsed_sec"),
+                summary_before.get("duration_sec"),
+                repaired_status.get("alert_counts"),
+            ),
+        )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
 
@@ -2437,6 +2469,38 @@ def cmd_repair_session(session_dir: str) -> int:
     status["stop_reason"] = summary.get("stop_reason")
     status["stopped_at"] = summary.get("ended_at")
     status["updated_at"] = iso_now()
+    # 修复的会话可能正好停在 finalize 写完 summary、还没写最终 status.json 的时刻；
+    # 只改 state 会把上次周期写入的 integrity_last/observed_increment/告警计数留在旧值。
+    if summary.get("duration_sec") is not None:
+        status["elapsed_sec"] = summary.get("duration_sec")
+    if summary.get("observed_increment") is not None:
+        status["observed_increment"] = summary.get("observed_increment")
+    db_status = status.get("db")
+    if not isinstance(db_status, dict):
+        db_status = {}
+    summary_final = summary.get("final") if isinstance(summary.get("final"), dict) else None
+    if summary_final is not None:
+        for key in ("rows", "total", "today", "today_day", "by_app", "by_day", "by_hour"):
+            if key in summary_final:
+                db_status[key] = summary_final[key]
+    if isinstance(summary.get("integrity_final"), str):
+        db_status["integrity_last"] = summary["integrity_final"]
+    if summary.get("observed_increment") is not None:
+        db_status["observed_increment"] = summary["observed_increment"]
+    if summary.get("observed_removed_total") is not None:
+        db_status["observed_removed"] = summary["observed_removed_total"]
+    status["db"] = db_status
+    summary_alerts = summary.get("alerts") if isinstance(summary.get("alerts"), list) else []
+    status["alert_counts"] = {
+        "critical": summary.get("critical_count", 0),
+        "warning": summary.get("warning_count", 0),
+        "total": len(summary_alerts),
+    }
+    status["recent_alerts"] = summary_alerts[-8:]
+    if summary.get("delayed_polls") is not None:
+        status["delayed_polls"] = summary["delayed_polls"]
+    if summary.get("delayed_increment") is not None:
+        status["delayed_increment"] = summary["delayed_increment"]
     write_json_atomic(status_path, status)
 
     events_path = out / "events.jsonl"
