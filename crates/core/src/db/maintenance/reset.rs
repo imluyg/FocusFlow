@@ -484,6 +484,12 @@ pub(crate) fn scale_hourly_to_total(
         leftover -= 1;
     }
     let mut stuck: Vec<String> = Vec::new();
+    // 整步缩放必须原子：中途某小时写不进时，若前面几条 UPDATE 已自动提交，
+    // 分布会留下「一半新一半旧」的混合态（Σhourly 与 daily 仍不符，还凭空改了一批数）。
+    // SAVEPOINT 在独立调用与 delete_key_today 的写事务里都可用。
+    if let Err(e) = conn.execute_batch("SAVEPOINT scale_hourly") {
+        return Err(format!("开启小时分布缩放保存点失败: {e}"));
+    }
     for (h, new_count, _, _) in plan {
         if let Err(e) = conn.execute(
             "UPDATE hourly_counts SET count=?1 WHERE date_key=?2 AND hour=?3",
@@ -499,8 +505,13 @@ pub(crate) fn scale_hourly_to_total(
         stuck.push(format!("清理零值小时失败: {e}"));
     }
     if stuck.is_empty() {
+        if let Err(e) = conn.execute_batch("RELEASE scale_hourly") {
+            let _ = conn.execute_batch("ROLLBACK TO scale_hourly; RELEASE scale_hourly");
+            return Err(format!("提交小时分布缩放失败: {e}"));
+        }
         Ok(())
     } else {
+        let _ = conn.execute_batch("ROLLBACK TO scale_hourly; RELEASE scale_hourly");
         Err(stuck.join("；"))
     }
 }

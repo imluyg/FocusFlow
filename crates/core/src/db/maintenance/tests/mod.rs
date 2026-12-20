@@ -126,6 +126,35 @@ fn hourly_rescale_reports_refused_writes_instead_of_claiming_success() {
     assert!(err.contains("写不进"), "要说清是哪一小时的写不进去: {err}");
 }
 
+/// 只挡住其中一个小时的更新时，整步缩放必须回滚：不能留下前一个小时已改、
+/// 后一个小时没改的半缩放分布。
+#[test]
+fn hourly_rescale_is_atomic_when_one_hour_update_is_blocked() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE hourly_counts (date_key INTEGER, hour INTEGER, count INTEGER, PRIMARY KEY(date_key, hour));
+         INSERT INTO hourly_counts VALUES (9, 0, 2), (9, 1, 2);
+         CREATE TRIGGER block_hour1 BEFORE UPDATE ON hourly_counts
+         WHEN NEW.hour = 1 BEGIN SELECT RAISE(ABORT, '夹具：挡住 1 时'); END;"
+    )
+    .unwrap();
+    let err = scale_hourly_to_total(&conn, 9, 1).expect_err("挡住 1 时后整步必须报错");
+    assert!(err.contains("第 1 时写不进"), "错误要说清哪小时: {err}");
+    let mut stmt = conn
+        .prepare("SELECT hour, count FROM hourly_counts WHERE date_key=9 ORDER BY hour")
+        .unwrap();
+    let got: Vec<(i64, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![(0, 2), (1, 2)],
+        "失败后所有小时应保持原值，不能半缩放"
+    );
+}
+
 /// 分布里有一行读不出来时整步必须失败：旧 `flatten()` 会把它丢掉、拿幸存行算出一个
 /// 比例，然后报「重算成功」，而那一行既没缩放、Σhourly 也仍对不上。
 #[test]
