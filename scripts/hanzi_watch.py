@@ -511,7 +511,9 @@ class Monitor:
             "elapsed_sec": round(time.monotonic() - self.started_mono, 1),
             "db": {
                 "path": str(self.db.path),
-                "read_ok": self.last_rows is not None,
+                # 最近一次读取是否成功：出错时 last_rows 仍保留上次成功快照，
+                # 只看 is not None 会把连续失败中的状态报成 read_ok=true。
+                "read_ok": self.last_rows is not None and self.db_consecutive_errors == 0,
                 "last_read_at": iso_from_epoch(self.last_read_epoch) if self.last_read_epoch else None,
                 "rows": summary["rows"],
                 "total": summary["total"],
@@ -2083,6 +2085,21 @@ def cmd_self_test() -> int:
             "delayed poll increments are not merged into continuous typing bursts",
             burst_totals == [1],
             burst_totals,
+        )
+        # 读库出错期间 status.json 的 db.read_ok 必须是 false，而不是仍保留上次成功快照的 true。
+        dbstat_out = td_path / "session_dbread_status"
+        dbstat_mon = Monitor(ns, DBReader(render_db), dbstat_out, exe=None)
+        dbstat_rows = DBReader(render_db).read_rows()
+        dbstat_mon._handle_db_success(dbstat_rows, time.time(), time.monotonic())
+        dbstat_mon._handle_db_error(OSError("simulated read failure"))
+        read_ok_during_error = dbstat_mon.status_payload("running")["db"].get("read_ok")
+        dbstat_mon._handle_db_success(dbstat_rows, time.time(), time.monotonic())
+        read_ok_after_recovery = dbstat_mon.status_payload("running")["db"].get("read_ok")
+        dbstat_mon.events_file.close()
+        ok(
+            "status db.read_ok is false during read errors and true after recovery",
+            read_ok_during_error is False and read_ok_after_recovery is True,
+            (read_ok_during_error, read_ok_after_recovery),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
