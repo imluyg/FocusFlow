@@ -405,6 +405,30 @@ fn auto_vacuum_asks_each_database_on_its_own_schedule() {
     chrono::DateTime::parse_from_rfc3339(&after).expect("新戳要能被下一轮判定解析");
 }
 
+/// 超过当前时间不到 24 小时的未来压缩戳（NTP/系统时钟往回调）也必须算到期；
+/// 原先 diff.num_days() < 0 对 -1 小时截断成 0，会误判成未到期而永久跳过自动压缩。
+#[test]
+fn auto_vacuum_treats_subday_future_stamp_as_due() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("vacuum_future_stamp");
+    let cur = Local::now().year();
+    let path = paths::year_db_path(cur);
+    {
+        let conn = connection::open_rw(&path).expect("建当年库");
+        connection::ensure_schema(&conn, cur).expect("建表");
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_vacuum', ?1)",
+            [&future],
+        )
+        .expect("盖未来压缩戳");
+    }
+    assert!(
+        super::super::cleanup::vacuum_due(&path, 7),
+        "只比现在晚 1 小时的戳也必须按到期处理，不能被 0 天截断成未到期"
+    );
+}
+
 /// 保留天数这把尺子（随函数从命令行搬过来：界面上的「按日期清理」用的是同一份）。
 #[test]
 fn keep_days_argument_is_bounded() {

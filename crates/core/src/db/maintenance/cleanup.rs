@@ -514,7 +514,10 @@ pub(crate) fn vacuum_due(path: &Path, auto_vacuum_days: i64) -> bool {
     // 负数 = 戳在未来（改过系统时间、NTP 往回校正）：旧写法
     // `diff.num_days() < auto_vacuum_days` 在这种情况下永远成立，
     // 于是自动压缩**到此为止**、再也没有下一次 —— 而且不留一行日志。
-    diff.num_days() < 0 || diff.num_days() >= auto_vacuum_days
+    // 未来 1 小时这种不足 24 小时的偏移，num_days() 向零截断成 0，
+    // 只看 num_days()<0 会把「未来」误判成未到期、自动压缩无限搁置；
+    // 直接比较带符号的 Duration 才是所有 future 戳都到期。
+    diff < chrono::Duration::zero() || diff.num_days() >= auto_vacuum_days
 }
 
 /// 按配置自动 VACUUM：逐个年度库问**它自己**的 `last_vacuum`，只压到期那些。
