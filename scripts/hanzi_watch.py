@@ -1389,11 +1389,13 @@ def cmd_once(args: argparse.Namespace) -> int:
     pids: list[int] = []
     paths: dict[str, str | None] = {}
     exe_hash = None
+    exe_hash_error = None
     if exe is not None and exe.is_file():
         try:
             exe_hash = file_sha256(exe)
-        except OSError:
-            exe_hash = None
+        except OSError as exc:
+            # 指定了存在的 exe 却读不了：不能静默输出 null，让诊断以为只是没取到。
+            exe_hash_error = f"{type(exc).__name__}: {exc}"
     if procs is not None:
         target = (exe.name if exe else "FocusFlow.exe").lower()
         pids = sorted(pid for pid, name in procs.items() if name.lower() == target)
@@ -1414,11 +1416,12 @@ def cmd_once(args: argparse.Namespace) -> int:
     today = _local_now().strftime("%Y-%m-%d")
     integrity_ok = integrity == "ok"
     procs_ok = procs is not None
+    ok_all = integrity_ok and procs_ok and exe_hash_error is None
     out = {
-        "ok": integrity_ok and procs_ok,
+        "ok": ok_all,
         "checked_at": iso_now(),
         "db": {"path": str(db_path), "read_only": True, "integrity": integrity, **summarize_rows(rows, today)},
-        "process": {"enumeration_ok": procs_ok, "watched_exe": str(exe) if exe else None, "pids": pids, "paths": paths, "exe_sha256": exe_hash},
+        "process": {"enumeration_ok": procs_ok, "watched_exe": str(exe) if exe else None, "pids": pids, "paths": paths, "exe_sha256": exe_hash, "exe_sha256_error": exe_hash_error},
         "foreground_app": fg,
         "idle_ms": idle_ms(),
     }
@@ -1429,10 +1432,12 @@ def cmd_once(args: argparse.Namespace) -> int:
     if not procs_ok:
         # 前台应用这一格填的是 process-enum-failed：诊断项没测成，同样不能算整体 ok。
         problems.append("进程枚举失败：无法确认 FocusFlow 进程与前台应用")
+    if exe_hash_error is not None:
+        problems.append(f"读取被监视程序哈希失败：{exe_hash_error}")
     if problems:
         out["error"] = "；".join(problems)
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    if not (integrity_ok and procs_ok):
+    if not ok_all:
         return 1
     return 0 if (not exe or pids) else 2
 
@@ -1772,6 +1777,28 @@ def cmd_self_test() -> int:
             and enum_payload.get("process", {}).get("enumeration_ok") is False
             and "进程枚举失败" in enum_payload.get("error", ""),
             (enum_rc, enum_payload.get("ok"), enum_payload.get("error")),
+        )
+        # 指定了存在但读不了的 exe：--once 不能静默输出 exe_sha256=null 仍报 ok。
+        orig_hash_fn = globals()["file_sha256"]
+
+        def fail_hash(_path: Path) -> str:
+            raise PermissionError("locked")
+
+        globals()["file_sha256"] = fail_hash
+        try:
+            hash_buf = io.StringIO()
+            with contextlib.redirect_stdout(hash_buf):
+                hash_rc = cmd_once(argparse.Namespace(db=str(render_db), exe=str(hash_exe), config=None))
+        finally:
+            globals()["file_sha256"] = orig_hash_fn
+        hash_payload = json.loads(hash_buf.getvalue())
+        ok(
+            "--once reports non-ok when watched exe hash cannot be read",
+            hash_rc == 1
+            and hash_payload.get("ok") is False
+            and "PermissionError" in str(hash_payload.get("process", {}).get("exe_sha256_error"))
+            and "哈希" in hash_payload.get("error", ""),
+            (hash_rc, hash_payload.get("ok"), hash_payload.get("error")),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
