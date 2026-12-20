@@ -194,6 +194,35 @@ fn pinning_the_data_home_retires_the_fallback_notice() {
     );
 }
 
+/// 换 app_dir 不是原子操作：先切目录、再清 data_home 缓存。另一个线程若刚好用旧
+/// app_dir（哨兵）解析了一次并在清缓存之后写回，旧实现会把那份目录当成新 app_dir 的
+/// 数据根。2026-12-21 实测 CLI `the_stats_command_refuses_a_reading_it_cannot_finish`
+/// 随机读到哨兵下残留的库（打印全 0，或 open_rw 报 file is not a database + 哨兵路径）。
+/// 缓存必须记住自己是按哪个 app_dir 解析的，对不上就重新解析。
+#[test]
+fn data_home_cache_resolved_for_an_old_app_dir_does_not_leak_into_the_new_one() {
+    let _lock = test_app_dir_lock();
+    let app = test_app_dir("home_stale_key");
+    let custom = app.path().join("custom_home");
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(
+        app.path().join("config.ini"),
+        format!("[paths]\ndata_home = {}\n", custom.display()),
+    )
+    .unwrap();
+    // 模拟并发读者在 set_app_dir 清完缓存之后，用旧的哨兵 app_dir 写回解析结果。
+    let stale_app = test_scratch_app_dir();
+    *data_home_cache().lock().unwrap() = Some(DataHomeCache {
+        app: stale_app.clone(),
+        dir: stale_app,
+    });
+    assert_eq!(
+        data_home(),
+        custom,
+        "按旧 app_dir 写回的缓存不能当成当前 app_dir 的数据根"
+    );
+}
+
 /// 两处插件目录的归属：内置跟程序目录，用户装的跟数据目录，运行时数据在数据目录的 `state/` 下。
 ///
 /// 这不是审美问题，是三条后果：

@@ -2778,6 +2778,10 @@ mod tests {
     #[test]
     fn restore_refuses_a_path_outside_the_backup_directory() {
         use crate::restore_stamp_from_arg;
+        // `restore_stamp_from_arg` 会读 `backup_dir()` → 解析并缓存全局 data_home；
+        // 这里不拿锁的话会与切 app_dir 的用例并发，把哨兵目录写进对方刚清过的缓存。
+        let _serial = focusflow_core::paths::test_app_dir_lock();
+        let _app = focusflow_core::paths::test_app_dir("cli_restore_arg");
         let err = restore_stamp_from_arg(
             "/definitely-not-a-backup-dir/focusflow_2026_20260101_120000.db",
         )
