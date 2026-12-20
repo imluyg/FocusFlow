@@ -621,12 +621,14 @@ class Monitor:
 
     def poll_processes(self, mono: float) -> None:
         procs = list_processes()
-        self.last_procs = procs
         if procs is None:
             if not self._proc_events_initialized:
                 self._proc_events_initialized = True
                 self.emit("process_enum_failed")
             return
+        # 枚举偶发失败时保留上一份成功快照：update_foreground 要靠它把 pid 翻成应用名，
+        # 清成 None 会让同一枚前台 pid 这拍叫 pid:222、下拍又叫 probe.exe，白记一次切换。
+        self.last_procs = procs
         self._proc_events_initialized = True
         pids = sorted(pid for pid, name in procs.items() if name.lower() == self.exe_name)
         self.process_count += 1
@@ -923,7 +925,9 @@ class Monitor:
         if self.exe is not None:
             self.poll_processes(mono)
         else:
-            self.last_procs = list_processes()
+            procs = list_processes()
+            if procs is not None:
+                self.last_procs = procs
             self.check_exe_hash()
         self.update_foreground(mono)
         self.process_marks()
@@ -1692,6 +1696,31 @@ def cmd_self_test() -> int:
             "exe hash unreadable alerts again after a successful read",
             miss_kinds.count("exe_hash_unreadable") == 2,
             miss_kinds,
+        )
+        # 进程枚举偶发失败时保留上一份成功快照：前台应用名不能退化成 pid:222 再变回来。
+        orig_list_processes = globals()["list_processes"]
+        orig_foreground_pid = globals()["foreground_pid"]
+        enum_out = td_path / "session_enum_flaky"
+        try:
+            globals()["list_processes"] = lambda: {111: "FocusFlow.exe", 222: "probe.exe"}
+            globals()["foreground_pid"] = lambda: 222
+            emon = Monitor(ns, DBReader(render_db), enum_out, exe=None)
+            emon.observe()
+            globals()["list_processes"] = lambda: None
+            emon.observe()
+            globals()["list_processes"] = lambda: {111: "FocusFlow.exe", 222: "probe.exe"}
+            emon.observe()
+        finally:
+            globals()["list_processes"] = orig_list_processes
+            globals()["foreground_pid"] = orig_foreground_pid
+        enum_fg_changes = emon.fg_changes
+        enum_fg_app = emon.fg_app
+        enum_fg_durations = dict(emon.fg_durations)
+        emon.events_file.close()
+        ok(
+            "transient process enumeration failure keeps last foreground app label",
+            enum_fg_changes == 0 and enum_fg_app == "probe.exe" and "pid:222" not in enum_fg_durations,
+            (enum_fg_changes, enum_fg_app, enum_fg_durations),
         )
         import contextlib
         import io
