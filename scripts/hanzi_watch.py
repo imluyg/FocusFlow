@@ -1124,7 +1124,10 @@ class Monitor:
         try:
             report = render_report(summary)
         except Exception as exc:  # noqa: BLE001
-            report = f"# 汉字统计日常监测报告 — {title}\n\n报告渲染失败：{type(exc).__name__}: {exc}\n\n完整原始汇总见同目录 summary.json。\n"
+            # 这里原写成 {title}：title 只是 render_report 的局部变量，渲染一抛异常，
+            # 兜底分支自己再抛 NameError，summary.json / 报告 / stop 事件全写不出去。
+            fallback_title = self.label or self.out_dir.name or "汉字统计观察"
+            report = f"# 汉字统计日常监测报告 — {fallback_title}\n\n报告渲染失败：{type(exc).__name__}: {exc}\n\n完整原始汇总见同目录 summary.json。\n"
             print(f"[HANZI-WATCH][ERROR] 报告渲染失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         try:
             write_json_atomic(self.out_dir / "summary.json", summary)
@@ -1588,6 +1591,37 @@ def cmd_self_test() -> int:
             "explicit --config stays authoritative even when its DB does not exist yet",
             resolved_cfg == cfg1_dir / "MissingHome" / "data" / DB_FILE,
             resolved_cfg,
+        )
+        # 报告渲染抛异常时，兜底分支不能再引用 render_report 的局部变量 title 而崩掉，
+        # 必须仍写出 summary.json、兜底 report.md 与 stop 事件。
+        render_db = td_path / "render_fail.db"
+        c = sqlite3.connect(render_db)
+        c.execute("CREATE TABLE hanzi_counts (day TEXT NOT NULL, hour INTEGER NOT NULL, app TEXT NOT NULL, count INTEGER NOT NULL CHECK (count > 0), PRIMARY KEY (day, hour, app)) WITHOUT ROWID")
+        c.execute("INSERT INTO hanzi_counts VALUES (?,?,?,?)", (day, 1, "a.exe", 3))
+        c.commit()
+        c.close()
+        render_out = td_path / "session_render_fail"
+        render_mon = Monitor(ns, DBReader(render_db), render_out, exe=None)
+        render_mon.observe()
+        orig_render = globals()["render_report"]
+
+        def fail_render(_summary: dict[str, Any]) -> str:
+            raise RuntimeError("渲染故意失败")
+
+        globals()["render_report"] = fail_render
+        try:
+            render_mon.finalize("stopped")
+        finally:
+            globals()["render_report"] = orig_render
+        fallback_report = (render_out / "report.md").read_text(encoding="utf-8") if (render_out / "report.md").is_file() else ""
+        ok(
+            "render_report failure still writes summary.json, fallback report and stop event",
+            (render_out / "summary.json").is_file()
+            and "# 汉字统计日常监测报告 — self-test" in fallback_report
+            and "报告渲染失败" in fallback_report
+            and "RuntimeError" in fallback_report
+            and '"kind":"stop"' in (render_out / "events.jsonl").read_text(encoding="utf-8"),
+            (fallback_report[:160], (render_out / "summary.json").is_file()),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
