@@ -594,6 +594,8 @@ class Monitor:
         except OSError as exc:
             self.alert("exe_hash_unreadable", "warning", f"无法读取 FocusFlow.exe 计算哈希：{exc}", once_key="exe_hash_unreadable")
             return
+        # 恢复读取后把「本轮已告警过读不到」清掉：下一次再读不到是新的故障。
+        self._once.discard("exe_hash_unreadable")
         if self.exe_hash_start is None:
             self.exe_hash_start = digest
             self.exe_hash_current = digest
@@ -1674,6 +1676,22 @@ def cmd_self_test() -> int:
             "exe hash alerts again after returning to original and changing once more",
             hash_kinds.count("exe_hash_changed") == 2 and hash_current == file_sha256(hash_exe),
             hash_kinds,
+        )
+        # exe 暂时读不到只报一次；恢复读取后再读不到，是新的故障，必须再报。
+        missing_exe = td_path / "TemporarilyMissing.exe"
+        miss_out = td_path / "session_hash_missing"
+        mmon = Monitor(ns, DBReader(render_db), miss_out, exe=missing_exe)
+        mmon.check_exe_hash(force=True)  # 读不到 → warning
+        missing_exe.write_bytes(b"found")
+        mmon.check_exe_hash(force=True)  # 恢复 → 建立起始哈希并清掉去重键
+        missing_exe.unlink()
+        mmon.check_exe_hash(force=True)  # 再次读不到 → 应再次 warning
+        miss_kinds = [a["kind"] for a in mmon.alerts]
+        mmon.events_file.close()
+        ok(
+            "exe hash unreadable alerts again after a successful read",
+            miss_kinds.count("exe_hash_unreadable") == 2,
+            miss_kinds,
         )
         import contextlib
         import io
