@@ -1031,7 +1031,8 @@ class Monitor:
         mono_now = time.monotonic()
         if self.fg_app is not None and self.fg_since_mono is not None:
             self.fg_durations[self.fg_app] += max(0.0, mono_now - self.fg_since_mono)
-            self.fg_since_mono = mono_now
+            # 不把 fg_since_mono 改成收尾时刻：status.json 的 foreground.since 是「这个前台
+            # 从什么时候开始」，写成停止时刻会让最终状态报一个假起始时间。
         rows_final = self.last_rows if self.last_rows is not None else (self.baseline_rows or {})
         today = self._now_today()
         final_summary = summarize_rows(rows_final, today)
@@ -1630,6 +1631,24 @@ def cmd_self_test() -> int:
             (fallback_report[:160], (render_out / "summary.json").is_file()),
         )
         # --once 是诊断命令：quick_check 不是 ok 时不能报 ok=true 并退 0（哪怕部分行读得出来）。
+        # 收尾把当前前台时长补进汇总，但不能改掉「这个前台从何时开始」：
+        # status.json 的 foreground.since 在 stopped 状态仍应是切到该应用的时刻。
+        fg_out = td_path / "session_fg_since"
+        fg_mon = Monitor(ns, DBReader(render_db), fg_out, exe=None)
+        fg_mon.fg_app = "probe.exe"
+        fg_mon.fg_since_mono = time.monotonic() - 10.0
+        expected_since = time.time() - 10.0
+        fg_mon.finalize("stopped")
+        fg_status = json.loads((fg_out / "status.json").read_text(encoding="utf-8"))
+        fg_summary = json.loads((fg_out / "summary.json").read_text(encoding="utf-8"))
+        since_text = (fg_status.get("foreground") or {}).get("since")
+        since_epoch = datetime.fromisoformat(since_text).timestamp() if isinstance(since_text, str) else None
+        probe_secs = next((f["seconds"] for f in fg_summary.get("foreground_seconds", []) if f.get("app") == "probe.exe"), 0)
+        ok(
+            "stopped status keeps foreground.since while final duration is still accounted",
+            since_epoch is not None and abs(since_epoch - expected_since) <= 2.0 and 9.0 <= probe_secs <= 12.0,
+            (since_text, probe_secs),
+        )
         import contextlib
         import io
 
