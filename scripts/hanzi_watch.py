@@ -1203,7 +1203,17 @@ class Monitor:
 # Markdown 报告
 # ---------------------------------------------------------------------------
 def _md_escape(text: Any) -> str:
-    return str(text).replace("|", "\\|").replace("\n", " ")
+    # 反斜杠必须先翻倍再转义竖线：否则原文里的 `\|` 会变成 `\\|`，Markdown 把
+    # 第一个反斜杠转义成字面量后，竖线仍是列分隔符，整张表错列。换行符也清掉，
+    # 含 CRLF 的标记不能把单元格拆开。
+    return (
+        str(text)
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -1974,6 +1984,16 @@ def cmd_self_test() -> int:
             "unrepresentable mark timestamp is skipped with mark_invalid and later marks load",
             bmon_marks == ["good"] and len(bad_evs) == 1 and bad_evs[0].startswith("bad timestamp:"),
             (bmon_marks, bad_evs),
+        )
+        # Markdown 单元格必须先转义反斜杠再转义竖线，并去掉 CR/LF。
+        bs = chr(92)
+        raw_md = "C:" + bs + "tmp | a" + bs + "|b\r\nnext"
+        escaped_md = _md_escape(raw_md)
+        expected_md = "C:" + bs * 2 + "tmp " + bs + "| a" + bs * 3 + "|b next"
+        ok(
+            "markdown cell escaping doubles backslashes before escaping pipes and strips CRLF",
+            escaped_md == expected_md,
+            (escaped_md, expected_md),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
