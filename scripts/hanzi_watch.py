@@ -664,6 +664,11 @@ class Monitor:
             return
         if pids != prev:
             old = list(prev)
+            # 退出的 pid 不再可能对应原进程；清掉它的路径告警去重键，
+            # 否则 Windows 复用同一 pid 的新进程再出现路径不符时会被永久去重吞掉。
+            for old_pid in old:
+                if old_pid not in pids:
+                    self._once.discard("process_path:" + str(old_pid))
             self.pids_prev = pids
             self.pids = pids
             if pids and not old:
@@ -2201,6 +2206,32 @@ def cmd_self_test() -> int:
             and miss_payload.get("process", {}).get("exe_exists") is False
             and "不存在" in miss_payload.get("error", ""),
             (miss_rc, miss_payload.get("ok"), miss_payload.get("error")),
+        )
+        # 进程消失后同一 pid 可能被复用：路径不符告警去重键要随 pid 退出清掉。
+        orig_pm_list = globals()["list_processes"]
+        orig_pm_fg = globals()["foreground_pid"]
+        orig_pm_path = globals()["process_image_path"]
+        pmis_out = td_path / "session_pid_path_mismatch"
+        try:
+            globals()["foreground_pid"] = lambda: 111
+            globals()["process_image_path"] = lambda _pid: str(td_path / "Other" / hash_exe.name)
+            globals()["list_processes"] = lambda: {111: hash_exe.name}
+            pmis = Monitor(ns, DBReader(render_db), pmis_out, exe=hash_exe)
+            pmis.poll_processes(time.monotonic())
+            globals()["list_processes"] = lambda: {}
+            pmis.poll_processes(time.monotonic())
+            globals()["list_processes"] = lambda: {111: hash_exe.name}
+            pmis.poll_processes(time.monotonic())
+            pmis_kinds = [a["kind"] for a in pmis.alerts]
+        finally:
+            globals()["list_processes"] = orig_pm_list
+            globals()["foreground_pid"] = orig_pm_fg
+            globals()["process_image_path"] = orig_pm_path
+        pmis.events_file.close()
+        ok(
+            "process path mismatch alerts again after pid exit and reuse",
+            pmis_kinds.count("process_path_mismatch") == 2,
+            pmis_kinds,
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
