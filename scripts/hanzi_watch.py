@@ -704,6 +704,11 @@ class Monitor:
     # ----- 标记 -----
     def process_marks(self) -> None:
         if not self.marks_path.exists():
+            if self._marks_seen or self.marks:
+                # 标记文件被整个删掉：旧内容不再代表当前文件，清掉已读快照，
+                # 旧实现会留着已删标记，且 _marks_seen 过大导致重建的小文件被跳过。
+                self._marks_seen = 0
+                self.marks.clear()
             return
         try:
             text = self.marks_path.read_text(encoding="utf-8")
@@ -716,6 +721,9 @@ class Monitor:
         ended_with_newline = text.endswith(("\n", "\r"))
         if len(lines) < self._marks_seen:  # 文件被截短：从头再读
             self._marks_seen = 0
+            # 从头再读前必须清掉旧快照；只把游标归零会把仍在文件里的标记重新 append，
+            # 报告时间线出现重复行（旧实现 2 行截成 1 行后会变成 3 条标记）。
+            self.marks.clear()
         while self._marks_seen < len(lines):
             line = lines[self._marks_seen]
             if not line.strip():
@@ -736,9 +744,19 @@ class Monitor:
             if not isinstance(rec, dict) or not isinstance(rec.get("mark"), str):
                 continue
             ts = rec.get("ts")
-            if not isinstance(ts, (int, float)):
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
                 ts = time.time()
-            item = {"ts": float(ts), "iso": rec.get("iso") or iso_from_epoch(float(ts)), "mark": rec["mark"]}
+            try:
+                ts_value = float(ts)
+                if not (ts_value == ts_value and abs(ts_value) != float("inf")):
+                    raise ValueError("non-finite timestamp")
+                iso_text = rec.get("iso") or iso_from_epoch(ts_value)
+            except (OSError, OverflowError, ValueError) as exc:
+                # 手改/损坏的 ts 大到墙钟换算溢出（如 1e30）或非有限数：跳过这一条并留痕，
+                # 不能让 process_marks 抛异常把整个观察循环带走。
+                self.emit("mark_invalid", line=self._marks_seen, error=f"bad timestamp: {type(exc).__name__}")
+                continue
+            item = {"ts": ts_value, "iso": iso_text, "mark": rec["mark"]}
             self.marks.append(item)
             self.emit("mark", mark=item["mark"], marked_at=item["iso"], marked_epoch=item["ts"])
             self.maybe_write_status(force=True)
@@ -1901,6 +1919,61 @@ def cmd_self_test() -> int:
             "new mark is written on a fresh line after a partial trailing line",
             mark_rc == 0 and len(mark_lines) == 2 and second_mark.get("mark") == "after crash",
             (mark_rc, mark_lines),
+        )
+        # 标记文件被截短/删除后从头再读：旧快照要先清掉，不能重复或残留已删标记。
+        trunc_out = td_path / "session_mark_truncate"
+        trunc_out.mkdir()
+        trunc_file = trunc_out / "marks.jsonl"
+        base_ts = time.time() - 100.0
+        two_lines = [
+            json.dumps({"ts": base_ts, "iso": iso_from_epoch(base_ts), "mark": "first"}, ensure_ascii=False),
+            json.dumps({"ts": base_ts + 1.0, "iso": iso_from_epoch(base_ts + 1.0), "mark": "second"}, ensure_ascii=False),
+        ]
+        trunc_file.write_text("\n".join(two_lines) + "\n", encoding="utf-8")
+        trunc_mon = Monitor(ns, DBReader(render_db), trunc_out, exe=None)
+        trunc_mon.process_marks()
+        trunc_after_both = [m["mark"] for m in trunc_mon.marks]
+        trunc_file.write_text(two_lines[0] + "\n", encoding="utf-8")
+        trunc_mon.process_marks()
+        trunc_after_short = [m["mark"] for m in trunc_mon.marks]
+        trunc_file.unlink()
+        trunc_mon.process_marks()
+        trunc_after_delete = [m["mark"] for m in trunc_mon.marks]
+        trunc_mon.events_file.close()
+        ok(
+            "truncated or deleted marks file replaces old snapshot without duplicates",
+            trunc_after_both == ["first", "second"]
+            and trunc_after_short == ["first"]
+            and trunc_after_delete == [],
+            (trunc_after_both, trunc_after_short, trunc_after_delete),
+        )
+        # 损坏的极大 ts（无 iso）不能把 process_marks 抛崩；应留一条 mark_invalid 并继续读后面的标记。
+        bad_ts_out = td_path / "session_mark_bad_ts"
+        bad_ts_out.mkdir()
+        good_ts = time.time()
+        (bad_ts_out / "marks.jsonl").write_text(
+            "\n".join([
+                json.dumps({"ts": 1e30, "mark": "future"}),
+                json.dumps({"ts": good_ts, "iso": iso_from_epoch(good_ts), "mark": "good"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        bmon = Monitor(ns, DBReader(render_db), bad_ts_out, exe=None)
+        bmon.process_marks()
+        bmon_marks = [m["mark"] for m in bmon.marks]
+        bmon.events_file.close()
+        bad_evs = []
+        for raw_line in (bad_ts_out / "events.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("kind") == "mark_invalid":
+                bad_evs.append(str(event.get("error", "")))
+        ok(
+            "unrepresentable mark timestamp is skipped with mark_invalid and later marks load",
+            bmon_marks == ["good"] and len(bad_evs) == 1 and bad_evs[0].startswith("bad timestamp:"),
+            (bmon_marks, bad_evs),
         )
     print(f"SELF_TEST_OK {checks} checks")
     return 0
