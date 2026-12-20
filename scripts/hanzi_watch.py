@@ -600,7 +600,14 @@ class Monitor:
             self.emit("exe_hash", phase="start", path=str(self.exe), sha256=digest)
             return
         self.exe_hash_current = digest
-        if digest != self.exe_hash_start and digest not in self._hash_alerted:
+        if digest == self.exe_hash_start:
+            # 文件被换回原始版本（更新失败回滚/还原）：清掉去重集合，之后再被换成
+            # 之前出现过的那一版仍是新的一次变更，必须再次告警。
+            self._hash_alerted.clear()
+        elif digest not in self._hash_alerted:
+            # 只抑制「同一份非原始哈希连续复查」的重复告警；换到另一份后又换回来
+            # 是一次新的变更，同样要报。
+            self._hash_alerted.clear()
             self._hash_alerted.add(digest)
             self.alert(
                 "exe_hash_changed",
@@ -1648,6 +1655,25 @@ def cmd_self_test() -> int:
             "stopped status keeps foreground.since while final duration is still accounted",
             since_epoch is not None and abs(since_epoch - expected_since) <= 2.0 and 9.0 <= probe_secs <= 12.0,
             (since_text, probe_secs),
+        )
+        # 可执行文件哈希：A → B 告警；换回 A 后再换成 B 是新的变更，必须再次告警。
+        hash_exe = td_path / "FakeFocusFlow.exe"
+        hash_exe.write_bytes(b"version-A")
+        hmon = Monitor(ns, DBReader(render_db), td_path / "session_hash", exe=hash_exe)
+        hmon.check_exe_hash(force=True)
+        hash_exe.write_bytes(b"version-B")
+        hmon.check_exe_hash(force=True)
+        hash_exe.write_bytes(b"version-A")
+        hmon.check_exe_hash(force=True)
+        hash_exe.write_bytes(b"version-B")
+        hmon.check_exe_hash(force=True)
+        hash_kinds = [a["kind"] for a in hmon.alerts]
+        hash_current = hmon.exe_hash_current
+        hmon.events_file.close()
+        ok(
+            "exe hash alerts again after returning to original and changing once more",
+            hash_kinds.count("exe_hash_changed") == 2 and hash_current == file_sha256(hash_exe),
+            hash_kinds,
         )
         import contextlib
         import io
