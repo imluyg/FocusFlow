@@ -1564,7 +1564,12 @@ def cmd_mark(text: str, session_dir: str) -> int:
     if out.exists() and not out.is_dir():
         print(f"[HANZI-WATCH][ERROR] 会话输出路径不是目录：{out}", file=sys.stderr)
         return 2
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # 父路径是普通文件等：mkdir 抛 FileExistsError/NotADirectoryError，不能裸 traceback。
+        print(f"[HANZI-WATCH][ERROR] 无法创建会话目录：{out}（{exc}）", file=sys.stderr)
+        return 2
     rec = {"ts": time.time(), "iso": iso_now(), "mark": text}
     marks_path = out / "marks.jsonl"
     prefix_newline = False
@@ -2587,6 +2592,25 @@ def cmd_self_test() -> int:
             and not_dir.is_file(),
             (mark_file_rc, main_file_rc, err_buf.getvalue()),
         )
+        # 会话目录本身不存在、但父路径是普通文件：mkdir 抛 FileExistsError，不能裸 traceback。
+        parent_is_file = td_path / "parent_is_file.txt"
+        parent_is_file.write_text("占用", encoding="utf-8")
+        nested_bad = parent_is_file / "session"
+        nested_mark_err = io.StringIO()
+        with contextlib.redirect_stderr(nested_mark_err):
+            nested_mark_rc = cmd_mark("m", str(nested_bad))
+        nested_main_err = io.StringIO()
+        with contextlib.redirect_stderr(nested_main_err), contextlib.redirect_stdout(io.StringIO()):
+            nested_main_rc = main(["--out-dir", str(nested_bad), "--db", str(render_db)])
+        ok(
+            "ancestor path being a regular file returns clean error exit 2 for monitor and mark",
+            nested_mark_rc == 2
+            and nested_main_rc == 2
+            and "无法创建" in nested_mark_err.getvalue()
+            and "无法创建" in nested_main_err.getvalue()
+            and parent_is_file.is_file(),
+            (nested_mark_rc, nested_main_rc, nested_mark_err.getvalue(), nested_main_err.getvalue()),
+        )
         # 会话目录里 marks.jsonl 被建成同名目录时，cmd_mark 给干净错误退 1 而不是抛 IsADirectoryError。
         bad_mark_dir = td_path / "session_mark_path_is_dir"
         (bad_mark_dir / "marks.jsonl").mkdir(parents=True)
@@ -2827,10 +2851,20 @@ def main(argv: list[str] | None = None) -> int:
     if out_dir.exists() and not out_dir.is_dir():
         print(f"[HANZI-WATCH][ERROR] 输出路径不是目录：{out_dir}；请换一个新的会话目录", file=sys.stderr)
         return 2
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # 输出目录本身不存在、但父路径是普通文件时，mkdir 会抛 FileExistsError。
+        print(f"[HANZI-WATCH][ERROR] 无法创建输出目录：{out_dir}（{exc}）；请换一个新的会话目录", file=sys.stderr)
+        return 2
     if out_dir.exists() and (out_dir / "events.jsonl").exists():
         print(f"[HANZI-WATCH][ERROR] 输出目录已经有一次会话：{out_dir}；请换一个空目录或 --out-dir", file=sys.stderr)
         return 2
-    monitor = Monitor(args, DBReader(db_path), out_dir, exe)
+    try:
+        monitor = Monitor(args, DBReader(db_path), out_dir, exe)
+    except OSError as exc:
+        print(f"[HANZI-WATCH][ERROR] 无法创建会话文件：{exc}", file=sys.stderr)
+        return 2
     return monitor.run()
 
 
