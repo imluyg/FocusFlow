@@ -168,6 +168,52 @@ fn css_rect_to_physical_clamps_without_losing_the_last_pixel() {
 }
 
 #[test]
+fn css_rect_to_physical_clamps_left_and_top_by_shrinking_not_shifting() {
+    let m = mon(100, 100);
+    // 左/上各越界 10：与屏的真实交集是 [0,40)x[0,30)。旧代码只把原点钳到 0、
+    // 宽高仍是 50/40，等于把选区整体右下平移，多截进屏内 10 列/行。
+    let got = css_rect_to_physical(
+        &CssRect {
+            x: -10.0,
+            y: -10.0,
+            w: 50.0,
+            h: 40.0,
+        },
+        1.0,
+        &m,
+    )
+    .unwrap();
+    assert_eq!(
+        (got.x, got.y, got.width, got.height),
+        (0, 0, 40, 30),
+        "左/上越界应按边界裁掉，而不是只钳原点"
+    );
+}
+
+#[test]
+fn css_rect_to_physical_rounds_edges_not_origin_and_width_separately() {
+    let m = mon(100, 100);
+    // dpr 1.25：左边界 0.4*1.25=0.5→round 1，右边界 (0.4+1.2)*1.25=2.0→round 2，
+    // 宽度应为 1。旧代码 round(宽 1.2*1.25=1.5)=2，右边界落到 3，多出一列/行。
+    let got = css_rect_to_physical(
+        &CssRect {
+            x: 0.4,
+            y: 0.4,
+            w: 1.2,
+            h: 1.2,
+        },
+        1.25,
+        &m,
+    )
+    .unwrap();
+    assert_eq!(
+        (got.x, got.y, got.width, got.height),
+        (1, 1, 1, 1),
+        "两条边各自 round 后再相减，而不是 round 原点 + round 宽高"
+    );
+}
+
+#[test]
 fn css_rect_to_physical_rejects_bogus_dpr_and_nan() {
     let m = mon(100, 100);
     for dpr in [0.0f64, -1.0, f64::NAN, f64::INFINITY] {

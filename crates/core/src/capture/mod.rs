@@ -188,17 +188,21 @@ pub fn css_rect_to_physical(
         }
         Ok(scaled as i64)
     };
-    let mut x = px(left)?;
-    let mut y = px(top)?;
-    let mut cw = px(w)?;
-    let mut ch = px(h)?;
+    // 先分别换算左/右、上/下两条边，再相减得到宽高。旧写法 round(原点) 与 round(宽高)
+    // 各自取整：分数原点下右/下边会多出 1 像素；左/上越界时只把原点钳到 0 却不缩宽高，
+    // 等于把整块选区向右/下平移，多截进屏内一条。
+    let x0 = px(left)?;
+    let x1 = px(left + w)?;
+    let y0 = px(top)?;
+    let y1 = px(top + h)?;
 
     // 框到屏外（覆盖层理论上盖满整屏，但切换显示器/DPI 变化时坐标会飘）：钳住而不是报错，
-    // 因为用户看到的就是一块屏，"框到边框外面"是正常的拖拽过头。
-    x = x.clamp(0, mon.width as i64 - 1);
-    y = y.clamp(0, mon.height as i64 - 1);
-    cw = cw.clamp(1, mon.width as i64 - x);
-    ch = ch.clamp(1, mon.height as i64 - y);
+    // 因为用户看到的就是一块屏，"框到边框外面"是正常的拖拽过头。完全在屏外时给出合法的
+    // 1px 落点（x 取最后一列、右边钳到屏宽），别 Err 让覆盖层白闪一下。
+    let x = x0.clamp(0, mon.width as i64 - 1);
+    let y = y0.clamp(0, mon.height as i64 - 1);
+    let cw = x1.clamp(x + 1, mon.width as i64) - x;
+    let ch = y1.clamp(y + 1, mon.height as i64) - y;
 
     MonitorRect::new(x as i32, y as i32, cw as u32, ch as u32)
         .map_err(|e| format!("选区换算结果不可用：{e}"))
