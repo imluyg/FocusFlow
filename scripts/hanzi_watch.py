@@ -478,7 +478,7 @@ class Monitor:
         self.alert_seq = 0
         self.bursts = BurstTracker(self.burst_gap_sec)
         self.rolling: deque[tuple[float, int]] = deque()
-        self._last_rate_alert_ts = -1e18
+        self._last_rate_alert_mono = -1e18
         self.marks: list[dict[str, Any]] = []
         self._marks_seen = 0
         self._marks_error_logged = False
@@ -992,13 +992,16 @@ class Monitor:
                 # 延迟采样里的增量不能进滚动窗口：它们被记在补读拍的时刻上，
                 # 单独看不会告警，却会在下一拍正常采样时凑满窗口触发 burst_rate
                 # 假严重告警（甚至带 stop_on_alert 提前结束）。报告里已单独列 delayed_increment。
-                self.rolling.append((epoch, delta))
-                cutoff = epoch - self.burst_window_sec
+                # 滚动窗口和 30 秒告警去重都按单调时钟计时：墙钟被回拨时，旧 epoch 时间戳
+                # 反而比 cutoff 新，十几秒（单调时间）前的增量会一直留在窗口里凑出假
+                # burst_rate；去重冷却也会因 epoch 差为负而拖长。
+                self.rolling.append((mono, delta))
+                cutoff = mono - self.burst_window_sec
                 while self.rolling and self.rolling[0][0] < cutoff:
                     self.rolling.popleft()
                 rolling_sum = sum(d for _t, d in self.rolling)
-                if rolling_sum >= self.burst_limit and epoch - self._last_rate_alert_ts >= 30.0:
-                    self._last_rate_alert_ts = epoch
+                if rolling_sum >= self.burst_limit and mono - self._last_rate_alert_mono >= 30.0:
+                    self._last_rate_alert_mono = mono
                     self.alert(
                         "burst_rate",
                         "critical",
@@ -2173,6 +2176,30 @@ def cmd_self_test() -> int:
             "delayed poll increments do not feed the burst-rate rolling window",
             burst_delayed == 200 and "burst_rate" not in burst_kinds and "large_delta" not in burst_kinds,
             (burst_delayed, burst_kinds),
+        )
+        # 系统时钟被回拨：滚动窗口与 30 秒告警去重必须按单调时钟算。按墙钟 epoch 时，
+        # 15 秒（单调时间）前的 100 字会被当成 10 秒内，与新的 80 字凑成 180 误报 burst_rate。
+        # poll-ms=5000 时延迟阈值是 15 秒：三拍间隔 2s/14s 都算正常采样，
+        # 而 1002 那一拍的增量到 1016 拍已经超出 10 秒滚动窗口，必须过期。
+        roll_ns = argparse.Namespace(**{**vars(ns), "poll_ms": 5000, "burst_limit": 180, "stop_on_alert": False})
+        roll_mon = Monitor(roll_ns, DBReader(render_db), td_path / "session_clock_rollback_burst", exe=None)
+        roll_mon._handle_db_success({dkey: 10}, 1_700_000_000.0, 1000.0)
+        roll_mon._handle_db_success({dkey: 110}, 1_700_000_002.0, 1002.0)  # 正常 +100
+        roll_mon._handle_db_success({dkey: 190}, 1_699_999_990.0, 1016.0)  # 墙钟回拨 30s；单调时间已过 14s
+        roll_kinds_after_rollback = [a["kind"] for a in roll_mon.alerts]
+        roll_mon.events_file.close()
+        # 再验告警去重冷却：第一次 burst_rate 后墙钟回拨 25s、单调时间过 31s，应能再次告警。
+        cool_ns = argparse.Namespace(**{**vars(ns), "poll_ms": 20000, "burst_limit": 180, "stop_on_alert": False})
+        cool_mon = Monitor(cool_ns, DBReader(render_db), td_path / "session_clock_rollback_cooldown", exe=None)
+        cool_mon._handle_db_success({dkey: 10}, 1_700_000_000.0, 2000.0)
+        cool_mon._handle_db_success({dkey: 200}, 1_700_000_005.0, 2005.0)  # 触发 burst_rate #1
+        cool_mon._handle_db_success({dkey: 390}, 1_699_999_980.0, 2036.0)  # 墙钟回拨 25s，单调时间 +31s（阈值 60s 内算正常拍）
+        cool_bursts = [a["kind"] for a in cool_mon.alerts].count("burst_rate")
+        cool_mon.events_file.close()
+        ok(
+            "burst-rate rolling window and cooldown use monotonic clock across wall-clock rollback",
+            "burst_rate" not in roll_kinds_after_rollback and cool_bursts == 2,
+            (roll_kinds_after_rollback, cool_bursts),
         )
         # 延迟补读的增量同样不能进连续输入段，避免把 20 秒积压写成 1 秒连续输入。
         burst2_mon = Monitor(burst_ns, DBReader(render_db), td_path / "session_delayed_burst2", exe=None)
