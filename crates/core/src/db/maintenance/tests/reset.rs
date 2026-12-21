@@ -92,6 +92,97 @@ fn heal_detects_before_writing_and_repairs_mismatch() {
     }
 }
 
+/// daily 被按 key_counts 重算后，hourly 的偏差名单必须按新的 daily 复查：
+/// 某天 Σhourly 恰好等于旧 daily（旧名单里没有它）、却与 Σkey_counts 不符时，
+/// 旧代码只改 daily 不缩放 hourly，留下 Σhourly != daily 直到下次启动。
+#[test]
+fn heal_rescales_hourly_against_the_recomputed_daily() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("heal_hourly_after_daily");
+    let year = chrono::Local::now().year();
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        // 第 2 天：旧代码的常规形状（hourly 与旧 daily 已不符）
+        conn.execute("INSERT INTO daily_counts (date_key, count) VALUES (2, 99)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO key_counts (date_key, key_name, count) VALUES (2, 'A', 4)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (2, 9, 4)",
+            [],
+        )
+        .unwrap();
+        // 第 3 天：hourly 合计 99 == 旧 daily 99，但 Σkey_counts 只有 4
+        conn.execute("INSERT INTO daily_counts (date_key, count) VALUES (3, 99)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO key_counts (date_key, key_name, count) VALUES (3, 'A', 4)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (3, 9, 60)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (3, 10, 39)",
+            [],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    {
+        let ro = connection::open_ro(&path).unwrap();
+        let before = daily_inconsistency(&ro);
+        assert!(before.has_daily_mismatch);
+        assert!(
+            !before.hourly_mismatch_days.contains(&3),
+            "写前体检看不出第 3 天的 hourly 偏差: {:?}",
+            before.hourly_mismatch_days
+        );
+    }
+
+    heal_daily_consistency();
+
+    let conn = connection::open_ro(&path).unwrap();
+    for dk in [2i64, 3] {
+        let daily: i64 = conn
+            .query_row(
+                "SELECT count FROM daily_counts WHERE date_key=?1",
+                [dk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(daily, 4, "date_key {dk} 的 daily 应按 Σkey_counts 重算");
+        let hourly: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(count),0) FROM hourly_counts WHERE date_key=?1",
+                [dk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            hourly, daily,
+            "date_key {dk} 的 hourly 必须跟着重算后的 daily 对齐"
+        );
+    }
+    drop(conn);
+    let ro = connection::open_ro(&path).unwrap();
+    let after = daily_inconsistency(&ro);
+    assert!(!after.has_daily_mismatch);
+    assert!(
+        after.hourly_mismatch_days.is_empty(),
+        "自愈完成后不应留下 hourly 偏差: {:?}",
+        after.hourly_mismatch_days
+    );
+}
+
 #[test]
 fn heal_preserves_days_without_key_detail() {
     let _lock = crate::paths::test_app_dir_lock();

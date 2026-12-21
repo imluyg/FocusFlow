@@ -277,12 +277,13 @@ pub fn heal_daily_consistency() {
                 continue;
             }
         };
+        let mut fixed_daily = 0usize;
         if dirty.has_daily_mismatch {
             // UPDATE 失败以前是 `.unwrap_or(0)` ⇒ 与"本来就没有偏差"同一个数，
             // 连下面那条 info 都不会印出来，看起来像"这个库不需要修"。
             // 只重算当天确有 key_counts 明细的日子：纯聚合旧库与混合库里的无明细日
             // 都可能是真实历史，不能因为没有明细就把它清零。
-            let fixed_daily = match conn
+            fixed_daily = match conn
                 .execute(
                     "UPDATE daily_counts SET count = COALESCE(
                          (SELECT SUM(count) FROM key_counts WHERE key_counts.date_key = daily_counts.date_key), 0)
@@ -303,14 +304,36 @@ pub fn heal_daily_consistency() {
             }
         }
 
+        // daily 对齐之后，hourly 的偏差名单必须按**更新后的 daily** 重新算：
+        // 原先只在写之前探过一次；某天若 Σhourly 恰好等于旧 daily、却与 Σkey_counts
+        // 不符，它不在旧名单里，daily 改完后就留下 Σhourly != daily，要等下次启动才自愈。
+        let mut hourly_days = dirty.hourly_mismatch_days.clone();
+        if fixed_daily > 0 {
+            let after = daily_inconsistency(&conn);
+            if after.probe_errors.is_empty() {
+                for dk in after.hourly_mismatch_days {
+                    if !hourly_days.contains(&dk) {
+                        hourly_days.push(dk);
+                    }
+                }
+                hourly_days.sort_unstable();
+            } else {
+                tracing::error!(
+                    "一致性自愈：{year} 年库 daily 对齐后复查 hourly 偏差没做成，只按对齐前已知的 {} 天处理: {}",
+                    hourly_days.len(),
+                    after.probe_errors.join("；")
+                );
+            }
+        }
+
         // Σhourly → daily 对齐（只处理确有偏差的天）
-        if !dirty.hourly_mismatch_days.is_empty() {
+        if !hourly_days.is_empty() {
             // 「重算了几天」要数**真的写完的那些天**：探测之后还会跳过两类天
             // （daily 读不出来、缩放写不进去），旧写法直接报名单长度，
             // 于是同一条日志既写"跳过这一天"又写"重算 N 天"，N 里就含那些没做成的天。
             let mut rescaled = 0usize;
             let mut not_rescaled = 0usize;
-            for dk in &dirty.hourly_mismatch_days {
+            for dk in &hourly_days {
                 let daily: i64 = match conn.query_row(
                     "SELECT count FROM daily_counts WHERE date_key=?1",
                     [dk],
