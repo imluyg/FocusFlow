@@ -1491,6 +1491,42 @@ def expand_configured_data_home(configured: str, app_dir: Path) -> Path:
     return app_dir / raw
 
 
+def _ini_paths_data_home(text: str) -> str:
+    """按 core config::parse_ini 的口径从 config.ini 取 [paths] data_home。
+
+    不用 configparser：它保留值两侧的成对双引号（core 会去掉）、把 : 也当分隔符
+    （core 只认 =）、重复键或无等号杂行会抛异常被整份跳过（core 是重复键后者胜、
+    无 = 的行忽略）。监测器必须和 core 读同一个库，同一份 config.ini 不能有两个结论。
+    """
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    section: str | None = None
+    data_home: str | None = None
+    for raw_line in _split_record_lines(text):
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("["):
+            close = line.find("]")
+            if close != -1:
+                tail = line[close + 1 :].strip()
+                if not tail or tail.startswith(("#", ";")):
+                    section = line[1:close].strip()
+                    continue
+        if section != "paths":
+            continue
+        eq = line.find("=")
+        if eq == -1:
+            continue
+        if line[:eq].strip().lower() != "data_home":
+            continue
+        val = line[eq + 1 :].strip()
+        if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+            val = val[1:-1]
+        data_home = val
+    return (data_home or "").strip()
+
+
 def resolve_db_path(args: argparse.Namespace) -> Path:
     if args.db:
         return Path(args.db).expanduser()
@@ -1504,18 +1540,15 @@ def resolve_db_path(args: argparse.Namespace) -> Path:
     if env_cfg:
         cfg_candidates.append(Path(env_cfg))
     cfg_candidates += [SCRIPT_REPO / "config.ini"]
-    import configparser
-
     for cfg_path in cfg_candidates:
         cfg_path = cfg_path.expanduser()
         if not cfg_path.is_file():
             continue
-        parser = configparser.ConfigParser(interpolation=None)
         try:
-            parser.read(cfg_path, encoding="utf-8-sig")
-            data_home = parser.get("paths", "data_home", fallback="").strip()
-        except Exception:  # noqa: BLE001
+            text = cfg_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
             continue
+        data_home = _ini_paths_data_home(text)
         # 第一份读得出来的配置就是权威来源（--config > FOCUSFLOW_CONFIG > 仓库）：
         # 不能因为它的库暂时不存在就跳到下一候选 —— 那会让显式指定的配置失效，
         # 静默监视另一个目录里的库；库缺失应在读取时报错。
@@ -1822,6 +1855,34 @@ def cmd_self_test() -> int:
             "explicit --config stays authoritative even when its DB does not exist yet",
             resolved_cfg == cfg1_dir / "MissingHome" / "data" / DB_FILE,
             resolved_cfg,
+        )
+        # 监测器解析 config.ini 必须与 core config::parse_ini 同口径：成对双引号去掉、
+        # 重复键后者胜、只有 = 是分隔符、无等号杂行忽略；不能同一份配置读出两个库。
+        ini_dir = td_path / "cfg_ini_parity"
+        ini_dir.mkdir()
+        ini_file = ini_dir / "config.ini"
+        expected_ini_db = ini_dir / "MyData" / "data" / DB_FILE
+        ini_cases = [
+            '[paths]\ndata_home = "MyData"\n',
+            "[paths]\ndata_home = Wrong\ndata_home = MyData\n",
+            "[paths]\nthis is a stray line\ndata_home = MyData\n",
+            "[paths]\ndata_home: Wrong\n[gui]\ntheme = dark\n[paths]\ndata_home = MyData\n",
+        ]
+        saved_env_db = os.environ.pop("FOCUSFLOW_HANZI_DB", None)
+        try:
+            ini_results = []
+            for ini_text in ini_cases:
+                ini_file.write_text(ini_text, encoding="utf-8")
+                ini_results.append(resolve_db_path(argparse.Namespace(db=None, config=str(ini_file))))
+            ini_file.write_text("[paths]\ndata_home: SomeOther\n", encoding="utf-8")
+            colon_only_db = resolve_db_path(argparse.Namespace(db=None, config=str(ini_file)))
+        finally:
+            if saved_env_db is not None:
+                os.environ["FOCUSFLOW_HANZI_DB"] = saved_env_db
+        ok(
+            "monitor reads data_home with the same INI rules as core parse_ini",
+            all(p == expected_ini_db for p in ini_results) and colon_only_db == ini_dir / "data" / DB_FILE,
+            ([str(p) for p in ini_results], str(colon_only_db)),
         )
         # 报告渲染抛异常时，兜底分支不能再引用 render_report 的局部变量 title 而崩掉，
         # 必须仍写出 summary.json、兜底 report.md 与 stop 事件。
