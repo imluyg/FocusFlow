@@ -1099,23 +1099,23 @@ fn reset_plan(readable: Result<Vec<i32>, String>) -> ResetPlan {
 }
 
 #[cfg(windows)]
-struct ResetMutexGuard(windows::Win32::Foundation::HANDLE);
+struct ResetMutexGuard(Vec<windows::Win32::Foundation::HANDLE>);
 
 #[cfg(windows)]
 impl Drop for ResetMutexGuard {
     fn drop(&mut self) {
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        for h in self.0.drain(..) {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+        }
     }
 }
 
+/// 尝试创建一个命名互斥体：
+/// Ok(Some(handle)) = 本次新建成功（由调用方持有）；
+/// Ok(None) = 已存在（别的实例正握着它）；
+/// Err = CreateMutexW 本身失败（无权创建等）。
 #[cfg(windows)]
-fn lock_native_instance(name: &[u16]) -> Result<ResetMutexGuard, String> {
-    lock_native_instance_for(name, "清空统计")
-}
-
-/// 同一把互斥锁，message 按调用方要做的破坏性动作说（恢复要替换年度库，不是清空）。
-#[cfg(windows)]
-fn lock_native_instance_for(name: &[u16], purpose: &str) -> Result<ResetMutexGuard, String> {
+fn try_acquire_mutex(name: &[u16]) -> Result<Option<windows::Win32::Foundation::HANDLE>, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -1124,18 +1124,70 @@ fn lock_native_instance_for(name: &[u16], purpose: &str) -> Result<ResetMutexGua
         .map_err(|e| format!("原生端单实例互斥锁创建失败：{e}"))?;
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         let _ = unsafe { CloseHandle(handle) };
-        return Err(format!("FocusFlow 仍在运行，请先从托盘退出后再{purpose}"));
+        return Ok(None);
     }
-    Ok(ResetMutexGuard(handle))
+    Ok(Some(handle))
+}
+
+#[cfg(windows)]
+fn lock_native_instance(name: &[u16]) -> Result<ResetMutexGuard, String> {
+    match try_acquire_mutex(name)? {
+        Some(handle) => Ok(ResetMutexGuard(vec![handle])),
+        None => Err("FocusFlow 仍在运行，请先从托盘退出后再清空统计".to_string()),
+    }
+}
+
+/// 原生端当前会抢的互斥体名（Global 与 Local 两个作用域，按当前用户 SID 与
+/// FOCUSFLOW_INSTANCE_SUFFIX 生成）。命名与 desktop-native 的 already_running
+/// 共用 core::instance_lock —— 旧代码在这里硬编码无 SID 的 Global 旧名，而原生端
+/// 实际持有的是带 SID 的名字（受限会话还可能是 Local），于是永远抢得到、永远拦不住。
+#[cfg(windows)]
+fn native_instance_names() -> Vec<String> {
+    let sid = focusflow_core::instance_lock::current_user_sid_string();
+    let tag = focusflow_core::instance_lock::instance_suffix_from_env();
+    ["Global", "Local"]
+        .into_iter()
+        .map(|scope| {
+            let base = focusflow_core::instance_lock::instance_mutex_name(scope, sid.as_deref());
+            focusflow_core::instance_lock::instance_name_with_suffix(base, tag.as_deref())
+        })
+        .collect()
+}
+
+/// 依次检查原生端可能持有的每一把同名互斥体：任何一把已存在 ⇒ 原生端在运行，拒绝；
+/// 全都不存在 ⇒ 把能创建的都拿在手里当守卫，阻止原生端在破坏性操作期间启动。
+#[cfg(windows)]
+fn lock_native_instance_for_names(
+    names: &[String],
+    purpose: &str,
+) -> Result<ResetMutexGuard, String> {
+    let mut held: Vec<windows::Win32::Foundation::HANDLE> = Vec::new();
+    let mut api_errors: Vec<String> = Vec::new();
+    for name in names {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        match try_acquire_mutex(&wide) {
+            Ok(Some(handle)) => held.push(handle),
+            Ok(None) => {
+                for h in held {
+                    let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+                }
+                return Err(format!("FocusFlow 仍在运行，请先从托盘退出后再{purpose}"));
+            }
+            Err(e) => api_errors.push(format!("{name}: {e}")),
+        }
+    }
+    if held.is_empty() {
+        return Err(format!(
+            "原生端单实例互斥锁创建失败：{}",
+            api_errors.join("；")
+        ));
+    }
+    Ok(ResetMutexGuard(held))
 }
 
 #[cfg(windows)]
 fn lock_native_for_reset() -> Result<ResetMutexGuard, String> {
-    let name: Vec<u16> = "Global\\FocusFlow.Native.P0"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    lock_native_instance(&name)
+    lock_native_instance_for_names(&native_instance_names(), "清空统计")
 }
 
 #[cfg(not(windows))]
@@ -1147,11 +1199,7 @@ fn lock_native_for_reset() -> Result<(), String> {
 /// 这时候替换年度库就是「半份库」。
 #[cfg(windows)]
 fn lock_native_for_restore() -> Result<ResetMutexGuard, String> {
-    let name: Vec<u16> = "Global\\FocusFlow.Native.P0"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    lock_native_instance_for(&name, "恢复备份")
+    lock_native_instance_for_names(&native_instance_names(), "恢复备份")
 }
 
 #[cfg(not(windows))]
@@ -1581,6 +1629,8 @@ mod tests {
         print_list_years, print_stats, rank_tail_note, reject_partial_read, run, vacuum_outcome,
         year_lookup, Period, YearLookup,
     };
+    #[cfg(windows)]
+    use super::{lock_native_for_reset, lock_native_for_restore, native_instance_names};
     use super::{reset_plan, ResetPlan};
     use focusflow_core::db::maintenance::MaintenanceReport;
 
@@ -2281,6 +2331,71 @@ mod tests {
         assert!(second.contains("仍在运行"), "实得 {second}");
         drop(first);
         assert!(lock_native_instance(&wide).is_ok(), "释放后应能重新拿到");
+    }
+
+    /// CLI 的 --reset/--restore 必须认原生端真正持有的那把互斥体：按当前用户 SID 命名
+    /// （受限会话还可能是 Local 作用域、验收可用 FOCUSFLOW_INSTANCE_SUFFIX 加后缀），
+    /// 而不是硬编码的无后缀旧名 —— 旧代码对正在运行的原生程序永远抢得到锁。
+    #[cfg(windows)]
+    #[test]
+    fn native_lock_guard_detects_the_sid_scoped_instance_mutex() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tag = format!("cli-test-{}-{nonce}", std::process::id());
+        let prev = std::env::var("FOCUSFLOW_INSTANCE_SUFFIX").ok();
+        std::env::set_var("FOCUSFLOW_INSTANCE_SUFFIX", &tag);
+        let names = native_instance_names();
+        let result = (|| -> Result<(), String> {
+            assert_eq!(
+                names.len(),
+                2,
+                "要检查 Global 与 Local 两个作用域: {names:?}"
+            );
+            let sid = focusflow_core::instance_lock::current_user_sid_string();
+            if let Some(sid) = sid.as_deref() {
+                assert!(
+                    names[0].starts_with(&format!("Global\\FocusFlow.Native.P0.{sid}")),
+                    "必须按当前用户 SID 命名: {names:?}"
+                );
+                assert!(
+                    names[1].starts_with(&format!("Local\\FocusFlow.Native.P0.{sid}")),
+                    "受限会话回退的 Local 名字同样要带 SID: {names:?}"
+                );
+            }
+            assert!(
+                names[0].ends_with(&format!(".{tag}")),
+                "后缀要跟着环境变量: {names:?}"
+            );
+
+            // 模拟原生端在 Local 作用域持有同名互斥体（Global 建不出来时的回退形态）。
+            let wide: Vec<u16> = names[1].encode_utf16().chain(std::iter::once(0)).collect();
+            let holder = unsafe { CreateMutexW(None, true, PCWSTR(wide.as_ptr())) }
+                .expect("创建模拟的原生端互斥体");
+            let reset_err = lock_native_for_reset().err();
+            let restore_err = lock_native_for_restore().err();
+            let _ = unsafe { CloseHandle(holder) };
+            let reset_err = reset_err.expect("原生端持有同名 Local 互斥体时必须拒绝 --reset");
+            let restore_err = restore_err.expect("原生端持有同名 Local 互斥体时必须拒绝 --restore");
+            if !reset_err.contains("仍在运行") || !restore_err.contains("仍在运行") {
+                return Err(format!(
+                    "拒绝原因要说清仍在运行: reset={reset_err} restore={restore_err}"
+                ));
+            }
+            // 释放后应能重新拿到锁（唯一后缀不会撞上真正的 FocusFlow 实例）。
+            let _guard = lock_native_for_reset().map_err(|e| format!("释放后应能拿锁: {e}"))?;
+            Ok(())
+        })();
+        match prev {
+            Some(v) => std::env::set_var("FOCUSFLOW_INSTANCE_SUFFIX", v),
+            None => std::env::remove_var("FOCUSFLOW_INSTANCE_SUFFIX"),
+        }
+        result.unwrap();
     }
 
     #[test]

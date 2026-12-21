@@ -17,6 +17,7 @@ pub mod device_stats;
 pub mod edge_history;
 pub mod format;
 pub mod hanzi;
+pub mod instance_lock;
 pub mod listener;
 pub mod logger;
 pub mod migration;

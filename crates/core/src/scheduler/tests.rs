@@ -1397,7 +1397,7 @@ fn make_lnk_unicode_header(target: &str, ansi_lossy: Option<&str>) -> Vec<u8> {
     let vol_off = LI_HEADER as u32;
     let ansi_off = ansi
         .as_ref()
-        .map(|a| (LI_HEADER + volid.len()) as u32)
+        .map(|_| (LI_HEADER + volid.len()) as u32)
         .unwrap_or(0);
     let wide_off = (LI_HEADER + volid.len() + ansi.as_ref().map_or(0, |a| a.len())) as u32;
     let li_size = LI_HEADER + volid.len() + ansi.as_ref().map_or(0, |a| a.len()) + wide.len();
@@ -2619,7 +2619,15 @@ fn update_task_re_enabling_requests_a_backoff_reset() {
     if !std::path::Path::new(notepad).is_file() {
         return;
     }
-    let id = add_task("编辑保存重新启用清退避", notepad, "", "daily", "00:01", false).unwrap();
+    let id = add_task(
+        "编辑保存重新启用清退避",
+        notepad,
+        "",
+        "daily",
+        "00:01",
+        false,
+    )
+    .unwrap();
     let _ = take_backoff_resets();
 
     // 原样保存成停用：不算「再试一次」，不该清退避。

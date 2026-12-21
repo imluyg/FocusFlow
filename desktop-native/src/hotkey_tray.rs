@@ -1074,10 +1074,7 @@ pub(crate) fn already_running() -> Option<HANDLE> {
     // 自动验收钩子：`FOCUSFLOW_INSTANCE_SUFFIX` 让第二份进程用另一个互斥体名，
     // 从而能与已安装的正实例同时跑（验收用临时数据目录，不碰正实例的数据）。
     // 不设这个变量时名字与从前逐字相同；它只影响"抢不抢得到那一位"，不碰任何数据。
-    let tag = std::env::var("FOCUSFLOW_INSTANCE_SUFFIX")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let tag = focusflow_core::instance_lock::instance_suffix_from_env();
     let sid = current_user_sid_string();
     let mut why = String::new();
     for scope in ["Global", "Local"] {
@@ -1103,19 +1100,13 @@ pub(crate) fn already_running() -> Option<HANDLE> {
 }
 
 /// 互斥体名字：带当前用户 SID；SID 拿不到就退回不带后缀的旧名（行为与旧版一致）。
+/// 命名规则与 CLI 共用 core::instance_lock 那一份。
 pub(crate) fn instance_name_with_suffix(name: String, tag: Option<&str>) -> String {
-    // 空 tag 视为没设：`FOCUSFLOW_INSTANCE_SUFFIX=` 不该把名字变成结尾多一个点。
-    match tag.filter(|t| !t.is_empty()) {
-        Some(tag) => format!("{name}.{tag}"),
-        None => name,
-    }
+    focusflow_core::instance_lock::instance_name_with_suffix(name, tag)
 }
 
 pub(crate) fn instance_mutex_name(scope: &str, sid: Option<&str>) -> String {
-    match sid {
-        Some(sid) => format!("{scope}\\FocusFlow.Native.P0.{sid}"),
-        None => format!("{scope}\\FocusFlow.Native.P0"),
-    }
+    focusflow_core::instance_lock::instance_mutex_name(scope, sid)
 }
 
 /// 第二个实例：把已有窗口叫到前台，然后自己退出。
@@ -1142,35 +1133,5 @@ pub(crate) fn wake_existing_instance() {
 
 /// 当前进程用户的 SID 字符串（`S-1-5-21-…`）。拿不到就 `None`。
 pub(crate) fn current_user_sid_string() -> Option<String> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
-        let mut len = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        if len == 0 {
-            let _ = CloseHandle(token);
-            return None;
-        }
-        let mut buf = vec![0u8; len as usize];
-        let got = GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            len,
-            &mut len,
-        );
-        let _ = CloseHandle(token);
-        got.ok()?;
-        // `Vec<u8>` 只保证按 1 对齐，`TOKEN_USER` 需要指针对齐：按未对齐读，避免 UB。
-        let user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
-        let mut wide = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut wide).ok()?;
-        let mut n = 0usize;
-        while *wide.0.add(n) != 0 {
-            n += 1;
-        }
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide.0, n));
-        let _ = LocalFree(Some(HLOCAL(wide.0 as *mut _)));
-        Some(text)
-    }
+    focusflow_core::instance_lock::current_user_sid_string()
 }
