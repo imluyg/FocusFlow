@@ -210,6 +210,15 @@ fn scan_of_a_missing_dir_is_empty_but_a_file_in_its_place_is_an_error() {
 }
 
 #[test]
+fn scan_reports_metadata_errors_instead_of_treating_them_as_an_empty_dir() {
+    // 4 万字符的单段路径：try_exists / read_dir 都会失败（名称过长），不是 NotFound。
+    // 旧写法 try_exists().unwrap_or(false) 把它折成「目录不存在」→ Ok(空清单)。
+    let too_long = PathBuf::from("x".repeat(40_000));
+    let err = scan(&too_long).expect_err("读不了的位置必须报错，不能折成空清单");
+    assert!(err.contains("读不了截图目录"), "报错要带上下文: {err}");
+}
+
+#[test]
 fn our_prefixes_are_recognised_exactly() {
     assert!(is_ours("snip_20260101_120000_10x10.png"));
     assert!(is_ours("screenshot_20260101_120000.png"));

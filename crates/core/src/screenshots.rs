@@ -61,11 +61,15 @@ pub fn is_ours(name: &str) -> bool {
 ///
 /// 返回按修改时间升序（最旧在前），同时间按名字，便于上层原样展示。
 pub fn scan(dir: &Path) -> Result<Vec<Shot>, String> {
-    if !dir.try_exists().unwrap_or(false) {
-        return Ok(Vec::new());
-    }
-    let rd =
-        std::fs::read_dir(dir).map_err(|e| format!("读不了截图目录 {}: {e}", dir.display()))?;
+    // 直接 read_dir：只有 NotFound 才是「目录不存在」这个正常答案；权限、名称过长、
+    // 重解析点成环等失败都必须报 Err。旧写法 try_exists().unwrap_or(false) 把
+    // try_exists 的 Err 也折成「不存在」→ Ok(空)，清理页会念「没有该删的」，
+    // 其实一张都没扫到 —— 与上面写下的契约相反。
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("读不了截图目录 {}: {e}", dir.display())),
+    };
     let mut out = Vec::new();
     for entry in rd {
         let Ok(entry) = entry else { continue };
