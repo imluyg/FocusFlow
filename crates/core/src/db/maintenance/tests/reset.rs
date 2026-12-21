@@ -105,8 +105,11 @@ fn heal_rescales_hourly_against_the_recomputed_daily() {
         let conn = connection::open_rw(&path).unwrap();
         connection::ensure_schema(&conn, year).unwrap();
         // 第 2 天：旧代码的常规形状（hourly 与旧 daily 已不符）
-        conn.execute("INSERT INTO daily_counts (date_key, count) VALUES (2, 99)", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (2, 99)",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO key_counts (date_key, key_name, count) VALUES (2, 'A', 4)",
             [],
@@ -118,8 +121,11 @@ fn heal_rescales_hourly_against_the_recomputed_daily() {
         )
         .unwrap();
         // 第 3 天：hourly 合计 99 == 旧 daily 99，但 Σkey_counts 只有 4
-        conn.execute("INSERT INTO daily_counts (date_key, count) VALUES (3, 99)", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (3, 99)",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO key_counts (date_key, key_name, count) VALUES (3, 'A', 4)",
             [],
