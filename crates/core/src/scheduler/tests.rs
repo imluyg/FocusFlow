@@ -2609,3 +2609,38 @@ fn re_enabling_a_task_requests_a_backoff_reset() {
     );
     delete_task(id).ok();
 }
+
+/// 编辑弹窗保存（update_task(enabled=true)）与 toggle_task 是同一契约：
+/// 从停用改回启用也要请求清退避，否则上一轮的 given_up 会压着这条已启用的任务。
+#[test]
+fn update_task_re_enabling_requests_a_backoff_reset() {
+    let _g = isolate_app_dir("update_clears_backoff");
+    let notepad = r"C:\Windows\notepad.exe";
+    if !std::path::Path::new(notepad).is_file() {
+        return;
+    }
+    let id = add_task("编辑保存重新启用清退避", notepad, "", "daily", "00:01", false).unwrap();
+    let _ = take_backoff_resets();
+
+    // 原样保存成停用：不算「再试一次」，不该清退避。
+    update_task(id, None, None, None, None, None, Some(false)).unwrap();
+    assert!(
+        !take_backoff_resets().contains(&id),
+        "保存时仍为停用不该清退避"
+    );
+
+    update_task(id, None, None, None, None, None, Some(true)).unwrap();
+    assert!(
+        take_backoff_resets().contains(&id),
+        "编辑弹窗保存成启用同样要请求清退避（走的是 update_task，不是 toggle_task）"
+    );
+
+    // 已经启用时再次保存（enabled 仍为 true）不是「停用→启用」，不要每次都清。
+    let _ = take_backoff_resets();
+    update_task(id, None, None, None, None, None, Some(true)).unwrap();
+    assert!(
+        !take_backoff_resets().contains(&id),
+        "原本就启用的任务保存不该当作重新启用"
+    );
+    delete_task(id).ok();
+}

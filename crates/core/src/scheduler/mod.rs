@@ -354,6 +354,13 @@ pub fn update_task(
             tracing::warn!("定时任务 #{id} 的配置已改，但清掉上次失败原因失败: {e}");
         }
     }
+    if new_enabled && existing.5 == 0 {
+        // 与 toggle_task 同一契约：从停用改回启用 = 用户明确要求「再试一次」。
+        // 编辑弹窗保存走的是本函数而不是 toggle_task；少了这一句，上一轮的
+        // given_up/退避计数会一直压着已重新启用的任务（配置指纹没变时），
+        // 面板显示已启用，却要等到下一个窗口甚至进程重启才会再试。
+        request_backoff_reset(id);
+    }
     Ok(())
 }
 
