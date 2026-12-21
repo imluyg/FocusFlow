@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2538,6 +2539,30 @@ def cmd_self_test() -> int:
             and (bad_mark_dir / "marks.jsonl").is_dir(),
             (mark_dir_rc, mark_err.getvalue()),
         )
+        # 重定向 stdout 到管道/文件时 Windows 默认按 ANSI 代码页（如 GBK）编码：含 emoji 的
+        # 标记原先已写入 marks.jsonl，却在 print 时抛 UnicodeEncodeError 以 traceback 退 1。
+        # 子进程强制 PYTHONIOENCODING=gbk 复现，要求 main 先把 stdio 统一成 UTF-8。
+        gbk_out = td_path / "session_gbk_mark"
+        gbk_env = dict(os.environ, PYTHONIOENCODING="gbk", PYTHONDONTWRITEBYTECODE="1")
+        gbk_proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--mark", "emoji 🚀 标记", "--session-dir", str(gbk_out)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=gbk_env,
+            timeout=60,
+        )
+        gbk_records = [
+            json.loads(line)
+            for line in (gbk_out / "marks.jsonl").read_text(encoding="utf-8").split("\n")
+            if line
+        ]
+        ok(
+            "mark command survives a GBK stdout pipe with emoji text (stdio is UTF-8)",
+            gbk_proc.returncode == 0
+            and b"Traceback" not in gbk_proc.stderr
+            and [r.get("mark") for r in gbk_records] == ["emoji 🚀 标记"],
+            (gbk_proc.returncode, gbk_proc.stderr[-200:]),
+        )
         # --repair-session 遇到 events.jsonl 是同名目录：在改写 report/status 前报错退 1，不抛 traceback。
         repair_ev_out = td_path / "session_repair_events_dir"
         rmon_ev = Monitor(ns, DBReader(render_db), repair_ev_out, exe=None)
@@ -2693,7 +2718,27 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _configure_stdio() -> None:
+    """把标准输出/错误统一成 UTF-8，避免重定向时按 ANSI 代码页编码而崩在 print 上。
+
+    Windows 上 stdout/stderr 被重定向到文件或管道时默认用 ANSI 代码页（如 GBK）；
+    --mark 的文本、路径里带 emoji / U+2028 时 print 会抛 UnicodeEncodeError —— 标记
+    其实已经写进 marks.jsonl，命令却以 traceback 退 1。events/report/status 本来就是
+    UTF-8，输出也统一 UTF-8（实在编不了的字符替换掉，绝不让打印打断观察）。
+    控制台、StringIO 等不支持 reconfigure 的流直接跳过。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.poll_ms < 50:
