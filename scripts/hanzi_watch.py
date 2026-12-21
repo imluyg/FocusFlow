@@ -98,6 +98,20 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _split_record_lines(text: str) -> list[str]:
+    """按 JSONL 记录换行（LF / CRLF / CR）切行，不用 str.splitlines()。
+
+    str.splitlines() 还会在 U+2028/U+2029/U+0085 等 Unicode 行分隔符上切开；
+    json.dumps(ensure_ascii=False) 并不转义它们，标记文本里只要带一个 U+2028，
+    一条合法记录就会被切成两段坏 JSON，整条标记丢失。
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # Win32 只读探针（ctypes）：进程名 / 前台进程 / 空闲时长
 # ---------------------------------------------------------------------------
@@ -777,7 +791,7 @@ class Monitor:
             return
         # 读成功即恢复：下一次再读不到是新的故障，要重新留一条 mark_read_error。
         self._marks_error_logged = False
-        lines = text.splitlines()
+        lines = _split_record_lines(text)
         ended_with_newline = text.endswith(("\n", "\r"))
         if len(lines) < self._marks_seen:  # 文件被截短：从头再读
             self._marks_seen = 0
@@ -2208,6 +2222,31 @@ def cmd_self_test() -> int:
             "invalid UTF-8 in marks file is skipped without crashing and later marks load",
             umarks == ["good"] and any("JSONDecodeError" in e for e in utf_invalid),
             (umarks, utf_invalid),
+        )
+        # 标记文本里带 Unicode 行分隔符（U+2028/U+2029/U+0085）时 json.dumps 不转义它们；
+        # 旧代码用 str.splitlines() 会把一条记录切成两段坏 JSON，整条标记丢失。
+        sep_out = td_path / "session_mark_unicode_separators"
+        sep_marks = ["前\u2028后", "前\u2029后", "前\u0085后", "emoji 🚀 正常"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            sep_rcs = [cmd_mark(t, str(sep_out)) for t in sep_marks]
+        smon = Monitor(ns, DBReader(render_db), sep_out, exe=None)
+        smon.process_marks()
+        smon.process_marks()  # 第二拍不能重复读入
+        loaded_sep_marks = [m["mark"] for m in smon.marks]
+        smon.events_file.close()
+        sep_invalid = []
+        for raw_line in (sep_out / "events.jsonl").read_text(encoding="utf-8").split("\n"):
+            if not raw_line:
+                continue
+            event = json.loads(raw_line)
+            if event.get("kind") == "mark_invalid":
+                sep_invalid.append(event)
+        ok(
+            "marks containing Unicode line separators load intact and are not split into bad JSON",
+            sep_rcs == [0, 0, 0, 0]
+            and loaded_sep_marks == sep_marks
+            and sep_invalid == [],
+            (sep_rcs, loaded_sep_marks, len(sep_invalid)),
         )
         # 标记文件暂时读不到时只记一次事件；恢复成功后再坏，应再次留痕。
         err_out = td_path / "session_mark_read_err"
