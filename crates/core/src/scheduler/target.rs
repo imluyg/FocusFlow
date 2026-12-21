@@ -379,6 +379,10 @@ pub(crate) fn parse_lnk_target(bytes: &[u8]) -> Option<String> {
 
 /// LinkInfo 头部里"偏移字段"所在的字节区间（前 12 字节是 size / headerSize / flags）。
 pub(super) const LINK_INFO_FIELD_RANGE: std::ops::Range<usize> = 12..28;
+/// MS-SHLLINK：LinkInfoHeaderSize >= 0x24 时头部多出两个 Unicode 偏移字段，
+/// +28 是 LocalBasePathOffsetUnicode（UTF-16LE 本地路径），+32 是公共后缀。
+const LINK_INFO_HEADER_WITH_UNICODE: usize = 0x24;
+const LINK_INFO_UNICODE_BASE_PATH_OFFSET: usize = 28;
 
 /// 在 LinkInfo 里定位 LocalBasePath。
 ///
@@ -394,6 +398,21 @@ pub(super) fn local_base_path_in_link_info(
     li_size: usize,
 ) -> Option<String> {
     let end = li.checked_add(li_size)?.min(bytes.len());
+    // 带 Unicode 字段的头部：规范里 LocalBasePathOffsetUnicode 是本地路径的权威值。
+    // 优先读它 —— ANSI 槽可能为 0（只写 Unicode 路径），也可能只是把非 ASCII 字符
+    // 换成 '?' 的有损副本。旧代码只扫 12..28，这两种链接都会读不到/读错。
+    let header_size = u32::from_le_bytes(bytes.get(li + 4..li + 8)?.try_into().ok()?) as usize;
+    if header_size >= LINK_INFO_HEADER_WITH_UNICODE {
+        let at = li.checked_add(LINK_INFO_UNICODE_BASE_PATH_OFFSET)?;
+        if at + 4 <= end {
+            let candidate = u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?) as usize;
+            if candidate > 0 {
+                if let Some(p) = read_path_at(bytes, li.checked_add(candidate)?) {
+                    return Some(p);
+                }
+            }
+        }
+    }
     let limit = li.checked_add(LINK_INFO_FIELD_RANGE.end)?.min(end);
     let mut o = li.checked_add(LINK_INFO_FIELD_RANGE.start)?;
     while o + 4 <= limit {

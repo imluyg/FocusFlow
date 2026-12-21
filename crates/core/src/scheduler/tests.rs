@@ -1381,6 +1381,49 @@ fn make_lnk(target: &str) -> Vec<u8> {
     make_lnk_at(target, 5)
 }
 
+/// 按 MS-SHLLINK 规范造带 Unicode 偏移字段的 LinkInfo：HeaderSize = 0x24（9 个 u32），
+/// +28 是 LocalBasePathOffsetUnicode，指向 UTF-16LE 的本地路径；+16 的 ANSI 偏移
+/// 要么为 0（只有 Unicode 路径），要么指向一份把非 ASCII 换成 '?' 的有损副本。
+fn make_lnk_unicode_header(target: &str, ansi_lossy: Option<&str>) -> Vec<u8> {
+    const LI_HEADER: usize = 36;
+    let mut volid: Vec<u8> = Vec::new();
+    volid.extend_from_slice(&23u32.to_le_bytes()); // VolumeIDSize
+    volid.extend_from_slice(&3u32.to_le_bytes()); // DRIVE_FIXED
+    volid.extend_from_slice(&0x0000_1010_9fbf_84d7u64.to_le_bytes());
+    volid.extend_from_slice(b"system\0");
+    assert_eq!(volid.len(), 23);
+    let wide = u16z(target);
+    let ansi = ansi_lossy.map(ansi_z);
+    let vol_off = LI_HEADER as u32;
+    let ansi_off = ansi
+        .as_ref()
+        .map(|a| (LI_HEADER + volid.len()) as u32)
+        .unwrap_or(0);
+    let wide_off = (LI_HEADER + volid.len() + ansi.as_ref().map_or(0, |a| a.len())) as u32;
+    let li_size = LI_HEADER + volid.len() + ansi.as_ref().map_or(0, |a| a.len()) + wide.len();
+
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_slice(&(LNK_HEADER_SIZE as u32).to_le_bytes());
+    v.extend_from_slice(&[
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ]);
+    v.extend_from_slice(&0x40DEu32.to_le_bytes());
+    v.resize(LNK_HEADER_SIZE, 0);
+    v.extend_from_slice(&(li_size as u32).to_le_bytes());
+    v.extend_from_slice(&(LI_HEADER as u32).to_le_bytes());
+    v.extend_from_slice(&1u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+    for o in [vol_off, ansi_off, 0, 0, wide_off, 0] {
+        v.extend_from_slice(&o.to_le_bytes());
+    }
+    v.extend_from_slice(&volid);
+    if let Some(a) = ansi.as_ref() {
+        v.extend_from_slice(a);
+    }
+    v.extend_from_slice(&wide);
+    v
+}
+
 fn write_lnk(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
     let p = dir.join(name);
     std::fs::write(&p, bytes).unwrap();
@@ -1492,6 +1535,29 @@ fn utf16_encoded_path_is_read_too() {
     assert_eq!(
         parse_lnk_target(&make_lnk_enc(target, 4, true)).as_deref(),
         Some(target)
+    );
+}
+
+/// MS-SHLLINK：LinkInfoHeaderSize >= 0x24 时头部在 +28 多出 LocalBasePathOffsetUnicode。
+/// 有的生成器 ANSI 偏移为 0，或在 ANSI 槽里只放把非 ASCII 变成 '?' 的有损副本；
+/// 只扫 12..28 会判「解析不出目标」或拿到有损路径，必须优先读 Unicode 字段。
+#[test]
+fn unicode_link_info_offset_is_read() {
+    let target = r"C:\Windows\System32\notepad.exe";
+    assert_eq!(
+        parse_lnk_target(&make_lnk_unicode_header(target, None)).as_deref(),
+        Some(target),
+        "ANSI 偏移为 0、只有 LocalBasePathOffsetUnicode 的链接也要读出来"
+    );
+    let chinese = r"C:\软件\工具\记事本.exe";
+    assert_eq!(
+        parse_lnk_target(&make_lnk_unicode_header(
+            chinese,
+            Some(r"C:\??\??\????.exe")
+        ))
+        .as_deref(),
+        Some(chinese),
+        "ANSI 槽只是有损副本时必须用 Unicode 路径"
     );
 }
 
