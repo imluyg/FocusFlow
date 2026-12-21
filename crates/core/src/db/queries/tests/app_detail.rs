@@ -157,8 +157,8 @@ fn the_app_detail_readers_use_the_three_state_api() {
     );
     assert_eq!(
         code.matches("gaps.extend(totals.unreadable)").count(),
-        2,
-        "两条周期分支都要把缺读并进详情页那份账"
+        3,
+        "三条周期分支（今日/全部/近 N 天）都要把缺读并进详情页那份账"
     );
 
     let at = prod

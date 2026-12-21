@@ -76,8 +76,8 @@ fn the_device_detail_rank_read_keeps_the_unreadable_gaps() {
     );
     assert_eq!(
         code.matches("gaps.extend(totals.unreadable)").count(),
-        2,
-        "两条周期分支都要把缺读并进详情页那份账"
+        3,
+        "三条周期分支（今日/全部/近 N 天）都要把缺读并进详情页那份账"
     );
 }
 
@@ -173,6 +173,23 @@ fn finite_period_totals_exclude_future_rows_in_every_domain() {
     assert_eq!(stats_totals(None, None).total, 105, "全历史仍应保留未来行");
     assert_eq!(app_stats_totals(None, None).total, 1050);
     assert_eq!(device_totals(None, None).total, 105);
+
+    // 详情页「全部」档：分子早已剔除未来行，分母/排名/台数也必须同口径，
+    // 否则同一张弹窗里占比小于 100%、只存在于未来的应用或设备还能排第一。
+    let dd = get_device_detail(device_key, 0);
+    assert_eq!(
+        (dd.period_count, dd.period_total),
+        (5, 5),
+        "设备详情全部档的分子与分母都要排除未来行: {dd:?}"
+    );
+    assert_eq!((dd.rank, dd.device_count, dd.all), (1, 1, 5));
+    let ad = get_app_detail("Editor", 0);
+    assert_eq!(
+        (ad.period_seconds, ad.period_total),
+        (50, 50),
+        "应用详情全部档的分子与分母都要排除未来行: {ad:?}"
+    );
+    assert_eq!((ad.rank, ad.app_count, ad.all), (1, 1, 50));
 }
 
 /// 设备详情：各周期次数、活跃天数、首末日期、排名占比与近 30 天分布。

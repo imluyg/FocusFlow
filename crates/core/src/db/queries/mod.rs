@@ -834,6 +834,27 @@ pub fn app_stats_totals_on(target_date: chrono::NaiveDate) -> RankTotals {
     )
 }
 
+/// 截至今天（含）的全史应用时长读数：详情页「全部」档的分母与排名用。
+///
+/// 与 app_stats_totals(None, None) 的区别是带 date_key <= today 上界：全史榜保留
+/// 未来行（时钟拨快后回拨/恢复旧备份留下的），而详情页分子已经剔除未来行；分母若
+/// 仍用无上界的全史，占比会小于 100%，只存在于未来的应用还能排到第一。
+pub(crate) fn app_stats_totals_until(today: chrono::NaiveDate) -> RankTotals {
+    let (years, list_gap) = query_years(None, None, DOMAIN_APPS);
+    let today_key = day_key_of_date(today);
+    let mut out = gather_rank_totals(
+        &years,
+        DOMAIN_APPS,
+        "date_key <= ?1",
+        &[today_key],
+        query_apps_in_conn,
+    );
+    if let Some(g) = list_gap {
+        out.unreadable.push(g);
+    }
+    out
+}
+
 /// 查询指定日期前台应用使用时长。
 pub fn get_app_stats_by_date(target_date: chrono::NaiveDate) -> (i64, HashMap<String, i64>) {
     let totals = app_stats_totals_on(target_date);
@@ -1267,6 +1288,18 @@ pub fn device_totals(days: Option<i64>, year: Option<i32>) -> DeviceTotals {
         ""
     };
     let mut out = gather_device_totals(&years, cond, params);
+    if let Some(g) = list_gap {
+        out.unreadable.push(g);
+    }
+    out
+}
+
+/// 截至今天（含）的全史设备读数：详情页「全部」档的分母与排名用。
+/// 口径与 app_stats_totals_until 相同：排除未来行，与详情页分子对齐。
+pub(crate) fn device_totals_until(today: chrono::NaiveDate) -> DeviceTotals {
+    let (years, list_gap) = query_years(None, None, DOMAIN_DEVICES);
+    let today_key = day_key_of_date(today);
+    let mut out = gather_device_totals(&years, "date_key <= ?1", &[today_key]);
     if let Some(g) = list_gap {
         out.unreadable.push(g);
     }

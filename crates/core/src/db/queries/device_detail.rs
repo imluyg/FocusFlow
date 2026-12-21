@@ -288,6 +288,12 @@ pub fn get_device_detail(device_key: &str, period: i64) -> DeviceDetail {
         let totals = device_totals_on(today_date);
         gaps.extend(totals.unreadable);
         (totals.total, totals.devices)
+    } else if period == 0 {
+        // 「全部」档的分母/排名也排除未来行：分子已剔除，分母若仍用含未来行的全史，
+        // 同一张详情里占比会小于 100%，只存在于未来的设备还能排第一。
+        let totals = device_totals_until(today_date);
+        gaps.extend(totals.unreadable);
+        (totals.total, totals.devices)
     } else {
         let totals = device_totals((period > 0).then_some(period), None);
         gaps.extend(totals.unreadable);
