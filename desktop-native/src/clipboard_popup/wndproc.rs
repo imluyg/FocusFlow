@@ -119,10 +119,13 @@ pub(super) unsafe extern "system" fn popup_proc(
             let (x, y) = mouse_xy(l);
             // 空白处也要能开菜单：全部是列表项时，想清空历史/暂停记录还得先右键到
             // 某一行上，空列表里则根本没有入口。
-            if let Some(idx) = row_at(hwnd, x, y) {
+            let hit_row = row_at(hwnd, x, y);
+            if let Some(idx) = hit_row {
                 with_state(hwnd, |st| st.sel = idx);
             }
-            open_menu(hwnd, x, y);
+            // 空白处拿到的只有全局项：别拿旧 sel 当「选中了行」，否则会弹出删除/
+            // 固定/文本加工，作用在已经移走焦点的另一条记录上（普通历史还没确认）。
+            open_menu(hwnd, x, y, hit_row.is_some());
             LRESULT(0)
         }
         WM_ACTIVATE => {

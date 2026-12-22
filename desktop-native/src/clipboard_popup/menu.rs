@@ -8,15 +8,11 @@ use super::*;
 // 右键菜单
 // ---------------------------------------------------------------------------
 
-pub(super) fn open_menu(hwnd: HWND, x: i32, y: i32) {
-    let (mode, pinned, has_row) = with_state(hwnd, |st| {
-        (
-            st.mode,
-            st.selected().map(|r| r.pinned).unwrap_or(false),
-            st.selected().is_some(),
-        )
+pub(super) fn open_menu(hwnd: HWND, x: i32, y: i32, has_row: bool) {
+    let (mode, pinned) = with_state(hwnd, |st| {
+        (st.mode, st.selected().map(|r| r.pinned).unwrap_or(false))
     })
-    .unwrap_or((Mode::History, false, false));
+    .unwrap_or((Mode::History, false));
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };

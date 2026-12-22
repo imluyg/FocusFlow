@@ -1181,6 +1181,30 @@ mod tests {
         assert!(needs_confirm(Mode::Snippets, true));
     }
 
+    /// 右键点在空白处：菜单只能出现全局项。旧实现照样按 st.selected() 算「有行」，
+    /// 于是可以把普通历史无确认删掉/固定/加工 —— 操作的还不是刚点到的那一行。
+    #[test]
+    fn right_click_on_blank_space_never_offers_row_actions_for_a_stale_selection() {
+        let src = prod_src();
+        let at = src.find("WM_RBUTTONDOWN =>").expect("右键分支不见了");
+        let end = src[at..].find("WM_ACTIVATE =>").expect("右键分支没收尾");
+        let arm = &src[at..at + end];
+        assert!(
+            arm.contains("let hit_row = row_at(hwnd, x, y);")
+                && arm.contains("open_menu(hwnd, x, y, hit_row.is_some());"),
+            "右键菜单必须以这一下命中的行为准，不能沿用旧选中"
+        );
+        let menu = &src[src
+            .find("pub(super) fn open_menu(")
+            .expect("open_menu 不见了")..];
+        let menu = &menu[..menu.find("let mut pt =").expect("open_menu 没收尾")];
+        assert!(
+            menu.contains("open_menu(hwnd: HWND, x: i32, y: i32, has_row: bool)")
+                && !menu.contains("st.selected().is_some()"),
+            "行相关菜单项仍从旧选中猜，而不看右键是否命中一行"
+        );
+    }
+
     /// `EM_SETCUEBANNER` 在这个 exe 里什么都不画（没有 comctl32 v6 的激活上下文），
     /// 提示只能由搜索框子窗自己补；别再退回那条死路。
     #[test]
