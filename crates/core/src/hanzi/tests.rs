@@ -1790,6 +1790,18 @@ fn metasequoia_cjk_stats_are_read_only_incremental_and_roll_over_safely() {
         2,
         "回退之后同一旧日的新增长从回退那一拍的基线起算"
     );
+    fixture(&path, 20261221, 7);
+    assert_eq!(
+        ime.poll_at(20261221),
+        0,
+        "时钟恢复回已经计过的次日：不能把该日已计入的 7 个字整笔再算一次"
+    );
+    fixture(&path, 20261221, 10);
+    assert_eq!(
+        ime.poll_at(20261221),
+        3,
+        "恢复回该日后停在同一日的新增长仍按恢复后的基线计"
+    );
 
     // 增补归属闸：只在连续两拍同一不支持应用、且该拍有正增量时才采用。
     use super::ime::should_credit_ime_delta;

@@ -16,6 +16,7 @@
 //!   20000–2FA1F。它不含 U+3005 々、U+3007 〇、U+30000 起的扩展 G/H 等；这些在降级路径
 //!   少计（主路径 UIA 不改）。水杉未开启「输入统计」时它不写行，增补就没有来源。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,11 @@ pub(crate) struct MetasequoiaCjk {
     path: PathBuf,
     last_day: Option<i64>,
     last_cjk: i64,
+    /// 已经读到过的每一天的累计值：回拨时钟后回到已计过的日期时，只以这里为基线，
+    /// 不能把它当成「跨日新行从 0 起」而把当天已计入的累计整笔再算一次。
+    seen_days: HashMap<i64, i64>,
+    /// 见过的最大日期：只有比它更新且从未见过的日期才是真正的新一天。
+    max_day: Option<i64>,
     first_error_at: Option<Instant>,
     last_error_log: Option<Instant>,
 }
@@ -42,6 +48,8 @@ impl MetasequoiaCjk {
             path,
             last_day: None,
             last_cjk: 0,
+            seen_days: HashMap::new(),
+            max_day: None,
             first_error_at: None,
             last_error_log: None,
         }
@@ -96,22 +104,28 @@ impl MetasequoiaCjk {
                         0
                     }
                 }
-                Some(prev) if day_key > prev => {
-                    // 跨日：新一天的行从 0 开始。若跨日第一拍前已有提交，它都属于新一天，按当前值计。
-                    (current.max(0)) as u64
-                }
                 Some(prev) => {
-                    // 日期回退（系统时钟/时区往西拨）：`day_key` 指向的旧日行里是已经计过的累计，
-                    // 不是新一天从 0 起的增量；按跨日那一臂会把旧累计再算一遍。只重建基线。
-                    tracing::debug!(
-                        "水杉输入统计日期回退（{} → {}），只重建基线，不把旧日累计再计一次",
-                        prev,
-                        day_key
-                    );
-                    0
+                    let seen_before = self.seen_days.contains_key(&day_key);
+                    let newer_than_all = self.max_day.is_none_or(|m| day_key > m);
+                    if !seen_before && newer_than_all {
+                        // 跨日：新一天的行从 0 开始。若跨日第一拍前已有提交，它都属于新一天，按当前值计。
+                        current.max(0) as u64
+                    } else {
+                        // 日期回退（系统时钟/时区往西拨），或时钟恢复后回到已计过的日期：
+                        // 目标日行里是已经计过的累计，不是新一天从 0 起的增量。只重建该日基线，
+                        // 之后若停在同一日再有增长才按增量计。
+                        tracing::debug!(
+                            "水杉输入统计日期切到已见/更早日期（{} → {}，已见={seen_before}），只重建基线，不把已计累计再算一次",
+                            prev,
+                            day_key
+                        );
+                        0
+                    }
                 }
             }
         };
+        self.seen_days.insert(day_key, current);
+        self.max_day = Some(self.max_day.map_or(day_key, |m| m.max(day_key)));
         self.last_day = Some(day_key);
         self.last_cjk = current;
         delta
