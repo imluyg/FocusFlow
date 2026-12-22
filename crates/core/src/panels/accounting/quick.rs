@@ -278,11 +278,21 @@ fn q_save(p: &mut AccountingPanel) {
             if !store.is_empty() {
                 p.list_msg = format!("{} · 渠道沿用：{store}", p.list_msg);
             }
+            // 与表单保存（`save_last`）同一套「上次」口径：类型无条件更新，
+            // 分类只在这次真填了才换；内存里的偏好与当前草稿一起改，
+            // 否则重开面板/下一次新增会把旧类型配上新分类（如 支出 + 工资收入）。
+            let type_changed = p.prefs.last_type != rec.rtype;
+            p.prefs.last_type = rec.rtype.clone();
+            p.draft.rtype = rec.rtype.clone();
             if !rec.category.is_empty() {
                 p.prefs.last_cat = rec.category.clone();
                 p.prefs.last_sub = rec.subcategory.clone();
+                p.draft.category = rec.category.clone();
+                p.draft.subcategory = rec.subcategory.clone();
+            }
+            if type_changed || !rec.category.is_empty() {
                 if let Err(e) = p.prefs.save() {
-                    tracing::warn!("记账：上次分类没存下来（不影响记账）：{e}");
+                    tracing::warn!("记账：上次分类/类型没存下来（不影响记账）：{e}");
                 }
             }
             p.q_input.clear();

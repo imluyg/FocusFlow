@@ -1664,6 +1664,44 @@ fn quick_entry_records_and_says_where_it_landed() {
     );
 }
 
+/// 快速记账也要更新「上次类型」并同步草稿：收入那笔之后重开面板，新增表单不能还是
+/// 「支出 + 工资收入」这种把收入科目记成支出的错配预填。
+#[test]
+fn quick_entry_remembers_its_type_for_the_next_form() {
+    let (_lock, _tmp) = setup("acc_quick_save_type");
+    let mut p = AccountingPanel::new();
+    p.view();
+    assert_eq!(p.draft.rtype, "支出");
+    p.set_field("q_input", "+100 工资 工资收入");
+    p.action("q_save");
+    assert!(p.list_msg.starts_with("已记一笔 #"), "{}", p.list_msg);
+    assert_eq!(p.prefs.last_type, "收入");
+    assert_eq!(p.prefs.last_cat, "工资收入");
+    assert_eq!(p.draft.rtype, "收入", "当前草稿要立即跟上这次记的类型");
+    assert_eq!(p.draft.category, "工资收入");
+    let saved = crate::accounting::prefs::load();
+    assert_eq!(saved.last_type, "收入");
+    assert_eq!(saved.last_cat, "工资收入");
+
+    p.action(PANEL_CLOSED);
+    p.view();
+    assert_eq!(p.draft.rtype, "收入", "重开面板不能退回旧的支出预填");
+    assert_eq!(p.draft.category, "工资收入");
+
+    // 没写分类的收入也要更新类型（分类沿用上一次的规则不变）。
+    p.set_field("q_input", "+50 红包");
+    p.action("q_save");
+    assert_eq!(p.prefs.last_type, "收入");
+    p.set_field("q_input", "20 午饭");
+    p.action("q_save");
+    assert_eq!(p.prefs.last_type, "支出");
+    assert_eq!(
+        crate::accounting::prefs::load().last_type,
+        "支出",
+        "从收入切回支出也要落盘"
+    );
+}
+
 // ===== 模板子页 =====
 
 #[test]
