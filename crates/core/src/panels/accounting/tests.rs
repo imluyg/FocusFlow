@@ -1700,6 +1700,25 @@ fn quick_entry_remembers_its_type_for_the_next_form() {
         "支出",
         "从收入切回支出也要落盘"
     );
+    assert_eq!(
+        p.prefs.last_cat, "",
+        "切到支出又没写分类，不能继续带着旧收入分类（工资收入）预填"
+    );
+    assert_eq!(p.prefs.last_sub, "");
+    assert_eq!(p.draft.category, "", "当前草稿也必须清掉不再适用的旧分类");
+    assert_eq!(p.draft.subcategory, "");
+    assert_eq!(
+        crate::accounting::prefs::load().last_cat,
+        "",
+        "清掉错配分类也要落盘，重开后不能复活"
+    );
+    p.action(PANEL_CLOSED);
+    p.view();
+    assert_eq!(p.draft.rtype, "支出");
+    assert_eq!(
+        p.draft.category, "",
+        "关面板重开，新增表单不能再预填 支出 + 工资收入"
+    );
 }
 
 // ===== 模板子页 =====

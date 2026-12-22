@@ -500,6 +500,30 @@ fn normalize_category_type(raw: &str) -> Option<String> {
 }
 
 /// 添加分类的「带原因」版本：`(id, 原因)`，成功时原因为空串。
+const RESERVED_ALL_LABEL: &str = "全部";
+const RESERVED_UNCLASSIFIED_LABEL: &str = "(未分类)";
+
+fn reserved_category_name_error(name: &str) -> Option<&'static str> {
+    if name == RESERVED_ALL_LABEL {
+        Some("分类名不能叫「全部」：它是筛选栏表示“不限定分类”的保留值，建出来永远无法只筛它")
+    } else if name == RESERVED_UNCLASSIFIED_LABEL {
+        Some(
+            "分类名不能叫「(未分类)」：它是筛选栏表示“还没有分类的记录”的保留值，建出来会和真正的未分类混在一起",
+        )
+    } else {
+        None
+    }
+}
+
+fn reserved_subcategory_name_error(name: &str) -> Option<&'static str> {
+    if name == RESERVED_ALL_LABEL {
+        Some("子分类名不能叫「全部」：它是子分类筛选栏表示“不限定子分类”的保留值，建出来永远无法只筛它")
+    } else {
+        None
+    }
+}
+
+/// 添加分类的「带原因」版本（另见下面的保留名说明）
 ///
 /// 与旧宿主 `accounting_category_add` 的返回形状一致（旧 Lua 是 `local ok, msg = ...`），
 /// 四档原因也逐字照抄：空名 / 已存在 / 库打不开或写入失败 / 查重这一步读不出来。
@@ -513,6 +537,9 @@ pub fn add_category_outcome(name: &str, ctype: &str, subs: &[String]) -> (i64, S
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return (id, "分类名不能是空的（也别只打空格）".to_string());
+    }
+    if let Some(why) = reserved_category_name_error(trimmed) {
+        return (id, why.to_string());
     }
     // 这一问只是给「为什么没写进去」挑个说法，本身不改变结果：读不出来的时候两种说法
     // 都不许说 —— 既不能说「已经存在」（那是假的，会让人去改类型），也不能把原因全推给
@@ -540,6 +567,10 @@ pub fn add_category(name: &str, ctype: &str, subs: &[String]) -> i64 {
     let name = name.trim();
     if name.is_empty() {
         tracing::warn!("分类名为空，已拒绝创建（空名会成为一个在界面上删不掉的分类）");
+        return -1;
+    }
+    if let Some(why) = reserved_category_name_error(name) {
+        tracing::warn!("分类名 [{name}] 与界面保留值冲突，已拒绝创建：{why}");
         return -1;
     }
     // 类型也走白名单（见 `CATEGORY_TYPES`）：原先任意字符串都能落库，而它唯一的
@@ -618,6 +649,9 @@ pub fn update_category(old_name: &str, new_name: &str, ctype: Option<&str>) -> (
     let new_name = new_name.trim();
     if new_name.is_empty() {
         return (false, "分类名不能为空".into());
+    }
+    if let Some(why) = reserved_category_name_error(new_name) {
+        return (false, why.to_string());
     }
     // 重名检查
     let dup: bool = conn
@@ -895,6 +929,9 @@ pub fn add_subcategory(category: &str, sub_name: &str) -> (bool, String) {
     if sub_name.is_empty() {
         return (false, "子分类名不能为空".into());
     }
+    if let Some(why) = reserved_subcategory_name_error(sub_name) {
+        return (false, why.to_string());
+    }
     if sub_name == "[]" {
         return (
             false,
@@ -941,6 +978,9 @@ pub fn update_subcategory(category: &str, old_sub: &str, new_sub: &str) -> (bool
     let new_sub = new_sub.trim();
     if new_sub.is_empty() {
         return (false, "子分类名不能为空".into());
+    }
+    if let Some(why) = reserved_subcategory_name_error(new_sub) {
+        return (false, why.to_string());
     }
     if new_sub == "[]" {
         return (

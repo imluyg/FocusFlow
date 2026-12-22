@@ -2585,3 +2585,44 @@ fn deleting_a_category_can_keep_move_or_unclassify_its_records() {
     assert_eq!(total, 1, "回滚之后记录还在原分类: {rows:?}");
     assert_eq!(rows[0].category.as_deref(), Some("迁移戊"));
 }
+
+/// 「全部」「(未分类)」是筛选/展示的保留值，不是普通名字：建出来会让筛选永远
+/// 把它当“不限定/未分类”，子分类清单与下拉也查不到；写入入口必须在建/改名时就拒。
+#[test]
+fn reserved_filter_labels_cannot_become_categories_or_subcategories() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_reserved_names");
+    init_db().expect("建库失败");
+    assert!(add_category("食品", "expense", &["午餐".to_string()]) > 0);
+
+    for name in ["全部", "(未分类)"] {
+        let (id, why) = add_category_outcome(name, "expense", &[]);
+        assert!(id < 0, "保留名 [{name}] 不能被建成分分类");
+        assert!(why.contains("保留"), "拒绝要说明它是保留值: {why}");
+        assert_eq!(add_category(name, "expense", &[]), -1);
+        let (ok, why) = update_category("食品", name, None);
+        assert!(!ok, "也不能把已有分类改名成保留名 [{name}]");
+        assert!(why.contains("保留"), "改名校验要带原因: {why}");
+        assert_eq!(
+            category_type(name),
+            CategoryType::Absent,
+            "拒绝后库里不应多出保留名"
+        );
+    }
+    assert!(!add_subcategory("食品", "全部").0, "子分类也不能叫「全部」");
+    assert!(
+        !add_subcategory("食品", "全部").1.is_empty(),
+        "拒绝子分类保留名要给出可展示原因"
+    );
+    let (ok, why) = update_subcategory("食品", "午餐", "全部");
+    assert!(!ok, "已有子分类也不能改名成「全部」: {why}");
+    assert!(why.contains("保留"), "子分类改名拒绝也要说明原因: {why}");
+
+    // 正常名字仍能建/改，证明不是把所有名字一刀切
+    assert!(add_category("交通", "expense", &[]) > 0);
+    let (ok, _) = update_category("交通", "出行", None);
+    assert!(ok);
+    assert!(add_subcategory("出行", "地铁").0);
+    let (ok, _) = update_subcategory("出行", "地铁", "公交");
+    assert!(ok);
+}

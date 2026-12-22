@@ -289,6 +289,13 @@ fn q_save(p: &mut AccountingPanel) {
                 p.prefs.last_sub = rec.subcategory.clone();
                 p.draft.category = rec.category.clone();
                 p.draft.subcategory = rec.subcategory.clone();
+            } else if type_changed {
+                // 切换收支类型又没写分类：旧分类属于上一个类型（如 工资收入 是收入分类），
+                // 不能把「支出 + 工资收入」这组错配预填到下一次新增/重开面板。
+                p.prefs.last_cat.clear();
+                p.prefs.last_sub.clear();
+                p.draft.category.clear();
+                p.draft.subcategory.clear();
             }
             if type_changed || !rec.category.is_empty() {
                 if let Err(e) = p.prefs.save() {
