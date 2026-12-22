@@ -1430,6 +1430,33 @@ fn today_pending_count_covers_only_unflushed_deltas() {
     w.stop_and_wait();
 }
 
+/// 部分年份落库失败回填 agg 时，在途批次的收尾必须在同一个 agg 临界区里完成：
+/// 恢复快照先拿 agg 锁；若先 drop(agg) 再清 in_flight，它会读到「回填后的 agg +
+/// 仍在途的整批」，同一批增量在兜底文件里算两遍。
+#[test]
+fn partial_flush_failure_settles_in_flight_before_releasing_agg() {
+    let src = include_str!("mod.rs").replace("\r\n", "\n");
+    let start = src
+        .find("// 回填内存，避免数据丢失")
+        .expect("失败回填分支不见了");
+    let end = src[start..]
+        .find("\n    false\n}")
+        .map(|i| start + i)
+        .expect("失败回填分支没收尾");
+    let body = &src[start..end];
+    let clear = body
+        .find("state.in_flight.lock()")
+        .expect("回填分支没清在途批次");
+    let settled = body
+        .find("state.in_flight_settled.store(true")
+        .expect("回填分支没置 in_flight_settled");
+    let drop_agg = body.find("drop(agg);").expect("回填分支没释放 agg 锁");
+    assert!(
+        clear < drop_agg && settled < drop_agg,
+        "清在途/置 settled 必须在 drop(agg) 之前，否则并发恢复快照会重复计入整批"
+    );
+}
+
 /// 应用时长归属：间隔秒数在**事件发生时**归给当时的前台应用，
 /// 与活跃时长共用门限（≥/≤ 一致），无归属时只记活跃、不记应用。
 #[test]

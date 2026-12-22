@@ -1093,10 +1093,12 @@ fn flush_pending(conn: &mut Option<Connection>, conn_year: &mut i32, state: &Wri
             *agg.device_keys.entry((dk, dev, key)).or_insert(0) += n;
         }
     }
-    drop(agg);
     // 成功年份已经落库，失败部分已回填；此后的快照只能并入 agg，不能把旧在途副本再算一次。
-    state.in_flight_settled.store(true, Ordering::Release);
+    // 两件收尾必须在仍持有 agg 锁时做：恢复快照先拿 agg 锁，若先 drop 再清，
+    // 它会在窗口里读到回填后的 agg + 原封不动的整批在途，把同一批数据算两遍。
     *state.in_flight.lock().unwrap_or_else(|e| e.into_inner()) = AggDeltas::default();
+    state.in_flight_settled.store(true, Ordering::Release);
+    drop(agg);
     settle_after_stop_snapshot(state);
     false
 }
