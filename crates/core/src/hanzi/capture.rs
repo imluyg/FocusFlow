@@ -430,7 +430,10 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
         let focus_pid = element_pid(&focused);
         let mut app_name: Option<String> = None;
         if let Some(pid) = focus_pid {
-            if let Some(name) = crate::app_stats::process_name(pid, pid != last_pid) {
+            // PID 会被系统复用：只按 pid 是否变化决定刷新，会让「旧应用退出、新应用
+            // 在同一 PID 的另一个焦点元素上输入」沿用 30 秒快照里的旧进程名。
+            let force = should_force_process_refresh(pid != last_pid, same_element);
+            if let Some(name) = crate::app_stats::process_name(pid, force) {
                 last_pid = pid;
                 app_name = Some(name);
             }
@@ -687,4 +690,9 @@ fn compare_paragraph_start(
 fn element_pid(element: &IUIAutomationElement) -> Option<u32> {
     let pid = unsafe { element.CurrentProcessId() }.ok()?;
     (pid > 0).then_some(pid as u32)
+}
+
+/// 进程名快照何时必须绕过缓存：换进程，或焦点元素变了（PID 复用/旧快照过期）。
+pub(super) fn should_force_process_refresh(pid_changed: bool, same_element: bool) -> bool {
+    pid_changed || !same_element
 }

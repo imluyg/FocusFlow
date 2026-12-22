@@ -1827,6 +1827,32 @@ fn metasequoia_cjk_stats_are_read_only_incremental_and_roll_over_safely() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// PID 复用：旧应用退出后新应用拿到同一 PID，焦点元素已换但 `pid == last_pid`。
+/// 进程名快照未过 30 秒时不能沿用旧名字，否则新应用输入的字会记到旧应用名下。
+#[test]
+fn focus_element_change_forces_process_name_refresh_even_with_same_pid() {
+    use super::capture::should_force_process_refresh;
+    assert!(
+        should_force_process_refresh(false, false),
+        "换了焦点元素（哪怕 PID 恰好相同）必须刷新进程名快照"
+    );
+    assert!(should_force_process_refresh(true, true), "换进程当然要刷新");
+    assert!(
+        !should_force_process_refresh(false, true),
+        "同一焦点元素且 PID 未变仍走节流缓存，不每拍枚举进程"
+    );
+
+    let src = include_str!("capture.rs").replace("\r\n", "\n");
+    let at = src
+        .find("let force = should_force_process_refresh(pid != last_pid, same_element);")
+        .expect("capture 主循环没有把焦点变化接进刷新裁决");
+    let tail = &src[at..];
+    assert!(
+        tail.contains("process_name(pid, force)"),
+        "算出了 force 却没交给 process_name"
+    );
+}
+
 // ---------- 空闲等待：输入叫醒与超时兜底（Windows 事件原语） ----------
 
 #[cfg(windows)]
