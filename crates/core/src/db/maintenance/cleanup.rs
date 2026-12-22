@@ -98,6 +98,67 @@ pub(crate) fn years_or_record(report: &mut MaintenanceReport) -> Option<Vec<i32>
     }
 }
 
+/// 列出数据目录里的**全部**年度库文件（含已经一行聚合数据都没有的空壳库）。
+/// `years_or_record` 用的 `try_available_years()` 会按聚合行过滤，适合“有东西才处理”
+/// 的 cleanup/backup；而 reset 要连空壳库里的导入指纹/设备登记一起清，不能被过滤。
+pub(crate) fn all_year_db_files_or_record(report: &mut MaintenanceReport) -> Option<Vec<i32>> {
+    let dir = paths::data_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            let why = format!("读取数据目录 {} 失败: {e}", dir.display());
+            tracing::error!("枚举年度库失败，本次什么都没做: {why}");
+            report.dir_error = Some(why);
+            return None;
+        }
+    };
+    let mut years: Vec<i32> = Vec::new();
+    let mut unreadable = 0usize;
+    let mut first_err: Option<String> = None;
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                if let Some(y) = paths::is_year_db_file(&entry.path()) {
+                    years.push(y);
+                }
+            }
+            Err(e) => {
+                unreadable += 1;
+                if first_err.is_none() {
+                    first_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+    if unreadable > 0 {
+        let why = format!(
+            "数据目录 {} 里有 {unreadable} 个条目列不出来（第一个原因：{}），年度库名单不完整",
+            dir.display(),
+            first_err.unwrap_or_default()
+        );
+        tracing::error!("枚举年度库失败，本次什么都没做: {why}");
+        report.dir_error = Some(why);
+        return None;
+    }
+    years.sort_unstable();
+    years.dedup();
+    Some(years)
+}
+
+/// 这个年度库的六张聚合表里是不是一行都没有了。
+fn year_has_no_aggregate_rows(conn: &Connection) -> rusqlite::Result<bool> {
+    for table in DATA_TABLES {
+        let exists: i64 =
+            conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |r| {
+                r.get(0)
+            })?;
+        if exists != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// 清理结果别名（保留旧名字，读代码时更直观）。
 pub type CleanupReport = MaintenanceReport;
 
@@ -197,6 +258,32 @@ pub fn cleanup_old_data(keep_days: i64) -> CleanupReport {
                     "{year} 年设备登记的孤儿清理没跑成（本轮日期删除照常提交，\
                      那些没人引用的登记会留到下次）: {e}"
                 );
+            }
+        }
+        // 这一年被清成空壳时，导入指纹也失去意义：留着它，用户之后“清空后重导”
+        // 会被同一份源的内容指纹直接跳过；同时导入指纹也不该在空壳上永远阴魂不散。
+        // 与日期删除同一事务：失败回滚整年，不能让删除生效而指纹清不掉。
+        if !year_failed {
+            match year_has_no_aggregate_rows(&conn) {
+                Ok(true) => match conn
+                    .execute("DELETE FROM meta WHERE key GLOB 'imported_src_*'", [])
+                {
+                    Ok(n) if n > 0 => {
+                        tracing::info!(
+                            "{year} 年库已清空，同时清掉 {n} 条导入指纹（清空后可重导）"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::error!("{year} 年库已清空但导入指纹清不掉，本年度改动回滚: {e}");
+                        year_failed = true;
+                    }
+                },
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!("{year} 年库查不清是否已空，本年度改动回滚: {e}");
+                    year_failed = true;
+                }
             }
         }
         // 提交失败 = 这一年的删除被回滚，不能把它算进「已清理」的回报里

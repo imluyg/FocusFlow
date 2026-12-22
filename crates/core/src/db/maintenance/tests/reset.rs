@@ -557,3 +557,118 @@ fn deleting_the_last_key_of_today_keeps_the_days_active_seconds() {
     assert_eq!(count, 0, "计数该归零");
     assert_eq!(seconds, 40, "当天的活跃时长不许被顺手删掉");
 }
+
+/// CLI 的 --reset 只走 init_readonly（不补表），旧结构年度库缺 device 两表时
+/// 过去会 DELETE 报 no such table、整年回滚且重试永远失败；reset 自己必须先补表。
+#[test]
+fn reset_completes_on_an_old_schema_year_without_device_tables() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("reset_old_schema");
+    let year = Local::now().year();
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (1, 7)",
+            [],
+        )
+        .unwrap();
+        // 模拟 2026-09-21 之前的四表旧库（连 meta 也没有，且没有 key_log）
+        conn.execute_batch(
+            "DROP TABLE device_counts; DROP TABLE device_key_counts; DROP TABLE meta;",
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+
+    let report = reset_all_data();
+    assert!(
+        report.failed_years.is_empty(),
+        "旧结构年度库必须能补表后清掉，不能永远回滚失败: {report:?}"
+    );
+    assert!(report.deleted >= 1, "旧库里的那行统计要被清掉: {report:?}");
+    let conn = connection::open_ro(&path).unwrap();
+    for table in DATA_TABLES {
+        let n: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap_or_else(|e| panic!("{table} 应已补建: {e}"));
+        assert_eq!(n, 0, "{table} 应当已清空");
+    }
+}
+
+/// 某年曾导入旧源，cleanup 按日期把它删成空壳后：指纹必须随删除一起清掉；
+/// 已是空壳（不进 available_years）的库，reset 也必须按文件找到并清指纹，
+/// 否则用户清空后想重导同一份源会被“已导过”指纹静默跳过。
+#[test]
+fn cleanup_and_reset_clear_import_fingerprints_on_empty_years() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("reset_empty_fingerprint");
+    let year = 2020;
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (?1, 5)",
+            [queries::day_key_of_date(
+                chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
+            )],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('imported_src_old', 'fingerprint')",
+            [],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+
+    let cleaned = cleanup_old_data(30);
+    assert!(
+        cleaned.failed_years.is_empty(),
+        "cleanup 应成功: {cleaned:?}"
+    );
+    assert!(cleaned.deleted >= 1);
+    let fingerprint_count = |path: &std::path::Path| -> i64 {
+        connection::open_ro(path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key GLOB 'imported_src_*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        fingerprint_count(&path),
+        0,
+        "cleanup 把一年删空时必须在同一事务清掉导入指纹"
+    );
+
+    // 模拟旧版本遗留的空壳库：一头统计行都没有，但仍带导入指纹。
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('imported_src_old', 'fingerprint')",
+            [],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    assert!(
+        !queries::try_available_years().unwrap().contains(&year),
+        "空壳年度库确实不在 available_years 名单里（这就是 reset 原先漏掉它的原因）"
+    );
+
+    let report = reset_all_data();
+    assert!(
+        report.failed_years.is_empty(),
+        "reset 应处理空壳年度库: {report:?}"
+    );
+    assert_eq!(
+        fingerprint_count(&path),
+        0,
+        "reset 必须按年度库文件清空壳库的导入指纹，不能只走 available_years"
+    );
+}

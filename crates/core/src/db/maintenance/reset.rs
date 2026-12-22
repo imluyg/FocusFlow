@@ -18,7 +18,9 @@ pub fn reset_all_data() -> MaintenanceReport {
     };
     // 年度库枚举失败（dir_error）只意味着年度库没处理；汉字统计库仍然要尽力清掉并如实回报，
     // 不能因为「没有年度库」就提前 return 把它整块留在原位。
-    let years = years_or_record(&mut report);
+    // 重置连“已经清空但文件还在”的空壳年度库也要处理：它们不在
+    // `try_available_years()` 的名单里，但可能还留着导入指纹/设备登记。
+    let years = all_year_db_files_or_record(&mut report);
     for year in years.unwrap_or_default() {
         let path = paths::year_db_path(year);
         let conn = match connection::open_rw(&path) {
@@ -29,6 +31,14 @@ pub fn reset_all_data() -> MaintenanceReport {
                 continue;
             }
         };
+        // 旧结构的年度库（缺 device_counts/device_key_counts/meta）在这里补表；
+        // 否则 DELETE 到缺的那张表会报 no such table，整年回滚，CLI 的 --reset
+        // 永远清不掉它（GUI 启动路径会补，不跑 GUI 就没有别的入口）。
+        if let Err(e) = connection::ensure_schema(&conn, year) {
+            tracing::error!("{year} 年库补表结构失败，本年度未清空: {e}");
+            report.failed_years.push(year);
+            continue;
+        }
         if let Err(e) = finish_pending_archive_batches(year) {
             tracing::error!("{year} 年库有未完成的归档批次，本年度未清空: {e}");
             report.failed_years.push(year);
