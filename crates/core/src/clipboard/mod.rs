@@ -402,6 +402,8 @@ pub enum SkipReason {
     Empty,
     TooLarge,
     Cleared,
+    /// 同一剪贴板序号已经成功入库过（重复发布或后台占用重试的第二份）。
+    Duplicate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

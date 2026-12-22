@@ -89,14 +89,20 @@ pub enum Captured {
 impl Captured {
     pub fn ingest(&self) -> Result<super::IngestOutcome, String> {
         // 两条都按"清空"处理，各自的由来见 `super::capture_is_cleared` 的注释。
+        let sequence = self.clipboard_sequence();
         let cleared = super::capture_is_cleared(
             self.capture_start(),
             super::guard::CLEARED_CAPTURE_START.load(std::sync::atomic::Ordering::Acquire),
-            self.clipboard_sequence(),
+            sequence,
             super::guard::CLEARED_CLIPBOARD_SEQUENCE.load(std::sync::atomic::Ordering::Acquire),
         );
         if cleared {
             return Ok(super::IngestOutcome::Skipped(super::SkipReason::Cleared));
+        }
+        // 同一个剪贴板序号可能被监听线程和后台重试各送来一件：只有第一件能进库/记次数。
+        // 上一件若写库失败这里不会记住它，所以失败后的重试仍可成功。
+        if super::guard::sequence_already_ingested(sequence) {
+            return Ok(super::IngestOutcome::Skipped(super::SkipReason::Duplicate));
         }
         let (order, outcome) = match self {
             Self::Text {
@@ -131,7 +137,10 @@ impl Captured {
             ),
         };
         match &outcome {
-            Ok(super::IngestOutcome::Stored { .. }) => super::update_capture_notice(order, None),
+            Ok(super::IngestOutcome::Stored { .. }) => {
+                super::guard::remember_ingested_sequence(sequence);
+                super::update_capture_notice(order, None)
+            }
             Err(e) => super::update_capture_notice(order, Some(format!("剪贴板入库失败：{e}"))),
             Ok(super::IngestOutcome::Skipped(_)) => {}
         }

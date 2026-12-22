@@ -418,6 +418,48 @@ fn captured_ingest_failure_is_visible_and_success_clears_it() {
     assert_eq!(capture_notice(now_ms()), None);
 }
 
+/// 同一剪贴板序号的重复发布/重试第二份不能重复记账；失败过的序号仍能由重试成功入库。
+#[cfg(windows)]
+#[test]
+fn one_clipboard_sequence_is_counted_at_most_once() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("clip_seq_once");
+    init_db().unwrap();
+    reset_clear_sequence_for_test();
+    let make = |text: &str, sequence: u32| Captured::Text {
+        text: text.to_string(),
+        source_app: "fixture.exe".to_string(),
+        copied_at_ms: now_ms(),
+        capture_order: next_capture_order(),
+        capture_start: capture_start_mark(),
+        clipboard_sequence: sequence,
+    };
+
+    let first = make("重复发布的内容", 0x5E00_0001);
+    assert!(matches!(
+        first.ingest().unwrap(),
+        IngestOutcome::Stored { dedup: false, .. }
+    ));
+    let duplicate = make("重复发布的内容", 0x5E00_0001);
+    assert_eq!(
+        duplicate.ingest().unwrap(),
+        IngestOutcome::Skipped(SkipReason::Duplicate),
+        "同一个剪贴板序号再次交来（重复发布或后台重试）必须跳过"
+    );
+    assert_eq!(stats(7).unwrap().today, 1, "一次复制次数只记一次");
+    assert_eq!(list_recent(10).unwrap().len(), 1);
+
+    let recopy = make("重复发布的内容", 0x5E00_0002);
+    assert!(
+        matches!(
+            recopy.ingest().unwrap(),
+            IngestOutcome::Stored { dedup: true, .. }
+        ),
+        "用户主动又复制一次同一段文本，序号变了：仍要算新的一次"
+    );
+    assert_eq!(stats(7).unwrap().today, 2);
+}
+
 #[cfg(windows)]
 #[test]
 fn clearing_history_discards_items_captured_before_it() {
@@ -530,13 +572,18 @@ fn queued_ingest_cannot_replace_a_newer_capture_issue() {
     let _dir = crate::paths::test_app_dir("clip_notice_order");
     init_db().unwrap();
     reset_clear_sequence_for_test();
-    let make = |text: &str| Captured::Text {
-        text: text.to_string(),
-        source_app: "fixture.exe".to_string(),
-        copied_at_ms: now_ms(),
-        capture_order: next_capture_order(),
-        capture_start: capture_start_mark(),
-        clipboard_sequence: win::clipboard_sequence(),
+    let mut next_seq = 50u32;
+    let mut make = |text: &str| {
+        let sequence = next_seq;
+        next_seq += 1;
+        Captured::Text {
+            text: text.to_string(),
+            source_app: "fixture.exe".to_string(),
+            copied_at_ms: now_ms(),
+            capture_order: next_capture_order(),
+            capture_start: capture_start_mark(),
+            clipboard_sequence: sequence,
+        }
     };
     let old_success = make("queued success");
     let old_failure = make("queued failure");

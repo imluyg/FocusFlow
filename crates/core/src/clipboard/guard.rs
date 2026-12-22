@@ -3,7 +3,10 @@
 //! 四件事：临时暂停记录、监听故障、"这一笔没收进来"的原因（60 秒）、自写抑制（序号 + 内容哈希）。
 //! 全是进程级全局，不碰库也不碰剪贴板句柄 —— 监听线程与 UI 线程都读这里。
 
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(windows)]
 use super::win;
@@ -139,6 +142,48 @@ pub(super) fn current_clipboard_sequence() -> u32 {
 
 pub(super) fn record_clear_sequence(sequence: u32) {
     CLEARED_CLIPBOARD_SEQUENCE.fetch_max(sequence, Ordering::Release);
+}
+
+/// 已经成功入库的剪贴板序号（按库路径分桶，只在本次进程内有效）。
+///
+/// Windows 会为一次复制重复发 `WM_CLIPBOARDUPDATE`，后台占用重试也会再读同一份剪贴板：
+/// 同一个序号可能先后交来两件 `Captured`。条目/次数只在第一件入库，后到的必须跳过；
+/// 用户真的再复制一次同一段文本时序号会变，仍照常记一次。
+///
+/// 不落盘：序号在系统重启后会重新变小，持久化会把重启后的新复制误当重复。
+static INGESTED_SEQUENCES: OnceLock<Mutex<HashMap<PathBuf, VecDeque<u32>>>> = OnceLock::new();
+const INGESTED_SEQUENCE_CAP: usize = 256;
+
+pub(super) fn sequence_already_ingested(sequence: u32) -> bool {
+    if sequence == 0 {
+        return false;
+    }
+    let key = super::db_path();
+    INGESTED_SEQUENCES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .is_some_and(|recent| recent.contains(&sequence))
+}
+
+pub(super) fn remember_ingested_sequence(sequence: u32) {
+    if sequence == 0 {
+        return;
+    }
+    let key = super::db_path();
+    let mut map = INGESTED_SEQUENCES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let recent = map.entry(key).or_default();
+    if recent.contains(&sequence) {
+        return;
+    }
+    if recent.len() >= INGESTED_SEQUENCE_CAP {
+        recent.pop_front();
+    }
+    recent.push_back(sequence);
 }
 
 #[cfg(test)]
