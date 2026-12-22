@@ -430,6 +430,7 @@ impl App {
                         self.settings_cat = i;
                         self.scroll = 0;
                         self.sel = None;
+                        self.kbd_focus = None;
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
@@ -623,6 +624,7 @@ impl App {
                     self.scroll = 0;
                     self.sel = None;
                     self.hover = None;
+                    self.kbd_focus = None;
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -637,6 +639,7 @@ impl App {
                         self.scroll = 0;
                         self.sel = None;
                         self.hover = None;
+                        self.kbd_focus = None;
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }

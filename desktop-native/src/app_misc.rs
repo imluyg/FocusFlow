@@ -266,6 +266,8 @@ impl App {
         self.scroll = 0;
         self.sel = None;
         self.hover = None;
+        // 换周期后列表内容与 scroll 都变了：键盘焦点行下标可能指向另一条，清掉。
+        self.kbd_focus = None;
         // 换周期就是换窗口：趋势图那个下标原本指哪天，现在指别的日子了 ⇒ 当场撤掉，
         // 不然光标没动、读数会跟着周期自己换内容。
         self.chart_hover = None;

@@ -308,6 +308,35 @@ pub(crate) fn kbd_next(
     Some(i)
 }
 
+/// 可滚动列表进键盘焦点表的行：(榜里/条目里的绝对下标, 相对当前 scroll 的屏上行号)。
+///
+/// 必须是**全部行**，不能只取当前可见的 [scroll, scroll+max_rows)：kbd_next 的上下键
+/// 在同一组里循环，焦点表里只有可见行时，末个可见行的下一格就绕回首行，
+/// kbd_scroll_to 永远见不到 idx 超出可见区，第二屏起的行键盘永远够不到。
+/// vis 允许为负或 >= max_rows：调用方按它算矩形，焦点进入该行时先滚进视口再画。
+pub(crate) fn kbd_list_rows(count: usize, scroll: usize) -> Vec<(usize, isize)> {
+    (0..count)
+        .map(|i| (i, i as isize - scroll as isize))
+        .collect()
+}
+
+/// 键盘焦点落在可滚动列表的第 idx 行时，scroll 应调到哪。
+///
+/// 已在可见区 [scroll, scroll+max_rows) 内则不动；在视口上方滚到该行居顶；
+/// 在下方做最小滚动，让它成为最后一条可见行。
+pub(crate) fn scroll_to_show(scroll: usize, idx: usize, max_rows: usize) -> usize {
+    if max_rows == 0 {
+        return scroll;
+    }
+    if idx < scroll {
+        idx
+    } else if idx >= scroll + max_rows {
+        idx + 1 - max_rows
+    } else {
+        scroll
+    }
+}
+
 /// 这一条滚动条管的是哪一页（拖动松手前只改它自己的偏移）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScrollLane {

@@ -1189,6 +1189,9 @@ pub(crate) unsafe extern "system" fn wndproc(
                 };
                 if next != app.scroll {
                     app.scroll = next;
+                    // 键盘焦点表含滚出视口的行：滚轮滚走列表后旧焦点会落到看不见的行上，
+                    // 清掉它，免得焦点框画在列表外、Enter 点到看不见的条目。
+                    app.kbd_focus = None;
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }

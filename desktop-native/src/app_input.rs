@@ -320,7 +320,12 @@ impl App {
                 self.pv_scroll = off as i32;
                 self.pv_hover = None;
             }
-            _ => self.scroll = off,
+            _ => {
+                self.scroll = off;
+                // 焦点表现在含滚出视口的行：鼠标把列表滚走时清掉键盘焦点，
+                // 否则焦点框会画在列表外，Enter 也会点到看不见的行。
+                self.kbd_focus = None;
+            }
         }
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -336,8 +341,9 @@ impl App {
     /// 当前这一页键盘能停住的那些格子（周期 → 页签 → 本页）。
     ///
     /// 与画、点击读同一份几何：列表行用 `settings_row_rect` / `plugin_row_rect` /
-    /// `table_row_band`，插件视图用 `pv_targets`。键鼠与应用两屏的行仍然不可点，
-    /// 也就不进这张表 —— 焦点停过去再按 Enter 什么都不会发生，那是另一种假反馈。
+    /// `table_row_band`，插件视图用 `pv_targets`。键鼠那一屏的行不可点，也就不进这张表
+    /// —— 焦点停过去再按 Enter 什么都不会发生，那是另一种假反馈；应用与设备行可点，
+    /// 全部进表（含滚出视口的行，由 kbd_scroll_to 滚进视口）。
     pub(crate) fn kbd_items(&self, w: f32, h: f32) -> Vec<KbdItem> {
         let mut out = Vec::new();
         for (_, r) in nav_period_pills(self.view) {
@@ -362,17 +368,20 @@ impl App {
             })
         };
         match self.view {
-            V_DEVICES => {
+            V_APPS | V_DEVICES => {
                 let card = left_card(w, h);
                 let g = table_geom(card);
+                let view = self.view;
                 let count = self
                     .snap
                     .lock()
-                    .map(|s| left_rows(&s, V_DEVICES, self.rank_tab, self.rank_filter).len())
+                    .map(|s| left_rows(&s, view, self.rank_tab, self.rank_filter).len())
                     .unwrap_or(0);
                 let scroll = self.scroll.min(count.saturating_sub(g.max_rows));
-                for i in scroll..count.min(scroll + g.max_rows) {
-                    let vis = i - scroll;
+                // 全部行都进焦点表（含当前滚出视口的）：只列可见行时 kbd_next 在末个可见行
+                // 绕回本组首行，kbd_scroll_to 永远等不到一个越出视口的焦点，第二屏起的行
+                // 键盘永远够不到。焦点行进入视口由 kbd_scroll_to 负责。
+                for (i, vis) in kbd_list_rows(count, scroll) {
                     page(
                         table_row_band(card, g.list_top + vis as f32 * g.row_h, g.row_h),
                         Some(i),
@@ -414,10 +423,8 @@ impl App {
                     if matches!(item, SItem::Header(_)) {
                         continue;
                     }
-                    if i < scroll || i >= scroll + g.max_rows {
-                        continue;
-                    }
-                    let vis = i - scroll;
+                    // 同设备/应用榜：滚出视口的设置项也要在焦点表里，kbd_scroll_to 才能把它滚进来。
+                    let vis = i as isize - scroll as isize;
                     page(
                         settings_row_rect(&g, w, g.list_top + vis as f32 * g.row_h),
                         Some(i),
@@ -466,15 +473,11 @@ impl App {
             return;
         };
         let max_rows = match self.view {
-            V_DEVICES => table_geom(left_card(w, h)).max_rows,
+            V_DEVICES | V_APPS => table_geom(left_card(w, h)).max_rows,
             V_SETTINGS => settings_geom(w, h).max_rows,
             _ => return,
         };
-        if idx < self.scroll {
-            self.scroll = idx;
-        } else if idx >= self.scroll + max_rows {
-            self.scroll = idx + 1 - max_rows;
-        }
+        self.scroll = scroll_to_show(self.scroll, idx, max_rows);
     }
 
     /// Enter：等于在焦点那一格的中心点一下 —— 命中、滚动与各页自己的处理都走同一条路。

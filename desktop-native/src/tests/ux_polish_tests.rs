@@ -259,6 +259,85 @@ fn keyboard_focus_moves_inside_a_group_or_across_the_whole_page() {
     assert_eq!(kbd_next(&[], None, 1, false), None);
 }
 
+/// 可滚动列表的焦点表必须含全部行，焦点越出视口时滚动位置要跟上 —— 否则上下键
+/// 在末个可见行就绕回首行，第二屏起的行键盘永远够不到。
+#[test]
+fn keyboard_focus_table_covers_every_row_of_a_scrollable_list() {
+    let rows = kbd_list_rows(40, 0);
+    assert_eq!(rows.len(), 40, "第一屏之外的行也必须进焦点表");
+    assert_eq!(rows[0], (0, 0));
+    assert_eq!(rows[39], (39, 39), "第 40 行也要在表里");
+    let rows = kbd_list_rows(40, 20);
+    assert_eq!(rows.len(), 40);
+    assert_eq!(rows[0], (0, -20), "滚出上方后屏上相对位置为负");
+    assert_eq!(rows[19], (19, -1));
+    assert_eq!(rows[20], (20, 0));
+    assert_eq!(rows[39], (39, 19), "滚出下方的行仍在表里");
+
+    // 从第一屏最后一行（下标 13）继续按 ↓：焦点走到 14、15 行，scroll 必须跟着下滚。
+    let max_rows = 14usize;
+    let mut scroll = 0usize;
+    for idx in [13usize, 14, 15] {
+        scroll = scroll_to_show(scroll, idx, max_rows);
+    }
+    assert_eq!(scroll, 2, "下标 15 的行应把视口滚到 2（可见 2..16）");
+    // 已在视口内不动；往上走出视口则滚到该行居顶；往下走出视口做最小滚动。
+    assert_eq!(scroll_to_show(2, 3, max_rows), 2);
+    assert_eq!(scroll_to_show(2, 15, max_rows), 2);
+    assert_eq!(scroll_to_show(2, 16, max_rows), 3);
+    assert_eq!(scroll_to_show(10, 3, max_rows), 3);
+    assert_eq!(scroll_to_show(5, 3, 0), 5, "一屏 0 行时不改 scroll");
+}
+
+/// 接线守卫：设备/应用榜与设置页的焦点表要列全部行（含滚出视口的），
+/// 应用排行行可点开详情也必须进表；kbd_scroll_to 要走纯函数并覆盖应用页。
+#[test]
+fn keyboard_focus_table_lists_all_rows_for_apps_devices_and_settings() {
+    let prod = crate::src_scan_util::prod_src();
+    let at = prod
+        .find("pub(crate) fn kbd_items(")
+        .expect("kbd_items 不见了");
+    let end = at
+        + prod[at..]
+            .find("\n    }\n")
+            .expect("kbd_items 函数体没收尾")
+        + 6;
+    let body = &prod[at..end];
+    assert!(
+        body.contains("V_APPS | V_DEVICES"),
+        "应用排行行可点开详情，也必须进键盘焦点表"
+    );
+    assert!(
+        body.contains("kbd_list_rows(count, scroll)"),
+        "设备/应用列表要把全部行进焦点表"
+    );
+    assert!(
+        !body.contains("scroll..count.min(scroll + g.max_rows)"),
+        "又回到只列可见行的写法"
+    );
+    assert!(
+        !body.contains("if i < scroll || i >= scroll + g.max_rows"),
+        "设置页又只列可见行了"
+    );
+    let at = prod
+        .find("pub(crate) fn kbd_scroll_to(")
+        .expect("kbd_scroll_to 不见了");
+    let end = at
+        + prod[at..]
+            .find("\n    }\n")
+            .expect("kbd_scroll_to 函数体没收尾")
+        + 6;
+    let body = &prod[at..end];
+    assert!(
+        body.contains("scroll_to_show("),
+        "kbd_scroll_to 应走 scroll_to_show"
+    );
+    assert!(
+        body.contains("V_DEVICES | V_APPS"),
+        "应用排行页也要能随键盘滚动"
+    );
+}
+
 /// 键盘与右键复制的接线：光有函数名不算，得真的挂在消息循环上。
 #[test]
 fn keyboard_and_copy_are_wired_to_the_message_loop() {
