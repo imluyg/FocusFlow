@@ -375,8 +375,17 @@ impl App {
     /// 配置键 `hotkey.enabled` 跟着写一份，**启动时也读它**（见 `make_hotkeys` 与
     /// `combo_keys`）⇒ 这一格关掉的，重启之后还是关的；设置页那一行的显示状态取自
     /// "真正注册上的组合"，所以屏上说的与按键实际会发生的是同一件事。
+    /// 点击后的目标也从**这一格此刻显示的**注册结果取反：逐条清空/全部被别的程序
+    /// 占用时显示「关」，此时点它应当是尝试打开并重注册，不能拿陈旧的内部 bool 反向关掉。
     pub(crate) fn toggle_hotkey(&mut self, hwnd: HWND) {
-        self.hotkeys_on = !self.hotkeys_on;
+        let shown_on = hotkeys_registered([
+            &self.hotkey_hk,
+            &self.snip_hk,
+            &self.snip_pin_hk,
+            &self.snip_annotate_hk,
+            &self.clipboard_hk,
+        ]);
+        self.hotkeys_on = !shown_on;
         let mut msg = self.reload_hotkeys();
         msg.push_str(&config_write_note(
             "全局热键总开关",

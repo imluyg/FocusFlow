@@ -598,6 +598,12 @@ fn hide_to_tray(app: &mut App, hwnd: HWND) {
 /// ② 这一格以前只看了唤出与截图两条，**漏了标注那条** —— 只注册上标注键时它显示"关"，
 /// 而那颗键确实在占用全局快捷键。清单与 `COMBO_KEYS` 同一枚，不再手写第二遍。
 fn hotkeys_on_after_boot(registered: [&Option<HotKey>; 5]) -> bool {
+    hotkeys_registered(registered)
+}
+
+/// 五条绑定里此刻有没有一条真的注册着。设置页总开关显示与点击裁决共用这一句，
+/// 避免屏上写「关」而点击却按内部旧 bool 反向关掉（或要连点两次）。
+pub(crate) fn hotkeys_registered(registered: [&Option<HotKey>; 5]) -> bool {
     registered.iter().any(|hk| hk.is_some())
 }
 

@@ -699,11 +699,13 @@ impl App {
                     self.snip_annotate_hk.is_some(),
                     self.clipboard_hk.is_some(),
                 ],
-                hotkey_on: self.hotkey_hk.is_some()
-                    || self.snip_hk.is_some()
-                    || self.snip_pin_hk.is_some()
-                    || self.snip_annotate_hk.is_some()
-                    || self.clipboard_hk.is_some(),
+                hotkey_on: hotkeys_registered([
+                    &self.hotkey_hk,
+                    &self.snip_hk,
+                    &self.snip_pin_hk,
+                    &self.snip_annotate_hk,
+                    &self.clipboard_hk,
+                ]),
                 floating_on: floating::is_visible(),
                 pin_count: PINS.lock().map(|v| v.len()).unwrap_or(0),
                 dark: tokens.dark,

@@ -269,6 +269,35 @@ fn the_row_follows_what_actually_registered() {
     assert!(hotkeys_on_after_boot([&None, &None, &None, &None, &one]));
 }
 
+/// 总开关显示的「开/关」与点击后的目标必须同源：逐条清空（或开机全被占用）后
+/// 实际注册为 0、屏上是「关」，此时点击要按「关→开」去尝试重注册并写 enabled=true，
+/// 不能翻一个陈旧内部 bool 把配置反向写成关闭。
+#[test]
+fn the_master_switch_toggle_follows_the_registered_state_it_displays() {
+    let src = crate::src_scan_util::prod_src_without_ui();
+    let paint_at = src
+        .find("hotkey_on: hotkeys_registered([")
+        .expect("设置页总开关不再由实际注册句柄推导");
+    let _ = paint_at;
+    let at = src
+        .find("pub(crate) fn toggle_hotkey(&mut self, hwnd: HWND)")
+        .expect("toggle_hotkey 不见了");
+    let body = &src[at..at + src[at..].find("\n    }").expect("toggle_hotkey 没收尾")];
+    assert!(
+        body.contains("let shown_on = hotkeys_registered([")
+            && body.contains("self.hotkeys_on = !shown_on;"),
+        "总开关点击仍从内部旧 bool 翻转，而不是从屏上显示的注册结果取反"
+    );
+    assert!(
+        !body.contains("self.hotkeys_on = !self.hotkeys_on;"),
+        "不得再拿陈旧的 hotkeys_on 直接取反"
+    );
+    assert!(
+        body.contains("if self.hotkeys_on { \"true\" } else { \"false\" }"),
+        "写盘的 enabled 要跟点击后的目标一致"
+    );
+}
+
 /// 总开关决定开机挂哪几条：关掉 ⇒ 一条都不占全局键；打开 ⇒ 五条，而且顺序就是
 /// `make_hotkeys` 里落进 toggle / snip / pin / annotate / clipboard 五个字段的顺序
 /// （下标对应，错一位的症状是"按截图键把主窗口唤出来了"）。
