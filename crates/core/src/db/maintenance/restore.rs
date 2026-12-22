@@ -216,13 +216,37 @@ fn target_for_unit(unit: &str) -> Option<PathBuf> {
     }
 }
 
-fn remove_suffix(target: &Path, suffix: &str) -> Result<(), String> {
-    let path = crate::data_location::with_suffix(target, suffix);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{} 清不掉（{e}）", path.display())),
+/// 给将被替换的旧边车挑一个同目录回滚名：带进程号，重名就加序号，绝不覆盖遗留文件。
+fn sidecar_rollback_path(target: &Path, suffix: &str) -> PathBuf {
+    let pid = std::process::id();
+    let mut n = 0u32;
+    loop {
+        let tag = if n == 0 {
+            format!("{suffix}.restore-old-{pid}")
+        } else {
+            format!("{suffix}.restore-old-{pid}-{n}")
+        };
+        let candidate = crate::data_location::with_suffix(target, &tag);
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
     }
+}
+
+/// 把挪开的旧 `-wal/-shm` 放回原位；返回放不回去的清单。
+fn restore_moved_sidecars(moved: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    let mut leftover = Vec::new();
+    for (orig, rollback) in moved.iter().rev() {
+        if let Err(e) = std::fs::rename(rollback, orig) {
+            leftover.push(format!(
+                "{} 没能从 {} 放回（{e}）",
+                orig.display(),
+                rollback.display()
+            ));
+        }
+    }
+    leftover
 }
 
 /// 撤掉已经复制好但还没换上去的临时文件（已换上去的那个 rename 后本来就不在了）。
@@ -259,8 +283,10 @@ fn snapshot_state(snapshot: &Option<String>) -> String {
 
 /// 按时间点整组恢复。
 ///
-/// 顺序：列组 → 整组校验（只读）→ 算目标 → 快照 → 逐份临时文件 + 原子替换 → 清
-/// `-wal/-shm`。任何一步失败都停在那里，错误信息里带"已换了哪几份、快照在哪"。
+/// 顺序：列组 → 整组校验（只读）→ 算目标 → 暂存整组临时文件 → 快照 → 逐份把旧
+/// `-wal/-shm` 挪到回滚位 + 原子替换主库；替换失败要把旧边车放回（旧主库没换时
+/// 删掉它的已提交 WAL 就是丢数据），成功后删除回滚边车。任何一步失败都停在那里，
+/// 错误信息里带"已换了哪几份、快照在哪"。
 pub fn restore_set(stamp: &str) -> std::result::Result<RestoreReport, String> {
     let sets = list_backup_sets()?;
     let set = sets
@@ -327,23 +353,69 @@ pub fn restore_set(stamp: &str) -> std::result::Result<RestoreReport, String> {
 
     let mut restored: Vec<String> = Vec::new();
     for (name, tmp, target) in &staged {
-        // 旧库的 -wal/-shm 必须先清且清成功：留着的话新库一打开会把旧 WAL 套上去；
-        // 清不掉就绝不能换主库，否则旧 WAL 留在新库旁边反而会把两代数据拼在一起。
+        // 旧库的 -wal/-shm 必须离开原位：留着的话新库一打开会把旧 WAL 套上去。
+        // 但不能直接删：替换失败时旧主库还在，它未合并的 WAL 里是最新已提交数据。
+        // 先原子改名到回滚位，替换成功再删，失败则放回。非普通文件/挪不开就拒换。
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut sidecar_error: Option<String> = None;
         for suffix in ["-wal", "-shm"] {
-            if let Err(e) = remove_suffix(target, suffix) {
-                cleanup_staged(&staged);
-                return Err(format!(
-                    "{name} 的旧 {suffix} 没清掉（{e}）；这一份没有换，已换了 {restored:?}；{}",
-                    snapshot_state(&snapshot)
-                ));
+            let orig = crate::data_location::with_suffix(target, suffix);
+            match std::fs::symlink_metadata(&orig) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    sidecar_error = Some(format!("{} 查不到状态（{e}）", orig.display()));
+                    break;
+                }
+                Ok(meta) if !meta.file_type().is_file() => {
+                    sidecar_error = Some(format!("旧 {} 不是普通文件", orig.display()));
+                    break;
+                }
+                Ok(_) => {
+                    let rollback = sidecar_rollback_path(target, suffix);
+                    if let Err(e) = std::fs::rename(&orig, &rollback) {
+                        sidecar_error = Some(format!("{} 挪不开（{e}）", orig.display()));
+                        break;
+                    }
+                    moved.push((orig, rollback));
+                }
             }
         }
-        if let Err(e) = replace_file(tmp, target) {
+        if let Some(why) = sidecar_error {
+            let leftover = restore_moved_sidecars(&moved);
             cleanup_staged(&staged);
-            return Err(format!(
+            let mut msg = format!(
+                "{name} 的旧 -wal/-shm 没清掉（{why}）；这一份没有换，已换了 {restored:?}；{}",
+                snapshot_state(&snapshot)
+            );
+            if !leftover.is_empty() {
+                msg.push_str(&format!("；旧边车回滚失败：{}", leftover.join("；")));
+            }
+            return Err(msg);
+        }
+        if let Err(e) = replace_file(tmp, target) {
+            let leftover = restore_moved_sidecars(&moved);
+            cleanup_staged(&staged);
+            let mut msg = format!(
                 "{name} 没换成（{e}）；已换了 {restored:?}；{}",
                 snapshot_state(&snapshot)
-            ));
+            );
+            if leftover.is_empty() {
+                msg.push_str("；当前这一份的旧 -wal/-shm 已放回");
+            } else {
+                msg.push_str(&format!("；旧 -wal/-shm 回滚失败：{}", leftover.join("；")));
+            }
+            return Err(msg);
+        }
+        // 新主库已经稳定替换，旧边车不再属于任何当前库；个别删不掉只留一条告警，
+        // 不回滚已经成功的恢复，也不让它们冒充主库/WAL 后缀。
+        for (_, rollback) in moved {
+            if let Err(e) = std::fs::remove_file(&rollback) {
+                tracing::warn!(
+                    "恢复 {} 成功，但旧边车备份 {} 没删掉（不影响恢复，可手动清理）：{e}",
+                    target.display(),
+                    rollback.display()
+                );
+            }
         }
         restored.push(name.clone());
     }

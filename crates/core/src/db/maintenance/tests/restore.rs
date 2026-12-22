@@ -178,6 +178,54 @@ fn a_wal_cleanup_failure_refuses_to_replace_the_target() {
     assert_eq!(read_count(&path, 2), 999, "-wal 清不掉时当前库必须原样保留");
 }
 
+/// 替换主库失败时，旧 `-wal/-shm` 必须放回原位：旧主库还在，删掉它的已提交 WAL
+/// 会直接丢最新数据，和报错里「这一份没有换」的承诺相反。
+#[test]
+fn a_failed_replace_puts_the_current_wal_and_shm_back() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_replace_fail_keeps_wal");
+    let year = 2026;
+    let path = seed_year(year, 1, 111);
+    backup_database(5);
+    let stamp = newest_stamp();
+
+    // 把目标年度库路径占成目录：边车挪开之后，ReplaceFileW/rename 必然失败。
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(&path).unwrap();
+    let wal = crate::data_location::with_suffix(&path, "-wal");
+    let shm = crate::data_location::with_suffix(&path, "-shm");
+    std::fs::write(&wal, b"current-wal").unwrap();
+    std::fs::write(&shm, b"current-shm").unwrap();
+
+    let err = restore_set(&stamp).expect_err("目标路径被目录占住时替换必失败");
+    assert!(err.contains("没换成"), "{err}");
+    assert!(
+        err.contains("当前这一份的旧 -wal/-shm 已放回"),
+        "失败文案要说清旧边车已放回: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&wal).unwrap(),
+        b"current-wal",
+        "替换失败后旧 -wal 必须还在原位（里面有当前库最新已提交数据）"
+    );
+    assert_eq!(
+        std::fs::read(&shm).unwrap(),
+        b"current-shm",
+        "替换失败后旧 -shm 必须还在原位"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(paths::data_dir())
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.contains("restore-old") || n.contains(".restoring-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "失败后不许留下回滚边车或暂存临时文件：{leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&path);
+}
+
 #[test]
 fn a_corrupt_backup_rejects_the_whole_group_and_touches_nothing() {
     let _lock = crate::paths::test_app_dir_lock();
