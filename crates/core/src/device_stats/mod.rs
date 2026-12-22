@@ -232,6 +232,9 @@ pub(crate) mod classify {
 pub(crate) enum ThreadReport {
     Ready,
     Failed(String),
+    /// 这一平台没有设备统计（非 Windows 没有 Raw Input 侧信道）。
+    #[cfg_attr(windows, allow(dead_code))]
+    Unsupported,
 }
 
 /// 启动那头等握手时看到的三种结局。"没等到"与"等到了坏消息"分开，
@@ -241,6 +244,7 @@ pub(crate) enum StartupSignal {
     Confirmed,
     Refused(String),
     Unanswered,
+    Unsupported,
 }
 
 /// 握手 → 启动自检那一条。**纯函数**：`startup.rs` 模块头告诫过别把结论放进进程级
@@ -256,6 +260,10 @@ fn startup_check(step: &str, signal: StartupSignal) -> crate::startup::CheckResu
         StartupSignal::Unanswered => {
             crate::startup::CheckResult::fail(step, "没等到设备统计线程的回报（超时或线程已退出）")
         }
+        // 非 Windows 没有 Raw Input：这是「这一平台不适用」，不是线程失败。
+        StartupSignal::Unsupported => {
+            crate::startup::CheckResult::ok(step, "非 Windows 平台不支持设备统计（无操作）")
+        }
     }
 }
 
@@ -267,6 +275,7 @@ fn wait_for_report(
     match rx.recv_timeout(wait) {
         Ok(ThreadReport::Ready) => StartupSignal::Confirmed,
         Ok(ThreadReport::Failed(why)) => StartupSignal::Refused(why),
+        Ok(ThreadReport::Unsupported) => StartupSignal::Unsupported,
         Err(_) => StartupSignal::Unanswered,
     }
 }
@@ -293,8 +302,11 @@ pub fn start_device_stats(writer: Arc<DbWriter>, paused: PauseFlag) -> crate::st
             win::run(writer, paused, tx);
             #[cfg(not(windows))]
             {
-                let _ = (writer, paused, tx);
+                let _ = (writer, paused);
                 tracing::info!("非 Windows 平台不支持设备统计");
+                // 回报 Unsupported 而不是丢掉 tx：丢掉发送端会让等待方收到断开，
+                // 被判成 Unanswered（失败）—— 每次启动自检都误报一条「设备统计线程」失败。
+                let _ = tx.send(ThreadReport::Unsupported);
             }
         }) {
         Ok(_handle) => {

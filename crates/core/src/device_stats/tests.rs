@@ -522,3 +522,47 @@ fn a_reappearing_device_is_announced_once_per_process() {
     );
     assert_eq!(seen.len(), 2, "账本按设备键记，不是按登记次数涨");
 }
+
+/// 非 Windows 没有 Raw Input：启动自检必须报「平台不支持（无操作）」而不是失败。
+///
+/// 旧代码的非 Windows 线程分支只丢弃 tx 就退出，等待方收到断开被归为 Unanswered
+/// → 每次启动自检固定多一条「设备统计线程」失败，与「非 Windows 无操作」相矛盾。
+#[test]
+fn a_platform_without_device_stats_reports_not_applicable_not_failure() {
+    let not_applicable = startup_check("设备统计线程", StartupSignal::Unsupported);
+    assert!(
+        not_applicable.ok,
+        "非 Windows 没有设备统计不是失败: {not_applicable:?}"
+    );
+    assert!(
+        not_applicable.detail.contains("非 Windows"),
+        "要把原因说清: {not_applicable:?}"
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(ThreadReport::Unsupported).unwrap();
+    assert_eq!(
+        wait_for_report(&rx, std::time::Duration::from_millis(500)),
+        StartupSignal::Unsupported,
+        "线程回报 Unsupported 要原样送到判决那一档，不能被当成 Unanswered"
+    );
+}
+
+/// 接线守卫：非 Windows 分支必须回报 Unsupported，不能只丢下 tx 让自检误报失败。
+#[test]
+fn the_non_windows_branch_reports_unsupported_instead_of_dropping_the_sender() {
+    let src = include_str!("mod.rs").replace("\r\n", "\n");
+    let at = src
+        .find("pub fn start_device_stats(")
+        .expect("start_device_stats 不见了");
+    let end = at + src[at..].find("\n}\n").expect("函数体没收尾");
+    let body = &src[at..end];
+    let branch_at = body
+        .find("#[cfg(not(windows))]")
+        .expect("非 Windows 分支不见了");
+    let branch = &body[branch_at..];
+    assert!(
+        branch.contains("tx.send(ThreadReport::Unsupported)"),
+        "非 Windows 分支必须回报 Unsupported，而不是丢掉 tx 让启动自检误报失败"
+    );
+}
