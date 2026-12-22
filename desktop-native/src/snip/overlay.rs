@@ -566,6 +566,9 @@ pub(super) unsafe fn finish_selection(hwnd: HWND, annotate: bool) {
         commit_and_close(hwnd, false);
         return;
     }
+    // 重入标注（重新框选/点别的窗口）时选区已经变了：先收掉旧文字框，
+    // 否则空框会残留，或之后输入按旧的 text_at 写进新选区的错位坐标。
+    discard_text_edit_before_reselect();
     if let Ok(mut s) = SNIP.lock() {
         s.drag = None;
         s.pen_pts.clear();
@@ -834,6 +837,25 @@ pub(super) unsafe fn finish_text_edit(h: HWND, at: (i32, i32), keep: bool) {
     }
 }
 
+/// 选区要被新框选替换时，旧文字输入框属于旧选区：无论有没有字都不能留到新选区里
+/// （空框残留会继续停在旧坐标；之后输入的字会按旧的 `text_at` 落到新选区外）。
+/// 旧标注本来就会被新选区整批清掉，所以这里不保留旧框里的字。
+pub(super) unsafe fn discard_text_edit_before_reselect() {
+    unsafe {
+        let old = SNIP.lock().map(|s| s.text_edit).unwrap_or(0);
+        if old == 0 {
+            return;
+        }
+        finish_text_edit(HWND(old as *mut core::ffi::c_void), (0, 0), false);
+        if let Ok(mut s) = SNIP.lock() {
+            if s.text_edit == old {
+                s.text_edit = 0;
+                s.text_at = (0, 0);
+            }
+        }
+    }
+}
+
 pub(super) fn text_edit_box(
     sel: (i32, i32, i32, i32),
     click: (i32, i32),
@@ -872,6 +894,14 @@ pub(super) unsafe fn open_text_edit(overlay: HWND, x: i32, y: i32) {
             // 上一个框还挂着：先把它打好的字落下来再收（旧版靠 blur 提交，直接 DestroyWindow
             // 会把已经打进去的那行字吃掉——点在画布上本来是"换个地方再写一条"的意思）
             finish_text_edit(HWND(old.0 as *mut core::ffi::c_void), old.1, true);
+            // 旧框已经销毁；即使下面 CreateWindowEx 失败，也不能让 text_edit 继续指着
+            // 一个不存在的句柄。
+            if let Ok(mut s) = SNIP.lock() {
+                if s.text_edit == old.0 {
+                    s.text_edit = 0;
+                    s.text_at = (0, 0);
+                }
+            }
         }
         let (sel, requested_font) = SNIP
             .lock()

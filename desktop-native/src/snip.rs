@@ -3819,6 +3819,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 两个清理边界：①写 PNG 中途失败不能把 create_new 占出的半截文件留在截图目录；
+    /// ②重选/重入标注必须先收掉旧文字框并清 text_edit，空框不能停到新选区里，
+    /// 之后输入也不能沿用旧 text_at 写到新选区外；换框失败也不能留悬空句柄。
+    #[test]
+    fn snip_failed_writes_and_reselection_leave_no_stale_artifacts() {
+        let commit = include_str!("snip/commit.rs");
+        let branch = &commit[commit.find("Ok(mut f) =>").expect("写 PNG 分支不见了")..];
+        let branch = &branch[..branch.find("Err(e) if e.kind()").unwrap_or(branch.len())];
+        assert!(
+            branch.contains("if let Err(e) = f.write_all(png)")
+                && branch.contains("drop(f);")
+                && branch.contains("std::fs::remove_file(&path)"),
+            "写盘失败必须先关文件再移除刚占出的目标，不能留半截 snip_*.png"
+        );
+
+        let overlay = include_str!("snip/overlay.rs");
+        let finish = &overlay[overlay
+            .find("pub(super) unsafe fn finish_selection")
+            .expect("finish_selection 不见了")..];
+        let to_clear = finish
+            .find("s.marks.clear();")
+            .expect("进入标注后应清旧 marks");
+        let discard_before = finish[..to_clear]
+            .find("discard_text_edit_before_reselect();")
+            .expect("重入标注前没有收掉旧文字框");
+        let annotate_guard = finish[..to_clear]
+            .rfind("if !annotate {")
+            .expect("quick 分支不见了");
+        assert!(
+            discard_before > annotate_guard,
+            "只有真正进入标注并更换选区时才收旧框，quick/pin 不受影响"
+        );
+        let helper = &overlay[overlay
+            .find("pub(super) unsafe fn discard_text_edit_before_reselect")
+            .expect("旧框丢弃 helper 不见了")..];
+        let helper = &helper[..helper
+            .find("pub(super) fn text_edit_box")
+            .expect("helper 没收尾")];
+        assert!(
+            helper.contains("finish_text_edit(HWND(old as *mut core::ffi::c_void), (0, 0), false)")
+                && helper.contains("s.text_edit = 0;"),
+            "重选必须销毁旧框（不保留旧区文字）并清掉 text_edit"
+        );
+        let open = &overlay[overlay
+            .find("pub(super) unsafe fn open_text_edit")
+            .expect("open_text_edit 不见了")..];
+        let open_to_create = open
+            .find("let created = CreateWindowExW")
+            .expect("CreateWindowExW 不见了");
+        assert!(
+            open[..open_to_create].contains("s.text_edit = 0;"),
+            "旧框销毁后、建新框前必须先清旧句柄，建框失败也不能留悬空 EDIT"
+        );
+    }
+
     /// 拖一笔成什么形状；空串 = 这一笔不落。选区固定成 200x200 在 (100,100)。
     fn dragged(tool: u8, a: (i32, i32), b: (i32, i32), pts: &[(i32, i32)]) -> String {
         let sel = (100, 100, 300, 300);

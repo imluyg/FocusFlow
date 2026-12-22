@@ -101,7 +101,13 @@ pub(super) fn write_png_listing(
         {
             Ok(mut f) => {
                 use std::io::Write;
-                f.write_all(png).map_err(|e| format!("写盘失败：{e}"))?;
+                if let Err(e) = f.write_all(png) {
+                    // create_new 已经把目标名占出来了；只写了一半/写失败时不能把
+                    // 半截或 0 字节的 snip_*.png 留在截图目录里冒充一张正常截图。
+                    drop(f);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("写盘失败：{e}"));
+                }
                 return Ok(path);
             }
             // 清单说没有、盘上却已经有一个 ⇒ 清单不可信（读失败，或刚被别的进程写过）
