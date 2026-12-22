@@ -99,6 +99,85 @@ fn restoring_a_set_brings_the_year_database_back() {
     }
 }
 
+/// 源复制失败必须发生在任何破坏性动作之前：当前库的 -wal/-shm 不能被先删掉。
+#[test]
+fn a_failed_source_copy_leaves_the_current_wal_and_shm_untouched() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_copy_fail_keeps_wal");
+    let year = 2026;
+    let path = seed_year(year, 1, 111);
+    backup_database(5);
+    let stamp = newest_stamp();
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 999 WHERE date_key = 1", [])
+            .unwrap();
+    }
+    let set = list_backup_sets()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.stamp == stamp)
+        .unwrap();
+    let name = set
+        .dbs
+        .iter()
+        .find(|d| d.unit == year.to_string())
+        .unwrap()
+        .name
+        .clone();
+    let wal = crate::data_location::with_suffix(&path, "-wal");
+    let shm = crate::data_location::with_suffix(&path, "-shm");
+    std::fs::write(&wal, b"current-wal").unwrap();
+    std::fs::write(&shm, b"current-shm").unwrap();
+    let tmp = path
+        .parent()
+        .unwrap()
+        .join(format!(".{name}.restoring-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let err = restore_set(&stamp).expect_err("临时文件位置被目录占住时复制必失败");
+    assert!(err.contains("当前库一份未动"), "{err}");
+    assert_eq!(
+        std::fs::read(&wal).unwrap(),
+        b"current-wal",
+        "复制失败前就把当前库的 -wal 删了"
+    );
+    assert_eq!(
+        std::fs::read(&shm).unwrap(),
+        b"current-shm",
+        "复制失败前就把当前库的 -shm 删了"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 旧 -wal 清不掉时绝不能继续换主库：那会把上一代的 WAL 留在新库旁边。
+#[test]
+fn a_wal_cleanup_failure_refuses_to_replace_the_target() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_wal_cleanup_fail");
+    let year = 2026;
+    let path = seed_year(year, 2, 111);
+    backup_database(5);
+    let stamp = newest_stamp();
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 999 WHERE date_key = 2", [])
+            .unwrap();
+    }
+    let wal = crate::data_location::with_suffix(&path, "-wal");
+    std::fs::create_dir_all(&wal).unwrap();
+
+    let err = restore_set(&stamp).expect_err("旧 -wal 清不掉时整份不能换");
+    assert!(
+        err.contains("-wal") && err.contains("没清掉"),
+        "要说清是哪一份库的 -wal 清不掉: {err}"
+    );
+    assert!(wal.is_dir(), "夹具目录不该被动过");
+    // 拿开占位的夹具目录再读：当前库必须还是恢复前的 999，而不是备份里的 111。
+    std::fs::remove_dir_all(&wal).unwrap();
+    assert_eq!(read_count(&path, 2), 999, "-wal 清不掉时当前库必须原样保留");
+}
+
 #[test]
 fn a_corrupt_backup_rejects_the_whole_group_and_touches_nothing() {
     let _lock = crate::paths::test_app_dir_lock();

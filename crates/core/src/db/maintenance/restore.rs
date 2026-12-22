@@ -216,12 +216,19 @@ fn target_for_unit(unit: &str) -> Option<PathBuf> {
     }
 }
 
-fn remove_suffix(target: &Path, suffix: &str) {
+fn remove_suffix(target: &Path, suffix: &str) -> Result<(), String> {
     let path = crate::data_location::with_suffix(target, suffix);
     match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => tracing::warn!("{} 清不掉（{e}）", path.display()),
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{} 清不掉（{e}）", path.display())),
+    }
+}
+
+/// 撤掉已经复制好但还没换上去的临时文件（已换上去的那个 rename 后本来就不在了）。
+fn cleanup_staged(staged: &[(String, PathBuf, PathBuf)]) {
+    for (_, tmp, _) in staged {
+        let _ = std::fs::remove_file(tmp);
     }
 }
 
@@ -292,19 +299,11 @@ pub fn restore_set(stamp: &str) -> std::result::Result<RestoreReport, String> {
         planned.push((db.name.clone(), db.path.clone(), target));
     }
 
-    // 3) 恢复前快照。破坏性操作没有退路不可接受；兜不住时把话说回来。
-    let snapshot = snapshot_before_destructive("restore");
-    tracing::info!(
-        "从备份 {stamp} 恢复：{} 份库；{}",
-        planned.len(),
-        snapshot_state(&snapshot)
-    );
-
-    let mut restored: Vec<String> = Vec::new();
+    // 3) 先把整组源复制到各自目标目录的临时文件。这一相位只新建临时文件，不动现有库、
+    //    也不动它们的 -wal/-shm；放在拍快照之前还顺手兜住「快照轮转把正要恢复的旧备份组
+    //    删掉」——快照开始时我们手里已经有一份完整源，后续只从临时文件换库。
+    let mut staged: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     for (name, src, target) in planned {
-        // 旧库的 -wal/-shm 必须先清：留着的话新库一打开会把旧 WAL 套上去。
-        remove_suffix(&target, "-wal");
-        remove_suffix(&target, "-shm");
         let dir = target
             .parent()
             .map(Path::to_path_buf)
@@ -312,22 +311,41 @@ pub fn restore_set(stamp: &str) -> std::result::Result<RestoreReport, String> {
         let tmp = dir.join(format!(".{name}.restoring-{}", std::process::id()));
         if let Err(e) = std::fs::copy(&src, &tmp) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "{name} 拷到临时文件失败（{e}）；已换了 {restored:?}；{}",
-                snapshot_state(&snapshot)
-            ));
+            cleanup_staged(&staged);
+            return Err(format!("{name} 拷到临时文件失败（{e}）；当前库一份未动"));
         }
-        if let Err(e) = replace_file(&tmp, &target) {
-            let _ = std::fs::remove_file(&tmp);
+        staged.push((name, tmp, target));
+    }
+
+    // 4) 恢复前快照。破坏性操作没有退路不可接受；兜不住时把话说回来。
+    let snapshot = snapshot_before_destructive("restore");
+    tracing::info!(
+        "从备份 {stamp} 恢复：{} 份库；{}",
+        staged.len(),
+        snapshot_state(&snapshot)
+    );
+
+    let mut restored: Vec<String> = Vec::new();
+    for (name, tmp, target) in &staged {
+        // 旧库的 -wal/-shm 必须先清且清成功：留着的话新库一打开会把旧 WAL 套上去；
+        // 清不掉就绝不能换主库，否则旧 WAL 留在新库旁边反而会把两代数据拼在一起。
+        for suffix in ["-wal", "-shm"] {
+            if let Err(e) = remove_suffix(target, suffix) {
+                cleanup_staged(&staged);
+                return Err(format!(
+                    "{name} 的旧 {suffix} 没清掉（{e}）；这一份没有换，已换了 {restored:?}；{}",
+                    snapshot_state(&snapshot)
+                ));
+            }
+        }
+        if let Err(e) = replace_file(tmp, target) {
+            cleanup_staged(&staged);
             return Err(format!(
                 "{name} 没换成（{e}）；已换了 {restored:?}；{}",
                 snapshot_state(&snapshot)
             ));
         }
-        // 替换之后再把这两个后缀清一遍（临时文件不会产出它们，但别留旧残留）。
-        remove_suffix(&target, "-wal");
-        remove_suffix(&target, "-shm");
-        restored.push(name);
+        restored.push(name.clone());
     }
 
     Ok(RestoreReport {
