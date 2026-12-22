@@ -286,13 +286,46 @@ fn a_failed_stopped_session_is_retried_on_the_next_stop() {
     assert!(matches!(t.stop(), Stopped::SaveFailed { .. }));
     assert_eq!(t.state.lock().unwrap().pending_sessions.len(), 1);
 
+    // 库还打不开时再按一次停止：仍然失败，但要如实交出「重试仍失败」，不能假装没有这回事。
+    let retry_failed = t.stop();
+    assert_eq!(
+        retry_failed,
+        Stopped::Retried {
+            saved: 0,
+            saved_work: 0,
+            saved_seconds: 0,
+            failed: 1
+        },
+        "空闲停止重试仍失败时要交出失败计数"
+    );
+    assert_eq!(t.state.lock().unwrap().pending_sessions.len(), 1);
+    assert_eq!(
+        crate::panels::pomodoro::stop_hint(false, &retry_failed),
+        "已停止：此前没落库的 1 段这次仍然没能写进库（库被占用或打不开），没有算作完成"
+    );
+
     crate::db::connection::clear_aux_cache();
     std::fs::remove_dir_all(db_path()).unwrap();
     init_db().unwrap();
-    assert_eq!(t.stop(), Stopped::Nothing, "空闲停止也要重试旧会话");
+    let recovered = t.stop();
+    assert_eq!(
+        recovered,
+        Stopped::Retried {
+            saved: 1,
+            saved_work: 1,
+            saved_seconds: 5,
+            failed: 0
+        },
+        "空闲停止也要重试旧会话，并把补存了几段交出去"
+    );
     assert_eq!(today_summary().0, 1, "恢复后此前那段必须恰好落库一次");
     assert_eq!(t.last_save_error(), "");
     assert!(t.state.lock().unwrap().pending_sessions.is_empty());
+    let hint = crate::panels::pomodoro::stop_hint(false, &recovered);
+    assert!(
+        hint.contains("补存进库") && hint.contains("计入「今日完成」"),
+        "补存成功后不能再说「没有落库」: {hint}"
+    );
 
     assert_eq!(t.stop(), Stopped::Nothing);
     assert_eq!(today_summary().0, 1, "重试队列清空后不能重复落库");

@@ -455,6 +455,63 @@ fn the_stop_hint_has_five_distinct_endings() {
     );
 }
 
+/// 空闲停止顺手补存了此前失败的会话：提示必须说「补存进库」而不是「没有落库」，
+/// 并分清工作段计入今日完成、休息段只进历史、以及仍有几段失败。
+#[test]
+fn the_stop_hint_reports_retried_sessions_truthfully() {
+    let only_work = Stopped::Retried {
+        saved: 1,
+        saved_work: 1,
+        saved_seconds: 5,
+        failed: 0,
+    };
+    assert_eq!(
+        stop_hint(false, &only_work),
+        "已停止：此前没落库的 1 段已补存进库（共 00:05）：工作段按完成计入「今日完成」"
+    );
+    assert_eq!(
+        stop_hint(true, &only_work),
+        "已停止：此前没落库的 1 段已补存进库（共 00:05）：工作段按完成计入「今日完成」",
+        "即使当前这一段一秒没计到，也要把补存成功说出来"
+    );
+    assert_eq!(
+        stop_hint(
+            false,
+            &Stopped::Retried {
+                saved: 1,
+                saved_work: 0,
+                saved_seconds: 300,
+                failed: 0,
+            }
+        ),
+        "已停止：此前没落库的 1 段已补存进库（共 05:00）：都是休息段，只进历史，「今日完成」只数工作阶段"
+    );
+    assert_eq!(
+        stop_hint(
+            false,
+            &Stopped::Retried {
+                saved: 2,
+                saved_work: 1,
+                saved_seconds: 305,
+                failed: 1,
+            }
+        ),
+        "已停止：此前没落库的 2 段已补存进库（共 05:05）：工作段计入「今日完成」，休息段只进历史；另有 1 段仍没写进库"
+    );
+    assert_eq!(
+        stop_hint(
+            false,
+            &Stopped::Retried {
+                saved: 0,
+                saved_work: 0,
+                saved_seconds: 0,
+                failed: 2,
+            }
+        ),
+        "已停止：此前没落库的 2 段这次仍然没能写进库（库被占用或打不开），没有算作完成"
+    );
+}
+
 #[test]
 fn the_skip_hint_never_invents_a_voided_segment() {
     assert_eq!(skip_hint(false, 0), "没有在计时的番茄钟：没有可作废的段落");

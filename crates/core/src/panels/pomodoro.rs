@@ -277,13 +277,41 @@ pub(crate) fn toggle_pause_hint(state_code: i64, now_paused: bool) -> String {
     }
 }
 
-/// 「停止」把结局交回面板：没在计时、一秒都没计到、写库没成、工作段落库、休息段落库，
-/// 五种情况的下一步各不相同，不许合成一句「已停止」。
+/// 「停止」把结局交回面板：没在计时、一秒都没计到、写库没成、工作段/休息段落库，
+/// 以及空闲停止时顺手补存此前失败的会话。每种情况的说法各不相同，不许合成一句「已停止」。
 pub(crate) fn stop_hint(was_running: bool, stopped: &Stopped) -> String {
-    if !was_running {
+    if !was_running && !matches!(stopped, Stopped::Retried { .. }) {
         return "没有在计时的番茄钟：什么都没有结束，也没有落库".to_string();
     }
     match stopped {
+        Stopped::Retried {
+            saved,
+            saved_work,
+            saved_seconds,
+            failed,
+        } => {
+            if *saved == 0 {
+                return format!(
+                    "已停止：此前没落库的 {failed} 段这次仍然没能写进库（库被占用或打不开），没有算作完成"
+                );
+            }
+            let saved_break = saved.saturating_sub(*saved_work);
+            let mut out = format!(
+                "已停止：此前没落库的 {saved} 段已补存进库（共 {}）",
+                fmt_seconds(*saved_seconds)
+            );
+            if *saved_work > 0 && saved_break > 0 {
+                out.push_str("：工作段计入「今日完成」，休息段只进历史");
+            } else if *saved_work > 0 {
+                out.push_str("：工作段按完成计入「今日完成」");
+            } else {
+                out.push_str("：都是休息段，只进历史，「今日完成」只数工作阶段");
+            }
+            if *failed > 0 {
+                out.push_str(&format!("；另有 {failed} 段仍没写进库"));
+            }
+            out
+        }
         Stopped::Nothing => {
             "已停止：这一段一秒都没计到，没有落库，也不计入「今日完成」".to_string()
         }

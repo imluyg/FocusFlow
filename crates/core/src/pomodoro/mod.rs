@@ -77,6 +77,14 @@ pub enum Stopped {
     Recorded { rtype: String, seconds: i64 },
     /// 有这一段但写库没成（库被占用 / 打不开）：没落库，也不算完成
     SaveFailed { rtype: String, seconds: i64 },
+    /// 当前没有可落库的段，但这次停止顺手重试了此前写库失败的会话：
+    /// `saved` 段补存进库（其中 `saved_work` 段算今日完成），`failed` 段仍没写进库。
+    Retried {
+        saved: usize,
+        saved_work: usize,
+        saved_seconds: i64,
+        failed: usize,
+    },
 }
 
 /// 保存一条会话记录。
@@ -601,8 +609,19 @@ impl PomodoroTimer {
         };
         match pending {
             None => {
-                if retry_pending_sessions(&self.state) {
-                    tracing::info!("番茄钟停止时重试了此前落库失败的会话");
+                let retried = retry_pending_sessions(&self.state);
+                if retried.saved > 0 || retried.failed > 0 {
+                    tracing::info!(
+                        "番茄钟停止时重试了此前落库失败的会话：补存 {} 段，仍失败 {} 段",
+                        retried.saved,
+                        retried.failed
+                    );
+                    return Stopped::Retried {
+                        saved: retried.saved,
+                        saved_work: retried.saved_work,
+                        saved_seconds: retried.saved_seconds,
+                        failed: retried.failed,
+                    };
                 }
                 tracing::info!("番茄钟已停止（这一段没有可落库的内容）");
                 Stopped::Nothing
@@ -727,7 +746,17 @@ fn take_current(s: &mut TimerState) -> Option<Session> {
 /// 原来 `take_current` 在锁内就先 `work_finished += 1`，写库失败只留一句
 /// `tracing::error!`：内存里的计数与库里的行数从此永久分叉 —— 卡片上"今日完成 4 个"
 /// 而库里只有 3 行，重启后按库行数读数就无声缩水。改成两边同轨：库里有这一行才算数。
-fn persist_batch(state: &Mutex<TimerState>, current: Option<&Session>) -> Option<bool> {
+/// 一批落库尝试的结果：当前段是否落成 + 整批里补存/仍失败的计数（停止重试要说真话）。
+#[derive(Debug, Clone, Copy, Default)]
+struct BatchOutcome {
+    current_saved: bool,
+    saved: usize,
+    saved_work: usize,
+    saved_seconds: i64,
+    failed: usize,
+}
+
+fn persist_batch(state: &Mutex<TimerState>, current: Option<&Session>) -> Option<BatchOutcome> {
     let mut batch = {
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut s.pending_sessions)
@@ -739,8 +768,12 @@ fn persist_batch(state: &Mutex<TimerState>, current: Option<&Session>) -> Option
         return None;
     }
     let current_index = current.map(|_| batch.len() - 1);
-    let mut failed = Vec::new();
+    let mut failed_sessions = Vec::new();
     let mut current_saved = false;
+    let mut saved = 0usize;
+    let mut saved_work = 0usize;
+    let mut saved_seconds = 0i64;
+    let mut failed = 0usize;
     let mut work_saved = 0i64;
     let mut last_error = None;
     for (index, session) in batch.into_iter().enumerate() {
@@ -749,20 +782,24 @@ fn persist_batch(state: &Mutex<TimerState>, current: Option<&Session>) -> Option
                 if Some(index) == current_index {
                     current_saved = true;
                 }
+                saved += 1;
+                saved_seconds = saved_seconds.saturating_add(session.actual_seconds);
                 if session.rtype == STATE_WORK && session.actual_seconds >= 1 {
                     work_saved += 1;
+                    saved_work += 1;
                 }
             }
             Err(e) => {
                 tracing::error!("保存番茄钟记录失败: {e}（保留到下次重试）");
                 last_error = Some(e.to_string());
-                failed.push(session);
+                failed += 1;
+                failed_sessions.push(session);
             }
         }
     }
     let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
     s.work_finished = s.work_finished.saturating_add(work_saved);
-    s.pending_sessions.extend(failed);
+    s.pending_sessions.extend(failed_sessions);
     if s.pending_sessions.is_empty() {
         s.save_error = None;
     } else {
@@ -772,28 +809,46 @@ fn persist_batch(state: &Mutex<TimerState>, current: Option<&Session>) -> Option
             .unwrap_or_else(|| "番茄钟会话仍待重试".to_string());
         s.save_error = Some(last_error.unwrap_or(fallback));
     }
-    Some(current_saved)
+    Some(BatchOutcome {
+        current_saved,
+        saved,
+        saved_work,
+        saved_seconds,
+        failed,
+    })
 }
 
 fn persist_session(state: &Mutex<TimerState>, session: &Session) -> bool {
-    persist_batch(state, Some(session)).unwrap_or(false)
+    persist_batch(state, Some(session)).is_some_and(|o| o.current_saved)
 }
 
-fn retry_pending_sessions(state: &Mutex<TimerState>) -> bool {
+/// 重试此前落库失败的会话；返回本次尝试的计数（没有待重试时全为 0）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RetryOutcome {
+    saved: usize,
+    saved_work: usize,
+    saved_seconds: i64,
+    failed: usize,
+}
+
+fn retry_pending_sessions(state: &Mutex<TimerState>) -> RetryOutcome {
     let had_pending = !state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pending_sessions
         .is_empty();
     if !had_pending {
-        return false;
+        return RetryOutcome::default();
     }
-    persist_batch(state, None);
-    state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_sessions
-        .is_empty()
+    match persist_batch(state, None) {
+        Some(o) => RetryOutcome {
+            saved: o.saved,
+            saved_work: o.saved_work,
+            saved_seconds: o.saved_seconds,
+            failed: o.failed,
+        },
+        None => RetryOutcome::default(),
+    }
 }
 
 /// 一次 tick 之间过了多少**墙钟秒**。
