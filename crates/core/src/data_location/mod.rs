@@ -183,6 +183,9 @@ pub fn copy_data_tree(src_root: &Path, dst_root: &Path) -> CopySummary {
             ));
             continue;
         }
+        // 目标里源没有的旧文件（旧年度库/别名/偏好/备份或孤立 -wal/-shm）不能留在
+        // 活动目录里与这次搬来的数据混在一起；先逐个改名留档，再复制源。
+        archive_foreign_target_files(&src, &dst, &mut summary);
         let mut stack = vec![(src.clone(), dst.clone())];
         while let Some((s, d)) = stack.pop() {
             let entries = match std::fs::read_dir(&s) {
@@ -359,6 +362,75 @@ fn copy_file(from: &Path, to: &Path, summary: &mut CopySummary) -> anyhow::Resul
     summary.copied += 1;
     summary.bytes += len;
     Ok(())
+}
+
+/// 把目标子树里「源树没有对应普通文件」的旧文件改名到 `.pre-switch-*` 留档。
+///
+/// 迁移成功后会删源，目标里若还留着旧安装独有的年度库、配置、备份或 orphan
+/// `-wal/-shm`，它们就会混进新数据根（SQLite 打开主库时还可能吃进旧边车）。
+/// 源里也有的同名文件交给 [`copy_file`]：同内容重试会跳过，不重复留档；
+/// 已经叫 `.pre-switch-*` 的归档文件是上一次的留档，重试时不再二次改它。
+fn archive_foreign_target_files(src_tree: &Path, dst_tree: &Path, summary: &mut CopySummary) {
+    if !matches!(subtree_of(dst_tree), Subtree::Dir) {
+        return;
+    }
+    let source_files = match collect_regular_files(src_tree) {
+        Ok(files) => files,
+        // 源树读不出来由复制主循环报错并保住源；这里不先动目标。
+        Err(_) => return,
+    };
+    let target_files = match collect_regular_files(dst_tree) {
+        Ok(files) => files,
+        Err(e) => {
+            summary.errors.push(format!(
+                "目标旧内容（{}）读不出来，无法确认不会混入旧数据: {e}",
+                dst_tree.display()
+            ));
+            return;
+        }
+    };
+    for rel in target_files {
+        if rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains(".pre-switch-"))
+        {
+            continue;
+        }
+        if source_files.contains(&rel) {
+            continue;
+        }
+        let path = dst_tree.join(&rel);
+        match keep_aside(&path) {
+            Ok(Some(kept)) => summary.backed_up.push(kept.display().to_string()),
+            Ok(None) => {}
+            Err(e) => summary.errors.push(format!(
+                "{} 是目标里源没有的旧文件，但没能留档移开: {e}",
+                path.display()
+            )),
+        }
+    }
+}
+
+/// 递归列出子树里的普通文件（相对 `root` 的路径）。枚举到任何错误都整次失败。
+fn collect_regular_files(root: &Path) -> std::io::Result<std::collections::HashSet<PathBuf>> {
+    let mut out = std::collections::HashSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.insert(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn restore_kept_sidecars(dst: &Path, kept: &Path, moved: &[&str]) -> Vec<String> {

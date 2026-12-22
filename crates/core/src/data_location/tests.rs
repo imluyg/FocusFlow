@@ -459,6 +459,94 @@ fn migrate_data_tree_moves_both_trees_and_empties_source() {
     assert!(from.path().join("config.ini").is_file());
 }
 
+/// 目标目录若装过旧版 FocusFlow：源里没有的旧年度库、旧备份与孤立 -wal/-shm
+/// 不能在迁移后留在活动 data/backup 里混进新数据；必须逐个改名留档，且内容保留。
+#[test]
+fn migrate_archives_target_only_files_and_orphan_sidecars() {
+    let _lock = paths::test_app_dir_lock();
+    let src = paths::test_app_dir("mix_src");
+    let dst = paths::test_app_dir("mix_dst");
+    paths::set_app_dir(src.path());
+    write_file(&src.path().join("data/focusflow_2026.db"), "fresh-year");
+    write_file(&src.path().join("backup/focusflow_2026.db"), "fresh-bk");
+    // 目标旧安装独有的内容 + 同名新库旁的孤立 WAL
+    write_file(&dst.path().join("data/focusflow_2025.db"), "old-year");
+    write_file(&dst.path().join("data/focusflow_2025.db-wal"), "old-wal");
+    write_file(&dst.path().join("data/focusflow_2026.db-wal"), "orphan-wal");
+    write_file(&dst.path().join("backup/focusflow_2025.db"), "old-bk");
+    write_file(
+        &dst.path().join("backup/focusflow_2025.db-wal"),
+        "old-bk-wal",
+    );
+
+    let rep = migrate_data_tree(src.path(), dst.path()).expect("该搬成功");
+    assert_eq!(rep.leftover_in_source, 0);
+    assert!(
+        !src.path().join("data/focusflow_2026.db").exists(),
+        "核对通过后源侧才删"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst.path().join("data/focusflow_2026.db")).unwrap(),
+        "fresh-year"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst.path().join("backup/focusflow_2026.db")).unwrap(),
+        "fresh-bk"
+    );
+    for gone in [
+        "data/focusflow_2025.db",
+        "data/focusflow_2025.db-wal",
+        "data/focusflow_2026.db-wal",
+        "backup/focusflow_2025.db",
+        "backup/focusflow_2025.db-wal",
+    ] {
+        assert!(
+            !dst.path().join(gone).exists(),
+            "{gone} 是目标旧文件/孤立边车，不能留在活动目录里混进新数据"
+        );
+    }
+    for (dir, old_main, old_content) in [
+        ("data", "focusflow_2025.db", "old-year"),
+        ("backup", "focusflow_2025.db", "old-bk"),
+    ] {
+        let kept: Vec<(String, String)> = std::fs::read_dir(dst.path().join(dir))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.contains(".pre-switch-")
+                    .then(|| (name, std::fs::read_to_string(e.path()).unwrap_or_default()))
+            })
+            .collect();
+        assert!(
+            kept.iter()
+                .any(|(n, c)| n.starts_with(&format!("{old_main}.pre-switch-"))
+                    && c == old_content),
+            "{old_main} 的主库原文必须留档: {kept:?}"
+        );
+        assert!(
+            kept.iter()
+                .any(|(n, _)| n.contains(".pre-switch-") && n.contains("-wal")),
+            "{old_main} 的旧 WAL 必须跟着留档，不能留在原位给新库套上: {kept:?}"
+        );
+    }
+    let kept_data: Vec<(String, String)> = std::fs::read_dir(dst.path().join("data"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.contains(".pre-switch-")
+                .then(|| (name, std::fs::read_to_string(e.path()).unwrap_or_default()))
+        })
+        .collect();
+    assert!(
+        kept_data.iter().any(|(n, c)| {
+            n.starts_with("focusflow_2026.db-wal.pre-switch-") && c == "orphan-wal"
+        }),
+        "同名新库的孤立旧 -wal 必须单独留档: {kept_data:?}"
+    );
+}
+
 #[test]
 fn migrate_data_tree_keeps_source_when_copy_cannot_run() {
     let _lock = paths::test_app_dir_lock();
