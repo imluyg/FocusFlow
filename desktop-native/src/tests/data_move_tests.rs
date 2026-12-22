@@ -16,3 +16,85 @@ fn the_marker_is_written_before_the_new_home() {
     assert_eq!(writes[1].1, "data_home", "第二行才是新的数据根");
     assert_eq!(writes[1].2, "E:/ff/new");
 }
+
+/// 写盘失败时，`cfg.set` 已经改过的两格内存值必须回滚：否则失败回执旁边界面马上
+/// 显示「已安排搬到新目录」，本进程还开始往新目录写、磁盘配置却还是旧目录。
+#[test]
+fn a_failed_move_arrangement_restores_both_paths_in_memory() {
+    use std::collections::HashMap;
+    let values = std::cell::RefCell::new(HashMap::<(String, String), String>::new());
+    values.borrow_mut().insert(
+        ("paths".to_string(), "data_home".to_string()),
+        "E:/old".to_string(),
+    );
+    values.borrow_mut().insert(
+        ("paths".to_string(), "data_migrate_from".to_string()),
+        String::new(),
+    );
+    let writes = data_move_writes(
+        std::path::Path::new("E:/old"),
+        std::path::Path::new("E:/new"),
+    );
+    let err = write_data_move_config(
+        "",
+        "E:/old",
+        &writes,
+        |s, k, v| {
+            values
+                .borrow_mut()
+                .insert((s.to_string(), k.to_string()), v.to_string());
+            Ok(())
+        },
+        || Err("disk full".to_string()),
+        |s, k, v| {
+            values
+                .borrow_mut()
+                .insert((s.to_string(), k.to_string()), v.to_string());
+        },
+    )
+    .expect_err("save 失败必须把错误交回");
+    assert_eq!(err, "disk full", "原始写盘原因不能丢");
+    assert_eq!(
+        values
+            .borrow()
+            .get(&("paths".to_string(), "data_migrate_from".to_string()))
+            .map(String::as_str),
+        Some(""),
+        "落盘失败后待搬运标记必须恢复原值"
+    );
+    assert_eq!(
+        values
+            .borrow()
+            .get(&("paths".to_string(), "data_home".to_string()))
+            .map(String::as_str),
+        Some("E:/old"),
+        "落盘失败后新 data_home 不能留在内存里冒充已安排"
+    );
+
+    // 反向腿：save 成功时两格保持新值，证明不是恒回滚。
+    let ok = write_data_move_config(
+        "",
+        "E:/old",
+        &writes,
+        |s, k, v| {
+            values
+                .borrow_mut()
+                .insert((s.to_string(), k.to_string()), v.to_string());
+            Ok(())
+        },
+        || Ok(()),
+        |s, k, v| {
+            values
+                .borrow_mut()
+                .insert((s.to_string(), k.to_string()), v.to_string());
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(
+        values
+            .borrow()
+            .get(&("paths".to_string(), "data_home".to_string()))
+            .map(String::as_str),
+        Some("E:/new")
+    );
+}

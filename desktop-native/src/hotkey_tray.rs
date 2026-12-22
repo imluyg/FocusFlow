@@ -796,16 +796,59 @@ pub(crate) fn arrange_data_move(
 ) -> std::result::Result<String, String> {
     focusflow_core::data_location::validate_new_data_home(src, dst)?;
     let cfg = focusflow_core::config::instance();
-    for (section, key, value) in data_move_writes(src, dst) {
-        cfg.set(section, key, &value).map_err(|e| e.to_string())?;
-    }
-    // 去抖那 300 毫秒不一定赶得上：用户点完可能马上就退出，标记得先在磁盘上。
-    cfg.save().map_err(|e| e.to_string())?;
+    let old_from = cfg.get("paths", "data_migrate_from");
+    let old_home = cfg.get("paths", "data_home");
+    let writes = data_move_writes(src, dst);
+    write_data_move_config(
+        &old_from,
+        &old_home,
+        &writes,
+        |section, key, value| cfg.set(section, key, value).map_err(|e| e.to_string()),
+        || {
+            // 去抖那 300 毫秒不一定赶得上：用户点完可能马上就退出，标记得先在磁盘上。
+            cfg.save().map_err(|e| format!("{e:#}"))
+        },
+        |section, key, value| {
+            // 落盘失败就恢复内存旧值；界面刷新时才不会把一个没安排的搬迁显示成已安排。
+            let _ = cfg.set(section, key, value);
+        },
+    )?;
     Ok(format!(
         "已安排：重启后把 data/ 与 backup/ 从 {} 搬到 {}",
         src.display(),
         dst.display()
     ))
+}
+
+/// 写「待搬运标记 + 新 data_home」并在落盘失败时把两格内存旧值放回。
+/// 失败不能只把错误交上去：`cfg.set` 已经改了进程内的值，随后刷新会把界面显示成
+/// 已安排，本进程还会往新目录写而磁盘配置仍是旧目录（重启后旧进程看不到这批数据）。
+pub(crate) fn write_data_move_config(
+    old_from: &str,
+    old_home: &str,
+    writes: &[(&str, &str, String)],
+    mut set: impl FnMut(&str, &str, &str) -> std::result::Result<(), String>,
+    mut save: impl FnMut() -> std::result::Result<(), String>,
+    mut restore: impl FnMut(&str, &str, &str),
+) -> std::result::Result<(), String> {
+    let mut failure = None;
+    for (section, key, value) in writes {
+        if let Err(e) = set(section, key, value) {
+            failure = Some(e);
+            break;
+        }
+    }
+    if failure.is_none() {
+        if let Err(e) = save() {
+            failure = Some(e);
+        }
+    }
+    if let Some(e) = failure {
+        restore("paths", "data_migrate_from", old_from);
+        restore("paths", "data_home", old_home);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// 测试钩子 `FOCUSFLOW_PLUGIN_SEL="<页面 id 或标题>|<行 id 或 first>|<sel 按钮 id 可空>"`：
