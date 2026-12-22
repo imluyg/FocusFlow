@@ -242,15 +242,7 @@ pub(super) unsafe extern "system" fn overlay_proc(
                                     s.cur = (x, y);
                                     changed = true;
                                 }
-                                let hv = hover_at(
-                                    &s.hits,
-                                    GetCurrentProcessId(),
-                                    s.origin,
-                                    s.base_w,
-                                    s.base_h,
-                                    x,
-                                    y,
-                                );
+                                let hv = hover_at(&s.hits, s.origin, s.base_w, s.base_h, x, y);
                                 if hv != s.hover {
                                     s.hover = hv;
                                     changed = true;
@@ -283,15 +275,7 @@ pub(super) unsafe extern "system" fn overlay_proc(
                                 (
                                     s.sel,
                                     s.annotate,
-                                    hover_at(
-                                        &s.hits,
-                                        GetCurrentProcessId(),
-                                        s.origin,
-                                        s.base_w,
-                                        s.base_h,
-                                        x,
-                                        y,
-                                    ),
+                                    hover_at(&s.hits, s.origin, s.base_w, s.base_h, x, y),
                                 )
                             })
                             .unwrap_or(((0, 0, 0, 0), true, None));

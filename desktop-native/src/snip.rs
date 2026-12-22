@@ -28,7 +28,6 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::EM_LIMITTEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
@@ -167,7 +166,6 @@ fn pending_new_should_promote(sx: i32, sy: i32, x: i32, y: i32) -> bool {
 /// 覆盖层上"单击选窗口"看到的一条候选：Z 序里的一个顶层窗口，带上判得动的四件事。
 #[derive(Clone, Debug)]
 struct Candidate {
-    pid: u32,
     visible: bool,
     /// left, top, right, bottom（屏幕坐标）
     rect: (i32, i32, i32, i32),
@@ -682,15 +680,7 @@ fn start_mode(owner: HWND, annotate: bool, pin: bool) {
                     let hv = SNIP
                         .lock()
                         .map(|s| {
-                            hover_at(
-                                &s.hits,
-                                GetCurrentProcessId(),
-                                s.origin,
-                                s.base_w,
-                                s.base_h,
-                                pt.x - vx,
-                                pt.y - vy,
-                            )
+                            hover_at(&s.hits, s.origin, s.base_w, s.base_h, pt.x - vx, pt.y - vy)
                         })
                         .ok()
                         .flatten();
@@ -1547,7 +1537,6 @@ mod render_probe {
             let hot = (300, 250, 700, 450);
             if let Ok(mut s) = SNIP.lock() {
                 s.hits = vec![Candidate {
-                    pid: 999_999,
                     visible: true,
                     class: "Notepad".to_string(),
                     rect: (
@@ -2683,13 +2672,12 @@ mod tests {
         out
     }
 
-    fn cand(pid: u32, visible: bool, rect: (i32, i32, i32, i32)) -> Candidate {
-        cand_class(pid, visible, rect, "Notepad")
+    fn cand(visible: bool, rect: (i32, i32, i32, i32)) -> Candidate {
+        cand_class(visible, rect, "Notepad")
     }
 
-    fn cand_class(pid: u32, visible: bool, rect: (i32, i32, i32, i32), class: &str) -> Candidate {
+    fn cand_class(visible: bool, rect: (i32, i32, i32, i32), class: &str) -> Candidate {
         Candidate {
-            pid,
             visible,
             rect,
             class: class.to_string(),
@@ -3260,11 +3248,11 @@ mod tests {
     #[test]
     fn takes_the_topmost_candidate_covering_the_point() {
         let list = [
-            cand(7, true, (100, 100, 300, 260)),
-            cand(8, true, (50, 50, 600, 600)),
+            cand(true, (100, 100, 300, 260)),
+            cand(true, (50, 50, 600, 600)),
         ];
         assert_eq!(
-            window_hit(&list, 1, SCREEN, 150, 150),
+            window_hit(&list, SCREEN, 150, 150),
             Some((100, 100, 300, 260))
         );
     }
@@ -3277,19 +3265,18 @@ mod tests {
     fn desktop_shell_windows_are_never_picked() {
         // 桌面在最上面，下面压着真正的应用窗口 ⇒ 必须跳过桌面选应用。
         let list = [
-            cand_class(4, true, (0, 0, 1920, 1080), "Progman"),
-            cand(9, true, (400, 400, 700, 500)),
+            cand_class(true, (0, 0, 1920, 1080), "Progman"),
+            cand(true, (400, 400, 700, 500)),
         ];
         assert_eq!(
-            window_hit(&list, 1, SCREEN, 450, 450),
+            window_hit(&list, SCREEN, 450, 450),
             Some((400, 400, 700, 500)),
             "桌面类没被跳过，抢走了应用窗口"
         );
         // 只有桌面 ⇒ 没有可选的窗口，交给 `release_outcome` 走 Cancel。
         assert_eq!(
             window_hit(
-                &[cand_class(5, true, (0, 0, 1920, 1080), "WorkerW")],
-                1,
+                &[cand_class(true, (0, 0, 1920, 1080), "WorkerW")],
                 SCREEN,
                 500,
                 500
@@ -3303,15 +3290,35 @@ mod tests {
         );
     }
 
-    /// 自己进程必须排掉：覆盖层自己就是全屏、就在最上面，不排掉它每次都挑中那层蒙版。
+    /// 覆盖层自己必须排掉（全屏、最上面，不排掉每次都挑中蒙版），但同一个进程的主窗口要能选中：
+    /// FocusFlow 摆在自己屏幕上时单击它应截它，而不是越过它去选下面别的程序窗口。
     #[test]
-    fn skips_our_own_process_even_when_it_is_the_topmost() {
+    fn skips_only_the_overlay_and_can_pick_another_window_of_our_process() {
         let list = [
-            cand(1, true, (0, 0, 1920, 1080)),
-            cand(9, true, (400, 400, 700, 500)),
+            cand_class(true, (0, 0, 1920, 1080), OVERLAY_CLASS),
+            cand(true, (400, 400, 700, 500)),
+            cand(true, (450, 450, 900, 800)),
         ];
         assert_eq!(
-            window_hit(&list, 1, SCREEN, 450, 450),
+            window_hit(&list, SCREEN, 450, 450),
+            Some((400, 400, 700, 500)),
+            "覆盖层要跳过，但同进程的主窗口不能被一起跳过（否则选到 Z 序下层别的窗口）"
+        );
+        assert_eq!(
+            window_hit(&list[..1], SCREEN, 450, 450),
+            None,
+            "候选里只有覆盖层时没有可选的窗口"
+        );
+        assert_eq!(
+            window_hit(
+                &[
+                    cand_class(true, (0, 0, 100, 100), OVERLAY_CLASS),
+                    cand(true, (400, 400, 700, 500))
+                ],
+                SCREEN,
+                450,
+                450
+            ),
             Some((400, 400, 700, 500))
         );
     }
@@ -3321,19 +3328,19 @@ mod tests {
     #[test]
     fn skips_invisible_candidates() {
         let list = [
-            cand(2, false, (0, 0, 1920, 1080)),
-            cand(3, true, (10, 10, 20, 20)),
+            cand(false, (0, 0, 1920, 1080)),
+            cand(true, (10, 10, 20, 20)),
         ];
-        assert_eq!(window_hit(&list, 1, SCREEN, 15, 15), Some((10, 10, 20, 20)));
+        assert_eq!(window_hit(&list, SCREEN, 15, 15), Some((10, 10, 20, 20)));
     }
 
     /// 退化矩形（宽或高不足 2 像素）不算一层，接着往下找；全是退化的就什么都没选中。
     #[test]
     fn skips_degenerate_rects() {
-        let list = [cand(4, true, (0, 0, 1, 900)), cand(5, true, (0, 0, 30, 30))];
-        assert_eq!(window_hit(&list, 1, SCREEN, 5, 5), Some((0, 0, 30, 30)));
+        let list = [cand(true, (0, 0, 1, 900)), cand(true, (0, 0, 30, 30))];
+        assert_eq!(window_hit(&list, SCREEN, 5, 5), Some((0, 0, 30, 30)));
         assert_eq!(
-            window_hit(&[cand(4, true, (0, 0, 1, 900))], 1, SCREEN, 0, 0),
+            window_hit(&[cand(true, (0, 0, 1, 900))], SCREEN, 0, 0),
             None
         );
     }
@@ -3341,9 +3348,9 @@ mod tests {
     /// 探出虚拟屏幕的那一圈根本没有像素可截，要夹回屏幕；夹完仍有面积才算选中。
     #[test]
     fn clamps_a_window_sticking_out_of_the_virtual_screen() {
-        let list = [cand(6, true, (1900, 1060, 2400, 1400))];
+        let list = [cand(true, (1900, 1060, 2400, 1400))];
         assert_eq!(
-            window_hit(&list, 1, SCREEN, 1905, 1070),
+            window_hit(&list, SCREEN, 1905, 1070),
             Some((1900, 1060, 1920, 1080))
         );
     }
@@ -3352,9 +3359,9 @@ mod tests {
     #[test]
     fn clamps_against_a_negative_screen_origin() {
         let wide = (-1280, 0, 1280, 1024);
-        let list = [cand(6, true, (-1300, 100, -1000, 400))];
+        let list = [cand(true, (-1300, 100, -1000, 400))];
         assert_eq!(
-            window_hit(&list, 1, wide, -1200, 200),
+            window_hit(&list, wide, -1200, 200),
             Some((-1280, 100, -1000, 400))
         );
     }
@@ -3362,21 +3369,21 @@ mod tests {
     /// 点在空白处（没有一层罩住它）返回 None：覆盖层就此取消，什么都不截、什么都不存。
     #[test]
     fn nothing_is_picked_when_no_candidate_covers_the_point() {
-        let list = [cand(7, true, (100, 100, 200, 200))];
-        assert_eq!(window_hit(&list, 1, SCREEN, 900, 900), None);
+        let list = [cand(true, (100, 100, 200, 200))];
+        assert_eq!(window_hit(&list, SCREEN, 900, 900), None);
     }
 
     #[test]
     fn negative_origin_screen_offsets_are_understood_in_client_coords() {
         // 候选是屏幕坐标，亮区要画在覆盖层自己的客户区坐标上：差一个 origin。
         let wide = (-1280, 0, 1920, 1080);
-        let list = [cand(4, true, (-1000, 100, -700, 400))];
+        let list = [cand(true, (-1000, 100, -700, 400))];
         assert_eq!(
-            window_hit(&list, 7, wide, -900, 200),
+            window_hit(&list, wide, -900, 200),
             Some((-1000, 100, -700, 400))
         );
         // 屏幕坐标 -900 => 覆盖层（原点 -1280）客户区 380
-        let client = hover_at(&list, 7, (-1280, 0), 3200, 1080, 380, 200);
+        let client = hover_at(&list, (-1280, 0), 3200, 1080, 380, 200);
         assert_eq!(client, Some((280, 100, 580, 400)));
     }
 
