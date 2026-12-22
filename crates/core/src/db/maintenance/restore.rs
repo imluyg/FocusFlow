@@ -281,6 +281,43 @@ fn snapshot_state(snapshot: &Option<String>) -> String {
     }
 }
 
+/// 恢复前再核对备份内容像不像那个库，不只信 quick_check：
+/// 0 字节已被 `verify_backup` 拒绝；这里挡住「有合法 SQLite 头却没有业务表」的空壳库，
+/// 以及年度备份里缺 `daily_counts` 的情况 —— 否则恢复成功只是把当前库换成空库。
+fn verify_restore_payload(db: &BackupFile) -> Result<(), String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        &db.path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("打不开：{e}"))?;
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(|e| format!("设置超时失败：{e}"))?;
+    let user_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("读不出表清单：{e}"))?;
+    if user_tables == 0 {
+        return Err("备份里没有任何数据表（空壳库）".to_string());
+    }
+    let is_year = db.unit.len() == 4 && db.unit.bytes().all(|b| b.is_ascii_digit());
+    if is_year {
+        let has_daily: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='daily_counts'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("读年度表清单：{e}"))?;
+        if has_daily == 0 {
+            return Err("年度备份缺少 daily_counts 表（不是有效的年度库）".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// 按时间点整组恢复。
 ///
 /// 顺序：列组 → 整组校验（只读）→ 算目标 → 暂存整组临时文件 → 快照 → 逐份把旧
@@ -297,7 +334,14 @@ pub fn restore_set(stamp: &str) -> std::result::Result<RestoreReport, String> {
     // 1) 整组先全部验一遍：任何一份不过 ⇒ 一份都不动。
     for db in &set.dbs {
         match verify_backup(&db.path) {
-            BackupVerify::Healthy => {}
+            BackupVerify::Healthy => {
+                if let Err(why) = verify_restore_payload(db) {
+                    return Err(format!(
+                        "备份 {} 不能用来恢复（{why}）；整组拒绝恢复，当前库一份未动",
+                        db.name
+                    ));
+                }
+            }
             BackupVerify::Corrupt(why) => {
                 return Err(format!(
                     "备份 {} 已损坏（{why}）；整组拒绝恢复，当前库一份未动",

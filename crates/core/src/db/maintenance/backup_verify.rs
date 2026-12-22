@@ -36,6 +36,17 @@ pub(crate) fn classify_verify_error(e: &rusqlite::Error) -> BackupVerify {
 }
 
 pub(crate) fn verify_backup(dst: &Path) -> BackupVerify {
+    // SQLite 把 0 字节文件当成合法的空库：打开与 quick_check 都会说 ok，但这份东西
+    // 做不了任何备份（年度库被它覆盖就是全年数据全空）。在打开前就按确认损坏拒掉。
+    match std::fs::metadata(dst) {
+        Ok(meta) if meta.len() == 0 => {
+            return BackupVerify::Corrupt("文件是 0 字节（空文件不是可用备份）".to_string());
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return BackupVerify::Unreadable(format!("{} 读不到文件信息（{e}）", dst.display()));
+        }
+    }
     let result = Connection::open_with_flags(
         dst,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,

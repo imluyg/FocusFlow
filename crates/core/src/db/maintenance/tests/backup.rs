@@ -159,6 +159,25 @@ fn backup_verify_tells_corrupt_apart_from_unreadable() {
     assert!(!junk.exists(), "确认损坏的备份该删掉，别占轮转名额");
 }
 
+/// 0 字节文件在 SQLite 眼里是合法空库（quick_check 会回 ok），但作为备份必须按
+/// 确认损坏拒掉：否则恢复拿它覆盖当前年度库，界面还报「恢复成功」。
+#[test]
+fn a_zero_byte_backup_is_corrupt_not_a_healthy_empty_db() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let dir = crate::paths::test_app_dir("backup_verify_zero");
+    let empty = dir.path().join("empty.db");
+    std::fs::write(&empty, b"").unwrap();
+    match verify_backup(&empty) {
+        BackupVerify::Corrupt(why) => assert!(why.contains("0 字节"), "{why}"),
+        other => panic!("0 字节备份不能判成 {other:?}"),
+    }
+    assert!(
+        matches!(verify_backup_file(&empty), BackupCheck::Removed),
+        "确认损坏的空备份要清理出轮转名额"
+    );
+    assert!(!empty.exists());
+}
+
 /// 被独占、这次验不了的备份不许被当坏备份删掉：原文件或留档必须留一个。
 #[test]
 fn an_unverifiable_backup_is_quarantined_instead_of_deleted() {

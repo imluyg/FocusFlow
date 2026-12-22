@@ -226,6 +226,75 @@ fn a_failed_replace_puts_the_current_wal_and_shm_back() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+/// 0 字节备份、只有 SQLite 头的空壳库、缺 daily_counts 的年度库都不能用来恢复：
+/// quick_check 说 ok 只是页结构没坏，恢复成功却会把当前年度数据换成空库。
+#[test]
+fn a_zero_byte_or_schemaless_backup_is_refused_and_leaves_the_current_db_alone() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_empty_backup");
+    let year = 2026;
+    let path = seed_year(year, 1, 111);
+    backup_database(5);
+    let stamp = newest_stamp();
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 999 WHERE date_key = 1", [])
+            .unwrap();
+    }
+    let set = list_backup_sets()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.stamp == stamp)
+        .unwrap();
+    let backup_path = set
+        .dbs
+        .iter()
+        .find(|d| d.unit == year.to_string())
+        .expect("夹具前提：组里有年度库备份")
+        .path
+        .clone();
+
+    // A. 0 字节：SQLite 空库，verify_backup 必须按损坏拒掉。
+    std::fs::write(&backup_path, b"").unwrap();
+    let err = restore_set(&stamp).expect_err("0 字节备份必须拒绝");
+    assert!(
+        err.contains("已损坏") && err.contains("0 字节"),
+        "要说清是 0 字节损坏: {err}"
+    );
+    assert_eq!(read_count(&path, 1), 999, "被拒的恢复不能动当前库");
+
+    // B. 合法 SQLite 头、没有任何用户表：quick_check 照样 ok，但内容空壳。
+    {
+        let conn = rusqlite::Connection::open(&backup_path).unwrap();
+        conn.execute_batch("CREATE TABLE placeholder(x); DROP TABLE placeholder;")
+            .unwrap();
+    }
+    assert!(std::fs::metadata(&backup_path).unwrap().len() > 0);
+    assert_eq!(
+        verify_backup(&backup_path),
+        BackupVerify::Healthy,
+        "夹具前提：空壳库的页结构确实通过 quick_check"
+    );
+    let err = restore_set(&stamp).expect_err("没有业务表的空壳库必须拒绝");
+    assert!(
+        err.contains("不能用来恢复") && err.contains("没有任何数据表"),
+        "要说清是空壳库: {err}"
+    );
+    assert_eq!(read_count(&path, 1), 999);
+
+    // C. 有别的表但年度库核心表 daily_counts 不在。
+    {
+        let conn = rusqlite::Connection::open(&backup_path).unwrap();
+        conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    }
+    let err = restore_set(&stamp).expect_err("年度备份缺 daily_counts 必须拒绝");
+    assert!(
+        err.contains("不能用来恢复") && err.contains("daily_counts"),
+        "要说清缺的是年度表: {err}"
+    );
+    assert_eq!(read_count(&path, 1), 999);
+}
+
 #[test]
 fn a_corrupt_backup_rejects_the_whole_group_and_touches_nothing() {
     let _lock = crate::paths::test_app_dir_lock();
