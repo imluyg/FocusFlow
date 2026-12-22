@@ -206,6 +206,7 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
                     }
                 }
             };
+            let old = p.prefs.budget.total;
             p.prefs.budget.total = n;
             if save_budget(p) {
                 p.bud_msg = if n > 0.0 {
@@ -213,6 +214,9 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
                 } else {
                     "总预算已清空（分类预算不受影响）".to_string()
                 };
+            } else {
+                // 写盘失败：内存里的预算要回到保存前的值，否则界面显示已改、磁盘却没改。
+                p.prefs.budget.total = old;
             }
         }
         "bud_set" => {
@@ -228,9 +232,18 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
                     return;
                 }
             };
-            p.prefs.budget.cats.insert(p.bud_sel.clone(), n);
+            let old = p.prefs.budget.cats.insert(p.bud_sel.clone(), n);
             if save_budget(p) {
                 p.bud_msg = format!("分类 [{}] 的预算已存：{}", p.bud_sel, fmt2(n));
+            } else {
+                match old {
+                    Some(v) => {
+                        p.prefs.budget.cats.insert(p.bud_sel.clone(), v);
+                    }
+                    None => {
+                        p.prefs.budget.cats.remove(&p.bud_sel);
+                    }
+                }
             }
         }
         "bud_clear" => {
@@ -238,12 +251,15 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
                 p.bud_msg = "先在分类预算表里点一行".to_string();
                 return;
             }
-            if p.prefs.budget.cats.remove(&p.bud_sel).is_none() {
+            let Some(old) = p.prefs.budget.cats.remove(&p.bud_sel) else {
                 p.bud_msg = format!("分类 [{}] 本来就没有预算", p.bud_sel);
                 return;
-            }
+            };
             if save_budget(p) {
                 p.bud_msg = format!("分类 [{}] 的预算已清掉", p.bud_sel);
+            } else {
+                // 写盘失败：磁盘上那条预算还在，内存里放回去，界面不能先当它没了。
+                p.prefs.budget.cats.insert(p.bud_sel.clone(), old);
             }
         }
         _ => {}

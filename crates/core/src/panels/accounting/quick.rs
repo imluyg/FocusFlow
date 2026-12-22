@@ -350,6 +350,10 @@ fn tpl_add(p: &mut AccountingPanel) {
         p.tpl_msg = format!("已存模板「{name}」：{} {}", rec.item, fmt2(rec.amount));
         p.tpl_name.clear();
         p.tpl_syntax.clear();
+    } else {
+        // 写盘失败：把刚加进内存的那条撤回来。否则页面上显示一条并不存在的模板，
+        // 再次保存同名模板还会被查重挡住（写屏障期间永远保存不上）。
+        p.prefs.templates.pop();
     }
 }
 
@@ -363,10 +367,15 @@ fn tpl_del_sel(p: &mut AccountingPanel) {
         return;
     }
     let idx = idx.unwrap();
-    let name = p.prefs.templates.remove(idx - 1).name;
-    p.tpl_sel.clear();
+    let removed = p.prefs.templates.remove(idx - 1);
+    let name = removed.name.clone();
     if save_templates(p) {
+        p.tpl_sel.clear();
         p.tpl_msg = format!("已删除模板「{name}」");
+    } else {
+        // 写盘失败：磁盘上那条还在，内存里也要放回原位，否则界面消失、重启又复现。
+        // tpl_sel 保留，修好偏好后可以直接重试删除。
+        p.prefs.templates.insert(idx - 1, removed);
     }
 }
 

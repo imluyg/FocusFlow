@@ -522,9 +522,6 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.range_custom_open = false;
     p.r_from.clear();
     p.r_to.clear();
-    if p.f_range == RANGE_CUSTOM {
-        p.f_range = p.range_prev.clone();
-    }
 }
 
 /// 分类/子分类被改名或删除之后，筛选条件与草稿里存的还是老名字：校正回来。

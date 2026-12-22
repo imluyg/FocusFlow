@@ -583,6 +583,30 @@ fn closing_clears_transients_but_keeps_the_filters_and_page() {
     assert_eq!(p.draft.category, p.prefs.last_cat);
 }
 
+/// 自定义日期范围也是筛选的一部分：关面板只收起瞬时弹窗，不能把下拉档位改回旧档
+/// 却把自定义起止日期留着 —— 重新打开时下拉写「本月」、实际数据却是 9 月。
+#[test]
+fn closing_keeps_a_custom_date_range_in_step_with_its_dates() {
+    let (_lock, _tmp) = setup("acc_panel_close_custom_range");
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.set_field("f_range", "本月");
+    p.set_field("f_range", super::RANGE_CUSTOM);
+    p.set_field("r_from", "2026-09-01");
+    p.set_field("r_to", "2026-09-30");
+    p.action("apply_range");
+    assert_eq!(p.f_range, super::RANGE_CUSTOM);
+    p.action(PANEL_CLOSED);
+    assert!(!p.range_custom_open, "弹窗这种瞬时态要关掉");
+    assert!(p.r_from.is_empty() && p.r_to.is_empty());
+    assert_eq!(p.f_range, super::RANGE_CUSTOM, "下拉档位仍是自定义");
+    assert_eq!(
+        (p.f_from.as_str(), p.f_to.as_str()),
+        ("2026-09-01", "2026-09-30"),
+        "起止日期保留，档位与日期必须一致"
+    );
+}
+
 // ===== R-06 子页返回链（清态集合照 697834a 的 Lua） =====
 
 /// 统计 → 盈亏表 → ← 返回统计：要落回统计子页，不是主列表。
@@ -1715,6 +1739,53 @@ fn deleting_a_template_needs_a_selection_and_persists() {
     assert!(crate::accounting::prefs::load().templates.is_empty());
 }
 
+/// 偏好写盘失败时，模板的新增/删除必须回滚内存：不能页面显示一条并不存在的模板
+/// （再次保存同名还会被查重挡住），也不能界面里删掉了、磁盘上还在。
+#[test]
+fn a_failed_template_save_rolls_back_the_in_memory_change() {
+    let (_lock, _tmp) = setup("acc_tpl_failed_save");
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    p.prefs.write_blocked = Some("测试：偏好只读".to_string());
+    p.set_field("tpl_name", "午饭");
+    p.set_field("tpl_syntax", "25 午饭");
+    p.action("tpl_add");
+    assert!(
+        p.tpl_msg.starts_with("模板没存下来："),
+        "失败要说出来: {}",
+        p.tpl_msg
+    );
+    assert!(
+        p.prefs.templates.is_empty(),
+        "写盘失败后内存里不能留下一条未落盘的模板"
+    );
+    assert_eq!(p.tpl_name, "午饭", "输入保留，修好偏好后可直接重试");
+    assert_eq!(p.tpl_syntax, "25 午饭");
+    // 没有假模板挡路：再存同名不该被查重拒绝（这里仍被写屏障拒绝，但提示应是「没存下来」）。
+    p.action("tpl_add");
+    assert!(
+        p.tpl_msg.starts_with("模板没存下来："),
+        "不能被查重挡住: {}",
+        p.tpl_msg
+    );
+
+    // 先正常存一条，再让删除失败：磁盘上那条还在，内存里也要放回原位。
+    p.prefs.write_blocked = None;
+    p.action("tpl_add");
+    assert_eq!(p.prefs.templates.len(), 1);
+    p.set_field("tpl_row", "1");
+    p.prefs.write_blocked = Some("测试：偏好只读".to_string());
+    p.action("tpl_del_sel");
+    assert!(
+        p.tpl_msg.starts_with("模板没存下来："),
+        "失败要说出来: {}",
+        p.tpl_msg
+    );
+    assert_eq!(p.prefs.templates.len(), 1, "写盘失败不能把内存里的模板删掉");
+    assert_eq!(p.prefs.templates[0].name, "午饭");
+    assert_eq!(p.tpl_sel, "1", "选择保留，修好后可重试删除");
+}
+
 // ===== 预算子页 =====
 
 #[test]
@@ -1826,6 +1897,71 @@ fn a_corrupt_prefs_file_blocks_saving_the_budget_from_the_page() {
         "{oops",
         "坏文件不许被这一笔预算覆盖掉"
     );
+}
+
+/// 写盘失败时，页面内存里的预算必须回到保存前：总预算、已有分类、新分类、清空分类
+/// 四条路径都不能出现「界面显示改了、磁盘却没改」的假状态。
+#[test]
+fn a_failed_budget_save_rolls_back_the_in_memory_budget() {
+    let (_lock, _tmp) = setup("acc_budget_failed_save");
+    let mut p = AccountingPanel::new();
+    p.action("open_budget");
+    p.set_field("bud_total", "3000");
+    p.action("bud_save_total");
+    p.set_field("bud_sel", "食品饮料");
+    p.set_field("bud_amount", "300");
+    p.action("bud_set");
+    assert_eq!(p.prefs.budget.total, 3000.0);
+    assert_eq!(p.prefs.budget.cats.get("食品饮料"), Some(&300.0));
+
+    p.prefs.write_blocked = Some("测试：偏好只读".to_string());
+
+    // 改总预算失败：回到 3000
+    p.set_field("bud_total", "5000");
+    p.action("bud_save_total");
+    assert!(p.bud_msg.starts_with("预算没存下来："), "{}", p.bud_msg);
+    assert_eq!(
+        p.prefs.budget.total, 3000.0,
+        "写盘失败后内存里的总预算要回滚"
+    );
+
+    // 改已有分类预算失败：回到 300
+    p.set_field("bud_sel", "食品饮料");
+    p.set_field("bud_amount", "500");
+    p.action("bud_set");
+    assert!(p.bud_msg.starts_with("预算没存下来："), "{}", p.bud_msg);
+    assert_eq!(
+        p.prefs.budget.cats.get("食品饮料"),
+        Some(&300.0),
+        "写盘失败后分类预算要回滚"
+    );
+
+    // 新分类预算失败：不能留下一条未落盘的分类
+    p.set_field("bud_sel", "交通出行");
+    p.set_field("bud_amount", "100");
+    p.action("bud_set");
+    assert!(p.bud_msg.starts_with("预算没存下来："), "{}", p.bud_msg);
+    assert!(
+        !p.prefs.budget.cats.contains_key("交通出行"),
+        "写盘失败后不能留下新分类预算"
+    );
+
+    // 清已有分类预算失败：原来的 300 还在
+    p.set_field("bud_sel", "食品饮料");
+    p.action("bud_clear");
+    assert!(p.bud_msg.starts_with("预算没存下来："), "{}", p.bud_msg);
+    assert_eq!(
+        p.prefs.budget.cats.get("食品饮料"),
+        Some(&300.0),
+        "写盘失败后清掉的分类预算要放回"
+    );
+
+    // 去掉屏障后可以正常保存，说明内存没有被失败尝试污染
+    p.prefs.write_blocked = None;
+    p.set_field("bud_total", "5000");
+    p.action("bud_save_total");
+    assert_eq!(p.prefs.budget.total, 5000.0);
+    assert!(p.bud_msg.starts_with("总预算已存："), "{}", p.bud_msg);
 }
 
 /// 库读不动时「本月已用」这一列必须写「读不出来」，不许当成 0。
