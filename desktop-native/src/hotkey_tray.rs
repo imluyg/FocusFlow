@@ -810,7 +810,9 @@ pub(crate) fn arrange_data_move(
         },
         |section, key, value| {
             // 落盘失败就恢复内存旧值；界面刷新时才不会把一个没安排的搬迁显示成已安排。
-            let _ = cfg.set(section, key, value);
+            if let Err(e) = cfg.set(section, key, value) {
+                tracing::warn!("搬迁失败后回滚 [{section}] {key} 没写回内存: {e}");
+            }
         },
     )?;
     Ok(format!(
