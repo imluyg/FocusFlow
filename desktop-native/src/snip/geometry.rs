@@ -645,6 +645,12 @@ pub fn move_mark(m: &mut Mark, dx: i32, dy: i32, selection_w: i32, selection_h: 
         }
         None => (dx, dy),
     };
+    shift_mark(m, dx, dy);
+}
+
+/// 把一笔平移 (dx,dy)，**不夹选区**：选区本身挪动后要把笔迹反向平移同量，
+/// 让它们继续盖在同一块底图像素上（越出选区的部分由渲染裁剪负责）。
+pub fn shift_mark(m: &mut Mark, dx: i32, dy: i32) {
     match &mut m.shape {
         Shape::Rect(x, y, ..) | Shape::Block(x, y, ..) | Shape::Mosaic(x, y, ..) => {
             *x += dx;
@@ -772,13 +778,26 @@ pub fn shape_from_drag(
             if (cx - sx).abs() + (cy - sy).abs() < MIN_SEL {
                 return None;
             }
-            Some(Shape::Arrow(sx, sy, cx, cy))
+            // 箭头也夹进选区：拖到选区外时 GDI 会把箭头部裁掉，落盘只剩无头线段，
+            // mark_bbox 还会越界，把 move_mark 的可用位移算错。
+            Some(Shape::Arrow(
+                sx.clamp(0, w),
+                sy.clamp(0, h),
+                cx.clamp(0, w),
+                cy.clamp(0, h),
+            ))
         }
         2 => {
             if pen_pts.is_empty() {
                 return None;
             }
-            Some(Shape::Pen(pen_pts.to_vec()))
+            // 画笔的每个点也要夹进来：越界的点同样会被 GDI 裁掉，且把 mark_bbox 撑大。
+            Some(Shape::Pen(
+                pen_pts
+                    .iter()
+                    .map(|p| (p.0.clamp(0, w), p.1.clamp(0, h)))
+                    .collect(),
+            ))
         }
         _ => None,
     }

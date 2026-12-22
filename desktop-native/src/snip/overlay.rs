@@ -181,7 +181,16 @@ pub(super) unsafe extern "system" fn overlay_proc(
                         Some((Drag::Handle(i), _, _)) => {
                             let nr = resize_rect(s.sel, i, x, y, s.base_w, s.base_h);
                             if nr != s.sel {
+                                let old = s.sel;
                                 s.sel = nr;
+                                let st = &mut *s;
+                                reanchor_marks(
+                                    &mut st.marks,
+                                    &mut st.undo_stack,
+                                    &mut st.redo_stack,
+                                    old,
+                                    nr,
+                                );
                                 changed = true;
                             }
                         }
@@ -215,7 +224,9 @@ pub(super) unsafe extern "system" fn overlay_proc(
                             if s.cur != (x, y) {
                                 s.cur = (x, y);
                                 if s.tool == 2 {
-                                    let p = (x - s.sel.0, y - s.sel.1);
+                                    let (sw, sh) = (s.sel.2 - s.sel.0, s.sel.3 - s.sel.1);
+                                    let p =
+                                        ((x - s.sel.0).clamp(0, sw), (y - s.sel.1).clamp(0, sh));
                                     if s.pen_pts.last() != Some(&p) {
                                         s.pen_pts.push(p);
                                     }
@@ -698,11 +709,21 @@ pub(super) unsafe fn on_key(hwnd: HWND, vk: usize) {
         KeyAct::Nudge(dx, dy, by_size) => {
             if let Ok(mut s) = SNIP.lock() {
                 let (w, h) = (s.base_w, s.base_h);
-                s.sel = if by_size {
+                let old = s.sel;
+                let next = if by_size {
                     grow_rect(s.sel, dx, dy, w, h)
                 } else {
                     nudge_rect(s.sel, dx, dy, w, h)
                 };
+                s.sel = next;
+                let st = &mut *s;
+                reanchor_marks(
+                    &mut st.marks,
+                    &mut st.undo_stack,
+                    &mut st.redo_stack,
+                    old,
+                    next,
+                );
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -723,6 +744,33 @@ pub(super) fn push_history_snapshot(stack: &mut Vec<Vec<Mark>>, snapshot: Vec<Ma
     if stack.len() > UNDO_STEPS_MAX {
         let overflow = stack.len() - UNDO_STEPS_MAX;
         stack.drain(..overflow);
+    }
+}
+
+/// 选区原点从 old_sel 挪到 new_sel（鼠标拖手柄或键盘搬动/改大小）之后，把标注重新锚回
+/// 同一块底图像素：标注存的是选区本地坐标，原点右移 d 时本地 x 要减 d。
+/// 撤销/重做栈里的快照也是旧坐标系下的笔迹，一并平移，撤销才不会把笔迹甩回别处。
+pub(super) fn reanchor_marks(
+    marks: &mut Vec<Mark>,
+    undo_stack: &mut Vec<Vec<Mark>>,
+    redo_stack: &mut Vec<Vec<Mark>>,
+    old_sel: (i32, i32, i32, i32),
+    new_sel: (i32, i32, i32, i32),
+) {
+    let dx = old_sel.0 - new_sel.0;
+    let dy = old_sel.1 - new_sel.1;
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    for m in marks.iter_mut() {
+        shift_mark(m, dx, dy);
+    }
+    for stack in [undo_stack, redo_stack] {
+        for snapshot in stack.iter_mut() {
+            for m in snapshot.iter_mut() {
+                shift_mark(m, dx, dy);
+            }
+        }
     }
 }
 

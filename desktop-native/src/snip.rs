@@ -3841,6 +3841,13 @@ mod tests {
         assert_eq!(dragged(0, (110, 110), (111, 111), &[]), "");
         // 拖出选区外的部分被裁进来，不留下越界的笔
         assert_eq!(dragged(0, (0, 0), (400, 400), &[]), "rect:0,0,200,200");
+        // 箭头/画笔拖出选区也要裁进来：GDI 会把越界部分裁掉，箭头部丢了就成无头线段，
+        // mark_bbox 越界还会让 move_mark 的位移算错。
+        assert_eq!(
+            dragged(1, (150, 150), (500, 150), &[]),
+            "arrow:50,50,200,50"
+        );
+        assert_eq!(dragged(1, (50, 50), (150, 150), &[]), "arrow:0,0,50,50");
         assert_eq!(
             dragged(2, (100, 100), (103, 104), &[(1, 2), (3, 4)]),
             "pen:2"
@@ -3848,6 +3855,100 @@ mod tests {
         assert_eq!(dragged(2, (100, 100), (103, 104), &[]), "");
         // 文字工具不在这里成笔（由 EDIT 提交）
         assert_eq!(dragged(5, (110, 110), (210, 190), &[]), "");
+    }
+
+    #[test]
+    fn arrow_and_pen_points_stay_inside_the_selection() {
+        let sel = (100, 100, 300, 300);
+        match shape_from_drag(1, (150, 150), (500, 150), &[], sel) {
+            Some(Shape::Arrow(x0, y0, x1, y1)) => {
+                assert_eq!(
+                    (x0, y0, x1, y1),
+                    (50, 50, 200, 50),
+                    "箭头两端点夹进选区本地 200x200"
+                );
+            }
+            other => panic!("应得到夹进选区的箭头: {other:?}"),
+        }
+        match shape_from_drag(
+            2,
+            (100, 100),
+            (103, 104),
+            &[(-5, 2), (3, 400), (150, 150)],
+            sel,
+        ) {
+            Some(Shape::Pen(pts)) => assert_eq!(
+                pts,
+                vec![(0, 2), (3, 200), (150, 150)],
+                "画笔每个点都夹进 [0,200]x[0,200]"
+            ),
+            other => panic!("应得到夹进选区的画笔: {other:?}"),
+        }
+    }
+
+    /// 选区搬动/改大小后笔迹必须跟着同一块底图像素走：本地坐标反向平移，
+    /// 撤销/重做快照一并平移；只改右/下边（原点不变）时什么都不动。
+    #[test]
+    fn moving_the_selection_keeps_marks_anchored_to_the_same_base_pixels() {
+        let style = Style {
+            rgb: 0,
+            w: 1,
+            font: 12,
+        };
+        let block = |x: i32, y: i32| Mark {
+            shape: Shape::Block(x, y, 20, 20),
+            style,
+        };
+        let mut marks = vec![block(10, 10)];
+        let mut undo_stack = vec![vec![block(10, 10)], vec![block(12, 10)]];
+        let mut redo_stack = vec![vec![block(11, 10)]];
+        // 选区右移 1、下移 2：本地坐标左移 1、上移 2，底图上那块仍盖在原来的像素上。
+        reanchor_marks(
+            &mut marks,
+            &mut undo_stack,
+            &mut redo_stack,
+            (100, 100, 300, 300),
+            (101, 102, 301, 302),
+        );
+        let pos = |m: &Mark| match &m.shape {
+            Shape::Block(x, y, ..) => (*x, *y),
+            other => panic!("应是色块: {other:?}"),
+        };
+        assert_eq!(pos(&marks[0]), (9, 8));
+        assert_eq!(pos(&undo_stack[0][0]), (9, 8), "撤销快照也要换到新坐标系");
+        assert_eq!(pos(&undo_stack[1][0]), (11, 8));
+        assert_eq!(pos(&redo_stack[0][0]), (10, 8), "重做快照也要换到新坐标系");
+
+        // 只改右/下边（grow_rect 这类）原点不变：笔迹原样不动。
+        reanchor_marks(
+            &mut marks,
+            &mut undo_stack,
+            &mut redo_stack,
+            (101, 102, 301, 302),
+            (101, 102, 330, 340),
+        );
+        assert_eq!(pos(&marks[0]), (9, 8));
+        assert_eq!(pos(&undo_stack[1][0]), (11, 8));
+
+        // 其它形状按同一平移量整体挪：箭头两端、画笔每个点、文字锚点。
+        let mut arrow = Mark {
+            shape: Shape::Arrow(1, 2, 3, 4),
+            style,
+        };
+        shift_mark(&mut arrow, 5, -6);
+        assert!(matches!(arrow.shape, Shape::Arrow(6, -4, 8, -2)));
+        let mut pen = Mark {
+            shape: Shape::Pen(vec![(1, 2), (3, 4)]),
+            style,
+        };
+        shift_mark(&mut pen, 5, -6);
+        assert!(matches!(&pen.shape, Shape::Pen(p) if p == &vec![(6, -4), (8, -2)]));
+        let mut txt = Mark {
+            shape: Shape::Text(5, 6, "字".to_string()),
+            style,
+        };
+        shift_mark(&mut txt, 5, -6);
+        assert!(matches!(&txt.shape, Shape::Text(10, 0, t) if t == "字"));
     }
 
     fn shape_id(s: Shape) -> String {
