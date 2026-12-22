@@ -213,6 +213,49 @@ fn the_scale_stays_inside_its_bounds() {
     assert!(PIN_ZOOM_STEPS.contains(&1.0), "档表里丢了 100% 这一档");
 }
 
+/// 拖动中失去鼠标捕获或窗口被销毁：不会再有 WM_LBUTTONUP，必须当场清掉这张贴图的
+/// 拖动状态；否则回到该窗口后普通悬停鼠标移动就会继续把它拖走。
+#[test]
+fn losing_capture_or_destroying_a_pin_clears_only_its_drag_state() {
+    let _serial = probe_guard();
+    let drag = |hwnd: isize| PinDrag {
+        hwnd,
+        origin: (0, 0),
+        press: (10, 10),
+        last: (0, 0),
+    };
+    *PIN_DRAG.lock().unwrap() = Some(drag(101));
+    clear_pin_drag_for(202);
+    assert!(
+        PIN_DRAG.lock().unwrap().is_some(),
+        "清另一个窗口的拖动不能误伤当前这张贴图"
+    );
+    clear_pin_drag_for(101);
+    assert!(
+        PIN_DRAG.lock().unwrap().is_none(),
+        "捕获丢失/窗口销毁后拖动状态没清：之后普通悬停也会拖动贴图"
+    );
+
+    // 接线腿：两个会「永远等不到 WM_LBUTTONUP」的出口都要清，不能只在收尾那支清。
+    let src = crate::src_scan_util::prod_src();
+    let at = src.find("fn pin_proc(").expect("pin_proc 不见了");
+    let body = &src[at..at + src[at..].find("\n}").expect("pin_proc 没收尾")];
+    for needle in ["WM_CAPTURECHANGED =>", "WM_LBUTTONUP =>", "WM_DESTROY =>"] {
+        let pos = body
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} 不见了"));
+        let tail = &body[pos..];
+        let next_arm = tail[needle.len()..]
+            .find("\n            WM_")
+            .map(|i| i + needle.len())
+            .unwrap_or(tail.len());
+        assert!(
+            tail[..next_arm].contains("clear_pin_drag_for(hwnd.0 as isize)"),
+            "{needle} 没清掉这张贴图的拖动状态"
+        );
+    }
+}
+
 /// 窗口尺寸 = 原图 × 档；四舍五入后至少 1×1，否则窗口建不出来。
 #[test]
 fn the_window_size_follows_the_scale_and_never_collapses() {

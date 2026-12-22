@@ -256,9 +256,13 @@ pub(crate) unsafe extern "system" fn pin_proc(
             }
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
-                if let Ok(mut d) = PIN_DRAG.lock() {
-                    *d = None;
-                }
+                clear_pin_drag_for(hwnd.0 as isize);
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                // 拖动途中被 Alt+Tab/别的窗口抢走捕获：收不到 WM_LBUTTONUP，
+                // 必须在这里结束拖动，否则之后普通悬停也会把贴图跟着光标搬走。
+                clear_pin_drag_for(hwnd.0 as isize);
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -288,6 +292,8 @@ pub(crate) unsafe extern "system" fn pin_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
+                // 拖动中销毁窗口/句柄会被系统复用：这一张的拖动状态不能留给下一张。
+                clear_pin_drag_for(hwnd.0 as isize);
                 if let Ok(mut v) = PINS.lock() {
                     v.retain(|p| p.hwnd != hwnd.0 as isize);
                 }

@@ -74,6 +74,16 @@ pub(crate) fn probe_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 pub(crate) static PIN_DRAG: Mutex<Option<PinDrag>> = Mutex::new(None);
 
+/// 只清掉属于这个窗口的拖动状态。失去鼠标捕获/窗口销毁时调用：此时不会再有
+/// `WM_LBUTTONUP` 送来，留着旧状态会让鼠标以后只要移过贴图就继续把它拖走。
+pub(crate) fn clear_pin_drag_for(hwnd: isize) {
+    if let Ok(mut drag) = PIN_DRAG.lock() {
+        if drag.is_some_and(|d| d.hwnd == hwnd) {
+            *drag = None;
+        }
+    }
+}
+
 /// 悬停在哪张贴图上：只有它显示 ✕（旧 Webview 版同一口径 —— 不悬停时不拿关闭按钮抢画面）。
 pub(crate) static PIN_HOVER: Mutex<Option<isize>> = Mutex::new(None);
 
