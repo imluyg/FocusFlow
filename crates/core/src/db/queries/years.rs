@@ -261,25 +261,38 @@ pub(crate) fn window_start_and_years(
     today: chrono::NaiveDate,
     days: i64,
     year: Option<i32>,
-) -> (chrono::NaiveDate, Vec<i32>) {
+) -> (chrono::NaiveDate, Vec<i32>, Option<String>) {
     let (start, _end) = window_bounds(today, days, year);
-    let mut years: Vec<i32> = match year {
-        Some(y) => vec![y],
-        None => {
-            let span: Vec<i32> = (start.year()..=today.year()).collect();
-            let available: std::collections::HashSet<i32> = available_years().into_iter().collect();
-            let f: Vec<i32> = span.into_iter().filter(|y| available.contains(y)).collect();
-            // 一年都没有（首启、还没建库）：交回今年，读出来就是全零 —— 这是正确答案，
-            // 不是"读不出来"，所以上面那道闸也不把"文件不存在"算成坏年份。
-            if f.is_empty() {
-                vec![today.year()]
-            } else {
-                f
+    let (mut years, list_gap): (Vec<i32>, Option<String>) = match year {
+        Some(y) => (vec![y], None),
+        None => match try_available_years() {
+            Ok(available) => {
+                let span: Vec<i32> = (start.year()..=today.year()).collect();
+                let set: std::collections::HashSet<i32> = available.into_iter().collect();
+                let f: Vec<i32> = span.into_iter().filter(|y| set.contains(y)).collect();
+                // 一年都没有（首启、还没建库）：交回今年，读出来就是全零 —— 这是正确答案，
+                // 不是"读不出来"，所以上面那道闸也不把"文件不存在"算成坏年份。
+                if f.is_empty() {
+                    (vec![today.year()], None)
+                } else {
+                    (f, None)
+                }
             }
-        }
+            // 目录读不出来 ≠ 没有历史：不能折成空名单/只读今年还声称读全了。
+            // 按日期跨度覆盖的年份去问（各自仍过三态闸），同时把名单缺口交回调用方。
+            Err(e) => {
+                let span: Vec<i32> = (start.year()..=today.year()).collect();
+                (
+                    span,
+                    Some(format!(
+                        "年度库名单读不出来（{e}）—— 这一趟按日期跨度读取，窗口里没列出的年份不会计入"
+                    )),
+                )
+            }
+        },
     };
     years.sort_unstable();
-    (start, years)
+    (start, years, list_gap)
 }
 
 /// 只问「这次读数会碰到的那几个库」读不读得动 —— 打卡条看的是近 370 天，
@@ -289,10 +302,19 @@ pub(crate) fn window_start_and_years(
 /// 闸与读数各取一次"今天"：跨过午夜那一瞬两边的年份清单可能差一年，后果是这一次刷新被
 /// 多拦或漏拦一次，下一次自动重试就一致了 —— 比"为了对齐把两次取时刻做成共享状态"便宜。
 pub fn check_daily_counts_readable(days: i64, year: Option<i32>) -> anyhow::Result<Vec<i32>> {
-    let years = window_start_and_years(Local::now().date_naive(), days, year).1;
+    let (_, years, list_gap) = window_start_and_years(Local::now().date_naive(), days, year);
     let bad = unopenable_years(&years);
+    let mut issues: Vec<String> = Vec::new();
+    if let Some(gap) = list_gap {
+        issues.push(gap);
+    }
     if !bad.is_empty() {
-        anyhow::bail!("这些年度库打不开，那几年的计数不会出现在结果里: {bad:?}");
+        issues.push(format!(
+            "这些年度库打不开，那几年的计数不会出现在结果里: {bad:?}"
+        ));
+    }
+    if !issues.is_empty() {
+        anyhow::bail!("{}", issues.join("；"));
     }
     Ok(years)
 }

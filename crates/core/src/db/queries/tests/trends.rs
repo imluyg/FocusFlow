@@ -134,6 +134,96 @@ fn the_alltime_year_list_failure_is_a_gap_not_an_empty_answer() {
     );
 }
 
+/// 窗口读数（每日两段/每小时/打卡闸）和有限周期的排行也共享同一份年度名单：
+/// read_dir 失败时不能悄悄只读当年或按空名单跳过，必须把「名单读不出来」带出来；
+/// 目录恢复后同一入口要重新读全（反向腿）。
+#[test]
+fn window_queries_and_gates_report_year_list_failure_instead_of_silent_zero() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("window_year_list_fail");
+    let data = paths::data_dir();
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::write(&data, b"not a directory").expect("把数据目录位置占成文件");
+    invalidate_years_cache();
+    connection::clear_ro_cache();
+
+    let daily = daily_counts_totals(30, None);
+    assert_eq!(daily.series.len(), 30, "窗口仍补齐日期，只是数不可信");
+    assert!(
+        daily
+            .unreadable
+            .iter()
+            .any(|g| g.contains("年度库名单读不出来")),
+        "每日趋势不能把名单失败折成全零而不报缺口: {:?}",
+        daily.unreadable
+    );
+    let (goal, goal_trend) = daily_counts_windows(30, 370);
+    assert!(
+        goal_trend
+            .unreadable
+            .iter()
+            .any(|g| g.contains("年度库名单读不出来")),
+        "打卡条/宽段也必须带名单缺口: {:?}",
+        goal_trend.unreadable
+    );
+    assert!(goal
+        .unreadable
+        .iter()
+        .any(|g| g.contains("年度库名单读不出来")));
+
+    let hourly = hourly_window_totals(30, None);
+    assert_eq!(hourly.hours.len(), 24);
+    assert!(
+        hourly
+            .unreadable
+            .iter()
+            .any(|g| g.contains("年度库名单读不出来")),
+        "小时分布不能把名单失败说成没有数据: {:?}",
+        hourly.unreadable
+    );
+
+    let gate = check_daily_counts_readable(30, None)
+        .expect_err("名单列不出来时打卡闸必须拒绝，不能把连续打卡念成 0 天");
+    assert!(gate.to_string().contains("年度库名单读不出来"), "{gate}");
+
+    let rank = stats_totals(Some(7), None);
+    assert!(
+        rank.unreadable.iter().any(|g| g.contains("年度库列不出来")),
+        "有限周期的排行也丢了名单缺口: {:?}",
+        rank.unreadable
+    );
+
+    // 反向腿：恢复成真实目录并放一个能读的今年库，同一批入口要回到无缺口。
+    std::fs::remove_file(&data).expect("移走占位文件");
+    std::fs::create_dir_all(&data).expect("重建数据目录");
+    let year = Local::now().year();
+    let dk = day_key_of_date(Local::now().date_naive());
+    {
+        let conn = connection::open_rw(&paths::year_db_path(year)).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count, seconds) VALUES (?1, 2, 5)",
+            [dk],
+        )
+        .unwrap();
+    }
+    invalidate_years_cache();
+    connection::clear_ro_cache();
+    let daily_ok = daily_counts_totals(30, None);
+    assert!(
+        daily_ok.unreadable.is_empty(),
+        "名单读得出来之后不该还挂着缺口: {:?}",
+        daily_ok.unreadable
+    );
+    assert!(
+        daily_ok.series.iter().any(|(_, c)| *c > 0),
+        "恢复后今天的计数应回来"
+    );
+    assert!(check_daily_counts_readable(30, None).is_ok());
+    let rank_ok = stats_totals(Some(7), None);
+    assert!(rank_ok.unreadable.is_empty(), "{:?}", rank_ok.unreadable);
+}
+
 /// 含当天共 N 天：N=1 只含今天，N=200 跨 200 个日期。
 #[test]
 fn daily_counts_span_includes_today() {

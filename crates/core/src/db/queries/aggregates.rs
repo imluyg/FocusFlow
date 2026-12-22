@@ -262,7 +262,7 @@ fn read_daily_pair_of(
     // 窗口起止要一起按 `year` 收口：`year=Some(y)` 时终点是“那一年的最后一天”
     // （今年就是今天），起点再往前钳到该年 1-1。
     let (start, end) = years::window_bounds(today, wide_days, year);
-    let years_to_query = window_start_and_years(today, wide_days, year).1;
+    let (_, years_to_query, wide_list_gap) = window_start_and_years(today, wide_days, year);
     let start_dk = day_key_of_date(start);
     let end_dk = day_key_of_date(end);
     let span = (end_dk - start_dk + 1).max(0);
@@ -296,11 +296,8 @@ fn read_daily_pair_of(
     }
 
     let small_start_dk = day_key_of_date(years::window_bounds(today, small_days, year).0);
-    let small_years: std::collections::HashSet<i32> =
-        window_start_and_years(today, small_days, year)
-            .1
-            .into_iter()
-            .collect();
+    let (_, small_years_list, small_list_gap) = window_start_and_years(today, small_days, year);
+    let small_years: std::collections::HashSet<i32> = small_years_list.into_iter().collect();
     let mut small_series: Vec<(String, i64)> = Vec::with_capacity(small_days as usize);
     let mut wide_series: Vec<(String, i64)> = Vec::with_capacity(daily_map.len());
     for (dk, c) in daily_map {
@@ -314,18 +311,26 @@ fn read_daily_pair_of(
     }
     small_series.sort();
     wide_series.sort();
+    let mut small_unreadable: Vec<String> = gaps
+        .iter()
+        .filter(|(y, _)| small_years.contains(y))
+        .map(|(_, s)| s.clone())
+        .collect();
+    if let Some(gap) = small_list_gap {
+        small_unreadable.push(gap);
+    }
+    let mut wide_unreadable: Vec<String> = gaps.into_iter().map(|(_, s)| s).collect();
+    if let Some(gap) = wide_list_gap {
+        wide_unreadable.push(gap);
+    }
     (
         DailyTotals {
             series: small_series,
-            unreadable: gaps
-                .iter()
-                .filter(|(y, _)| small_years.contains(y))
-                .map(|(_, s)| s.clone())
-                .collect(),
+            unreadable: small_unreadable,
         },
         DailyTotals {
             series: wide_series,
-            unreadable: gaps.into_iter().map(|(_, s)| s).collect(),
+            unreadable: wide_unreadable,
         },
     )
 }
@@ -548,7 +553,7 @@ pub fn hourly_window_totals(days: i64, year: Option<i32>) -> HourlyTotals {
     let today = Local::now().date_naive();
     let days = clamp_query_days(days);
     let (start, end) = years::window_bounds(today, days, year);
-    let years_to_query = window_start_and_years(today, days, year).1;
+    let (_, years_to_query, list_gap) = window_start_and_years(today, days, year);
     let start_dk = day_key_of_date(start);
     let end_dk = day_key_of_date(end);
     let mut hours = vec![0i64; 24];
@@ -574,9 +579,13 @@ pub fn hourly_window_totals(days: i64, year: Option<i32>) -> HourlyTotals {
         }
     }
     // 每小时图只有一段窗口，用不着按年份分头交回 ⇒ 把年份这一格就地抹掉
+    let mut unreadable: Vec<String> = gaps.into_iter().map(|(_, s)| s).collect();
+    if let Some(gap) = list_gap {
+        unreadable.push(gap);
+    }
     HourlyTotals {
         hours,
-        unreadable: gaps.into_iter().map(|(_, s)| s).collect(),
+        unreadable,
         rhythm,
     }
 }
