@@ -735,7 +735,7 @@ pub(super) fn push_history_snapshot(stack: &mut Vec<Vec<Mark>>, snapshot: Vec<Ma
 /// 同一块底图像素：标注存的是选区本地坐标，原点右移 d 时本地 x 要减 d。
 /// 撤销/重做栈里的快照也是旧坐标系下的笔迹，一并平移，撤销才不会把笔迹甩回别处。
 pub(super) fn reanchor_marks(
-    marks: &mut Vec<Mark>,
+    marks: &mut [Mark],
     undo_stack: &mut Vec<Vec<Mark>>,
     redo_stack: &mut Vec<Vec<Mark>>,
     old_sel: (i32, i32, i32, i32),

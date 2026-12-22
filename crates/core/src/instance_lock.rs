@@ -1,6 +1,6 @@
 //! 原生端单实例互斥体的命名（desktop-native 启动抢锁、CLI --reset/--restore 做破坏性操作前检查）。
 //!
-//! 名字规则只能有一份：原生端改成按当前用户 SID 区分（Global\FocusFlow.Native.P0.<SID>，
+//! 名字规则只能有一份：原生端改成按当前用户 SID 区分（`Global\FocusFlow.Native.P0.<SID>`，
 //! Global 建不出来回退 Local\，自动验收可用 FOCUSFLOW_INSTANCE_SUFFIX 加后缀）之后，
 //! CLI 仍去抢无后缀的 Global\FocusFlow.Native.P0 —— 它永远抢得到，也就永远拦不住
 //! 正在运行的原生程序。两边共用本模块的命名与 SID 读取。
