@@ -256,6 +256,15 @@ fn from_value(v: &Value, where_path: &std::path::Path) -> Prefs {
         );
         return blocked(where_path, &why);
     }
+    if let Some(budget) = obj.get("budget") {
+        if let Some(why) = budget_shape_issue(budget) {
+            tracing::warn!(
+                "记账偏好文件的预算形状不对（{}）：{why}",
+                where_path.display()
+            );
+            return blocked(where_path, &why);
+        }
+    }
     if let Some(t @ ("支出" | "收入")) = obj.get("last_type").and_then(Value::as_str) {
         prefs.last_type = t.to_string();
     }
@@ -276,6 +285,31 @@ fn json_kind(v: &Value) -> &'static str {
         Value::Array(_) => "数组",
         Value::Object(_) => "对象",
     }
+}
+
+/// 预算对象里的两个子字段形状：容器类型不对或 total 不是有限数字（数字串也收）。
+/// 负数仍按原口径归 0，不在这里挡；`cats` 内单条值仍按旧口径逐条筛选。
+fn budget_shape_issue(v: &Value) -> Option<String> {
+    let obj = v.as_object()?;
+    if let Some(total) = obj.get("total") {
+        let valid = match total {
+            Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+            Value::String(s) => s.trim().parse::<f64>().ok().is_some_and(f64::is_finite),
+            _ => false,
+        };
+        if !valid {
+            return Some(format!(
+                "budget.total 应为数字，实际是{}（数字串也行）",
+                json_kind(total)
+            ));
+        }
+    }
+    if let Some(cats) = obj.get("cats") {
+        if !cats.is_object() {
+            return Some(format!("budget.cats 应为对象，实际是{}", json_kind(cats)));
+        }
+    }
+    None
 }
 
 /// 模板数组：逐条校验、超过上限的按坏条目计。

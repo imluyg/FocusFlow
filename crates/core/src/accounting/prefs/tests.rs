@@ -231,6 +231,44 @@ fn wrong_typed_sections_are_reported_and_not_overwritten() {
     }
 }
 
+/// 预算对象内部字段形状写错（total 为对象、cats 为数组）同样不能静默归 0/空表
+/// 后被下一次保存覆盖；数字串和负数仍按原口径收。
+#[test]
+fn budget_nested_shapes_are_reported_and_numeric_strings_still_work() {
+    let (_lock, _tmp) = isolated("acc_prefs_budget_shape_ok");
+    write_legacy(r#"{ "budget": { "total": "300", "cats": { "餐饮": "12.5" } } }"#);
+    let ok = load();
+    assert_eq!(ok.budget.total, 300.0, "总预算数字串按数字收");
+    assert_eq!(ok.budget.cats.get("餐饮"), Some(&12.5));
+    assert_eq!(ok.budget_gap, "");
+    assert!(ok.write_blocked.is_none(), "合法数字串不应触发写屏障");
+
+    for (tag, json, bad) in [
+        (
+            "acc_prefs_budget_total_obj",
+            r#"{"budget":{"total":{"x":1}}}"#,
+            "budget.total 应为数字，实际是对象",
+        ),
+        (
+            "acc_prefs_budget_cats_arr",
+            r#"{"budget":{"cats":["餐饮"]}}"#,
+            "budget.cats 应为对象，实际是数组",
+        ),
+    ] {
+        let (_lock2, _tmp2) = isolated(tag);
+        std::fs::write(path(), json).unwrap();
+        let prefs = load();
+        assert!(
+            prefs.budget_gap.contains("预算这次没读出来") && prefs.budget_gap.contains(bad),
+            "预算内部形状不对要说明原因：{}",
+            prefs.budget_gap
+        );
+        assert!(prefs.write_blocked.is_some());
+        assert!(prefs.save().is_err(), "形状不对时保存要拒绝");
+        assert_eq!(std::fs::read_to_string(path()).unwrap(), json);
+    }
+}
+
 /// 模板逐条校验 + 20 条上限：收下的都能一键记账。
 #[test]
 fn templates_need_name_item_amount_and_type_and_stop_at_twenty() {
