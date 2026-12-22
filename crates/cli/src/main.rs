@@ -976,7 +976,6 @@ fn export_csv(
     stats: &std::collections::HashMap<String, i64>,
     period_label: &str,
 ) -> Result<(), String> {
-    use std::io::Write;
     let mut sorted: Vec<(&String, &i64)> = stats.iter().collect();
     sorted.sort_by(|a, b| cmp_rank_desc(a.0, a.1, b.0, b.1));
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -999,13 +998,12 @@ fn export_csv(
         // 键名可能来自导入的旧库（含逗号/引号/公式前缀），必须转义，否则 CSV 串列
         out.push_str(&format!("{rank},{},{count},{percent}\n", csv_field(key)));
     }
-    let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(path)?;
-        // 带 BOM，Excel 打开中文不乱码
-        f.write_all(b"\xef\xbb\xbf")?;
-        f.write_all(out.as_bytes())
-    })();
-    written.map_err(|e| format!("写 {} 失败: {e}", path.display()))
+    // 带 BOM（Excel 打开中文不乱码），整份内容一次原子替换：直接建文件会先
+    // 截断上一份可用报告，写盘中途失败（盘满/配额）时旧报告就找不回来了。
+    let mut body = String::from("\u{feff}");
+    body.push_str(&out);
+    focusflow_core::config::atomic_write(path, &body)
+        .map_err(|e| format!("写 {} 失败: {e:#}", path.display()))
 }
 
 fn export_html(
@@ -1072,7 +1070,9 @@ fn export_html(
 </html>"#,
         fmt_thousands(total)
     );
-    std::fs::write(path, html).map_err(|e| format!("写 {} 失败: {e}", path.display()))
+    // 与 CSV / 桌面端同一份原子写：已有报告只能在整份新内容落成后才会被替换。
+    focusflow_core::config::atomic_write(path, &html)
+        .map_err(|e| format!("写 {} 失败: {e:#}", path.display()))
 }
 
 /// `--reset` 在向人要确认**之前**必须先看清要清哪些库（三种结局；纯函数好钉住）。
@@ -1776,6 +1776,12 @@ mod tests {
         export_html(&html, 10, &stats, "最近 30 天").expect("HTML 导出应成功");
 
         let csv_text = std::fs::read_to_string(&csv).expect("读 CSV");
+        assert!(
+            std::fs::read(&csv)
+                .expect("读 CSV 字节")
+                .starts_with(&[0xEF, 0xBB, 0xBF]),
+            "CSV 仍要带 UTF-8 BOM（Excel 中文不乱码）"
+        );
         // 文件里那个周期名必须就是调用方交来的那一个：以前两处都写死「总计」，
         // 于是 `--export csv 30` 产出的文件自称总计、装的却是 30 天
         assert!(
@@ -1894,6 +1900,30 @@ mod tests {
         let e2 = export_html(&blocked_html, 7, &stats, "总计").expect_err("同上");
         assert!(e2.contains("out.html"), "实得: {e2}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// CLI 两条导出也必须走原子写：直接 `File::create`/`fs::write` 会先截断上一份
+    /// 可用报告，写盘中途失败时旧报告已被毁掉。扫描范围不含测试模块本身。
+    #[test]
+    fn cli_exports_replace_reports_atomically() {
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find("mod tests").expect("测试模块的起点找不到了")];
+        for (name, next) in [
+            ("fn export_csv(", "fn export_html("),
+            ("fn export_html(", "/// `--reset` 在向人要确认"),
+        ] {
+            let at = prod.find(name).unwrap_or_else(|| panic!("{name} 不见了"));
+            let end = prod[at..].find(next).map(|i| at + i).unwrap_or(prod.len());
+            let body = &prod[at..end];
+            assert!(
+                body.contains("focusflow_core::config::atomic_write(path"),
+                "{name} 没有走原子写，写盘中途失败会毁掉旧报告"
+            );
+            assert!(
+                !body.contains("File::create") && !body.contains("std::fs::write"),
+                "{name} 里还留着直接截断目标的写法"
+            );
+        }
     }
 
     /// 「已删除 N 条」只能在**没有失败项**的时候说。
