@@ -1129,7 +1129,7 @@ fn try_acquire_mutex(name: &[u16]) -> Result<Option<windows::Win32::Foundation::
     Ok(Some(handle))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn lock_native_instance(name: &[u16]) -> Result<ResetMutexGuard, String> {
     match try_acquire_mutex(name)? {
         Some(handle) => Ok(ResetMutexGuard(vec![handle])),
