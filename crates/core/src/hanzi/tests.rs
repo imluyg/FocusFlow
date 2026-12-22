@@ -1531,6 +1531,54 @@ fn store_clear_before_and_clear_all_respect_the_boundary_and_keep_the_file() {
     crate::db::connection::clear_aux_cache();
 }
 
+/// 路径状态查询失败（权限/IO/非法路径）不等于「库尚未生成」：读接口必须报错，
+/// 清理/探测不得返回 0 行或 false 让界面/报告把失败当「没数据/已清空」。
+#[test]
+fn store_metadata_failures_are_not_read_as_missing_or_zero() {
+    use super::store::{clear_all, clear_before, has_rows_before, query_period, query_totals};
+    // 嵌 NUL 的路径在 metadata 上是 InvalidInput（不是 NotFound），作为不可读路径夹具。
+    let broken = std::path::Path::new("bad\0name/focusflow_hanzi.db");
+    assert!(
+        has_rows_before(broken, "2026-12-01").is_err(),
+        "探测失败不能回 false（清理会以为没东西可清）"
+    );
+    assert!(
+        clear_before(broken, "2026-12-01").is_err(),
+        "清理失败不能回 0 行"
+    );
+    assert!(clear_all(broken).is_err(), "清空失败不能回 0 行");
+    assert!(
+        query_totals(broken, None, "2026-12-19").is_err(),
+        "今日/累计读取失败不能折成「库尚未生成」"
+    );
+    assert!(
+        query_period(broken, None, "2026-12-19", 10).is_err(),
+        "周期读取失败不能折成空统计"
+    );
+
+    let msg = query_period(broken, None, "2026-12-19", 10)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        msg.contains("文件状态读不出来"),
+        "错误要说清卡在查库文件状态这一步: {msg}"
+    );
+
+    // 真不存在仍保持安静返回「没建过」的口径（不能把首启读成错误）。
+    let lock = crate::paths::test_app_dir_lock();
+    let dir = crate::paths::test_app_dir("hanzi_store_absent");
+    let absent = dir.path().join("data/focusflow_hanzi.db");
+    assert!(query_totals(&absent, None, "2026-12-19").unwrap().is_none());
+    assert!(query_period(&absent, None, "2026-12-19", 10)
+        .unwrap()
+        .is_none());
+    assert!(!has_rows_before(&absent, "2026-12-01").unwrap());
+    assert_eq!(clear_before(&absent, "2026-12-01").unwrap(), 0);
+    assert_eq!(clear_all(&absent).unwrap(), 0);
+    assert!(!absent.exists(), "确认不存在时不得顺手建库");
+    drop(lock);
+}
+
 #[test]
 fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
     use crate::hanzi::{CaptureHealth, CaptureSkip, CaptureStatus};

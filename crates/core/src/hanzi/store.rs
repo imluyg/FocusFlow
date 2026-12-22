@@ -88,15 +88,15 @@ pub fn record_count(
 
 /// 清理接口共用的一步：库文件存在就借连接、补表（文件在但表被手工删过也能恢复），
 /// 再按 `sql` 删行并交回真正删掉的行数。库文件不存在返回 `Ok(0)`，绝不为清理建库。
-fn clear_rows(path: &Path, sql: &str, cutoff_day: Option<&str>) -> rusqlite::Result<usize> {
-    if !path.is_file() {
+fn clear_rows(path: &Path, sql: &str, cutoff_day: Option<&str>) -> anyhow::Result<usize> {
+    if missing_confirmed(path)? {
         return Ok(0);
     }
     let conn = aux_conn(path, configure)?;
     conn.execute_batch(SCHEMA)?;
     match cutoff_day {
-        Some(day) => conn.execute(sql, params![day]),
-        None => conn.execute(sql, []),
+        Some(day) => Ok(conn.execute(sql, params![day])?),
+        None => Ok(conn.execute(sql, [])?),
     }
 }
 
@@ -104,7 +104,7 @@ fn clear_rows(path: &Path, sql: &str, cutoff_day: Option<&str>) -> rusqlite::Res
 ///
 /// 只动行、不删库文件：采集线程手里的连接保持可用，清理之后继续输入照常计数。
 /// 返回真正删掉的行数；库文件尚未生成时是 0，也不会顺手建出一个空库。
-pub fn clear_before(path: &Path, cutoff_day: &str) -> rusqlite::Result<usize> {
+pub fn clear_before(path: &Path, cutoff_day: &str) -> anyhow::Result<usize> {
     clear_rows(
         path,
         "DELETE FROM hanzi_counts WHERE day < ?1",
@@ -113,14 +113,14 @@ pub fn clear_before(path: &Path, cutoff_day: &str) -> rusqlite::Result<usize> {
 }
 
 /// 清空全部汉字计数行（"重置统计"用）。同样只删行、不删库文件；返回删掉的行数。
-pub fn clear_all(path: &Path) -> rusqlite::Result<usize> {
+pub fn clear_all(path: &Path) -> anyhow::Result<usize> {
     clear_rows(path, "DELETE FROM hanzi_counts", None)
 }
 
 /// 库里有没有严格早于 `cutoff_day` 的行（决定清理前要不要拍快照）。
 /// 库文件不存在或没有表都算没有；有表却查不动时把错误交回去，不静默当成没有。
-pub fn has_rows_before(path: &Path, cutoff_day: &str) -> rusqlite::Result<bool> {
-    if !path.is_file() {
+pub fn has_rows_before(path: &Path, cutoff_day: &str) -> anyhow::Result<bool> {
+    if missing_confirmed(path)? {
         return Ok(false);
     }
     let conn = aux_conn(path, configure)?;
@@ -160,8 +160,8 @@ pub fn query_totals(
     path: &Path,
     from_day: Option<&str>,
     to_day: &str,
-) -> rusqlite::Result<Option<(u64, u32)>> {
-    if !path.is_file() {
+) -> anyhow::Result<Option<(u64, u32)>> {
+    if missing_confirmed(path)? {
         return Ok(None);
     }
     let conn = aux_conn(path, configure)?;
@@ -182,8 +182,8 @@ pub fn query_period(
     from_day: Option<&str>,
     to_day: &str,
     app_limit: usize,
-) -> rusqlite::Result<Option<PeriodStats>> {
-    if !path.is_file() {
+) -> anyhow::Result<Option<PeriodStats>> {
+    if missing_confirmed(path)? {
         return Ok(None);
     }
     let conn = aux_conn(path, configure)?;
@@ -249,4 +249,18 @@ pub fn query_period(
         by_app,
         by_hour,
     }))
+}
+
+/// 汉字统计库是不是**确认不存在**。`Path::is_file()` 把权限/IO/路径错误全折成
+/// `false`，调用方于是把「库这次读不动」当成「没建过/0 行」，清理还会报成功。
+/// 只有 `NotFound` 算不存在；其它错误交回调用方点名。
+fn missing_confirmed(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(!meta.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(anyhow::anyhow!(
+            "{} 的文件状态读不出来（{e}）",
+            path.display()
+        )),
+    }
 }
