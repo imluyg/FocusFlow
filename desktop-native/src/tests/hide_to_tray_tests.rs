@@ -249,6 +249,44 @@ fn minimizing_drops_the_render_target_and_restoring_draws() {
     );
 }
 
+/// 收进托盘或最小化必须撤掉带预演读数的确认框和待二次确认的破坏性按钮：
+/// 唤回后若还弹着旧确认框，直接确认就会按藏起来前的过期计划清文件/恢复备份。
+#[test]
+fn hiding_or_minimizing_cancels_stale_settings_confirmations() {
+    let src = crate::src_scan_util::prod_src();
+    let at = src
+        .find("fn hide_to_tray(app: &mut App, hwnd: HWND)")
+        .expect("hide_to_tray 不见了");
+    let body = &src[at..at + src[at..].find("\n}").expect("hide_to_tray 没收尾")];
+    assert!(
+        body.contains("app.dismiss_settings_confirmations();"),
+        "收进托盘没有撤掉清理/截图清理/恢复/清空归类的确认态"
+    );
+
+    let at = src.find("WM_SIZE =>").expect("WM_SIZE 不见了");
+    let body = &src[at..at + src[at..].find("WM_ENTERSIZEMOVE").expect("WM_SIZE 没收尾")];
+    assert!(
+        body.contains("app.dismiss_settings_confirmations();"),
+        "最小化没有撤掉带旧预演计划的确认框"
+    );
+
+    let at = src
+        .find("pub(crate) fn dismiss_settings_confirmations(&mut self)")
+        .expect("dismiss_settings_confirmations 不见了");
+    let body = &src[at..at + src[at..].find("\n    }").expect("方法没收尾")];
+    for field in [
+        "self.cleanup_confirm = false;",
+        "self.shot_cleanup = None;",
+        "self.restore_confirm = None;",
+        "self.cats_clear_armed = false;",
+    ] {
+        assert!(
+            body.contains(field),
+            "隐藏/最小化撤确认态的集合漏了 {field}"
+        );
+    }
+}
+
 /// `[gui] render_device` 只有写成 warp 才换软件设备；其它任何值都退回 hardware。
 ///
 /// 这是给"宁可用 CPU 换内存"的机器留的口子（§十六 现量），默认路径必须一个字节不变。

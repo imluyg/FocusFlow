@@ -5,6 +5,18 @@
 use crate::*;
 
 impl App {
+    /// 收进托盘/最小化时把所有破坏性确认态一起撤掉。
+    ///
+    /// 清理确认、截图清理与恢复确认各自带着按下那一刻的预演读数/计划；窗口藏起来后
+    /// 文件与备份可能已变化，唤回时若还弹着旧框，直接确认就会按旧读数执行。
+    /// 「清空应用归类」的第二次点击也属于这一类：藏窗再唤回不算紧接着连点。
+    pub(crate) fn dismiss_settings_confirmations(&mut self) {
+        self.cleanup_confirm = false;
+        self.shot_cleanup = None;
+        self.restore_confirm = None;
+        self.cats_clear_armed = false;
+    }
+
     /// 鼠标移动：排行页更新悬停行，分析页更新悬停键 / 悬停那一格；返回是否需要重画。
     pub(crate) fn on_move(&mut self, hwnd: HWND, px: f32, py: f32) -> bool {
         let mut changed = false;

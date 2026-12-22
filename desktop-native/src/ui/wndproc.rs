@@ -392,10 +392,13 @@ pub(crate) unsafe extern "system" fn wndproc(
         }
         WM_SIZE => {
             if let Some(app) = unsafe { app_ptr(hwnd) } {
+                app.cats_clear_armed = false;
                 // 最小化：窗口长期不可见，把渲染目标放下（与收进托盘同一笔账 —— 目标
                 // 活着就是 40 MB 级别的私有提交）。还原这一拍先把目标建好、画一帧，
                 // 再让后面的 WM_PAINT 交表面，否则用户会看到一闪的空面板。
                 if unsafe { IsIconic(hwnd) }.as_bool() {
+                    // 最小化与收托盘同一笔：确认框的预演读数/计划在藏起来后都会过期。
+                    app.dismiss_settings_confirmations();
                     if app.target.is_some() {
                         app.drop_target();
                         tracing_note("最小化：放下渲染目标");
@@ -442,6 +445,7 @@ pub(crate) unsafe extern "system" fn wndproc(
         }
         WM_ENTERSIZEMOVE => {
             if let Some(app) = unsafe { app_ptr(hwnd) } {
+                app.cats_clear_armed = false;
                 app.in_size_move = true;
                 app.size_at_enter = client_dip_of(hwnd);
             }
@@ -901,6 +905,7 @@ pub(crate) unsafe extern "system" fn wndproc(
         WM_RBUTTONDOWN => {
             // 右键压在"被截断的那一格"上 = 复制它的全文（提示框里看到什么就复制什么）。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
+                app.cats_clear_armed = false;
                 // 应用排行上先问归类菜单：压在行上就开菜单，不落到下面那条复制路上。
                 let s = app.scale(hwnd);
                 let x = (l.0 & 0xFFFF) as u16 as i16 as f32 / s;
@@ -988,6 +993,8 @@ pub(crate) unsafe extern "system" fn wndproc(
         WM_EDIT_CHANGED => {
             // 宿主窗只转"哪个 EDIT 的字变了"；设置搜索框与剪贴板搜索框都在这里分流。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
+                // 开始改搜索词或框内文字：用户已经离开那颗待确认的按钮。
+                app.cats_clear_armed = false;
                 let edit = HWND(w.0 as *mut core::ffi::c_void);
                 match edit_changed_route(
                     edit.0 as isize,
@@ -1077,6 +1084,8 @@ pub(crate) unsafe extern "system" fn wndproc(
             // delta 。
             let delta = ((w.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
             if let Some(app) = unsafe { app_ptr(hwnd) } {
+                // 滚轮只要落到主窗，就不算「紧接着再点同一颗钮」。
+                app.cats_clear_armed = false;
                 // 剪贴板管理页自己有列表：滚轮先给它，别被下面那条"非排行/设置页"的闸吞掉。
                 if app.view == V_CLIPBOARD {
                     let (cw, ch) = app.client_dip(hwnd);
@@ -1203,6 +1212,7 @@ pub(crate) unsafe extern "system" fn wndproc(
         // 是这一族里最容易让人以为"程序吃了我一下键"的形状。
         WM_KILLFOCUS => {
             if let Some(app) = unsafe { app_ptr(hwnd) } {
+                app.cats_clear_armed = false;
                 if app.capturing.take().is_some() {
                     app.status = Some("录入已取消：窗口失去了焦点".to_string());
                     unsafe {
@@ -1215,6 +1225,13 @@ pub(crate) unsafe extern "system" fn wndproc(
         // 录入态要接住 Alt 组合：带 Alt 的那一击系统发的是 `WM_SYSKEYDOWN`，
         // 只接 `WM_KEYDOWN` 的话"ctrl+alt+f1"永远录不出来（而且 Alt 还会顺手叫出菜单）。
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            // 除 Enter（等于激活焦点那一格，下面可能真正点中那颗钮）外，任何按键都撤掉
+            // 「清空归类」的待确认。Enter 的点击仍走 on_click 的同一份连点裁决。
+            if w.0 != 0x0D {
+                if let Some(app) = unsafe { app_ptr(hwnd) } {
+                    app.cats_clear_armed = false;
+                }
+            }
             // 归类菜单开着 = 模态：只认 Esc（关菜单），其余键一律吞掉。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
                 if app.cat_menu.is_some() {
@@ -1379,6 +1396,13 @@ pub(crate) unsafe extern "system" fn wndproc(
             tracing_note("验收消息：退出（走与托盘菜单同一条路）");
             quit_app(hwnd);
             LRESULT(0)
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN => {
+            // 标题栏/边框上的点击不进客户区 on_click：同样算是离开了那颗待确认的按钮。
+            if let Some(app) = unsafe { app_ptr(hwnd) } {
+                app.cats_clear_armed = false;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };

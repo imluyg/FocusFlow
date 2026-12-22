@@ -573,6 +573,8 @@ fn boot_notice(
 /// `WM_DPICHANGED` 走同一条路），代价是唤回面板时重建一次渲染目标，那一下的毫秒数
 /// 由屏证与读数说话，不在这里猜。
 fn hide_to_tray(app: &mut App, hwnd: HWND) {
+    // 确认框里的读数是按下那一刻的：收起期间文件/备份会变，唤回不能照旧计划直接执行。
+    app.dismiss_settings_confirmations();
     // 弹窗没有 owner，主窗藏到托盘时它不会自己跟着藏，必须显式收掉。
     clipboard_popup::hide();
     unsafe {

@@ -302,6 +302,8 @@ impl App {
             total,
             visible,
         });
+        // 拖滚动条这一下被滚动条吃掉、不走 on_click：这里也得撤掉「清空归类」的待确认。
+        self.cats_clear_armed = false;
         unsafe {
             let _ = SetCapture(hwnd);
         }
@@ -583,6 +585,7 @@ impl App {
         self.cleanup_confirm = false;
         self.shot_cleanup = None;
         self.restore_confirm = None;
+        self.cats_clear_armed = false;
         self.kbd_focus = None;
         self.tooltip_ready = false;
         self.tooltip_text = None;

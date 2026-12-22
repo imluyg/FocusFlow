@@ -299,3 +299,59 @@ fn clearing_app_categories_needs_two_consecutive_clicks_on_the_same_button() {
         "清空归类那一支没有用点击前的待确认状态做裁决"
     );
 }
+
+/// 不只鼠标左键：键盘导航、滚轮、改搜索词、右键/非客户区点击与拖滚动条也离开
+/// 那颗待确认的按钮；否则「先点一次清空归类→按方向键/滚一下→再单击一次」会直接执行。
+#[test]
+fn other_inputs_cancel_the_clear_categories_arming() {
+    // 按键/滚轮/右键/非客户区点击都在 `ui/wndproc.rs`：必须扫含 `ui/` 的全集。
+    let prod = crate::src_scan_util::prod_src();
+
+    let at = prod
+        .find("pub(crate) fn switch_view(&mut self, hwnd: HWND, i: usize)")
+        .expect("switch_view 不见了");
+    let body = &prod[at..at + prod[at..].find("\n    }").expect("switch_view 没收尾")];
+    assert!(
+        body.contains("self.cats_clear_armed = false;"),
+        "切视图（方向键/点页签/看板跳转）没有撤掉清空归类的待确认"
+    );
+
+    let at = prod
+        .find("pub(crate) fn begin_scroll_drag(&mut self, hwnd: HWND, px: f32, py: f32)")
+        .expect("begin_scroll_drag 不见了");
+    let body = &prod[at..at
+        + prod[at..]
+            .find("\n    }")
+            .expect("begin_scroll_drag 没收尾")];
+    assert!(
+        body.contains("self.cats_clear_armed = false;"),
+        "拖滚动条不走 on_click，必须自己撤掉清空归类待确认"
+    );
+
+    for (start, end, why) in [
+        (
+            "WM_KEYDOWN | WM_SYSKEYDOWN =>",
+            "WM_CLOSE =>",
+            "键盘导航（除 Enter 激活）",
+        ),
+        ("WM_MOUSEWHEEL =>", "WM_KILLFOCUS =>", "滚轮"),
+        ("WM_EDIT_CHANGED =>", "WM_SNIP_START =>", "改搜索框/输入框"),
+        ("WM_RBUTTONDOWN =>", "WM_CTLCOLOREDIT =>", "右键"),
+        (
+            "WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN =>",
+            "WM_DESTROY =>",
+            "标题栏/边框点击",
+        ),
+    ] {
+        let at = prod
+            .find(start)
+            .unwrap_or_else(|| panic!("{why} 分支不见了"));
+        let tail = &prod[at..];
+        let end_at = tail.find(end).unwrap_or_else(|| panic!("{why} 分支没收尾"));
+        let body = &tail[..end_at];
+        assert!(
+            body.contains("app.cats_clear_armed = false;"),
+            "{why} 没有撤掉清空归类的待确认"
+        );
+    }
+}
