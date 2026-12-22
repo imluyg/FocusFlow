@@ -386,7 +386,10 @@ fn try_read_map(path: &std::path::Path) -> AliasRead {
             return AliasRead::Unreadable;
         }
     };
-    match serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
+    // 用户按模块头注释直接手改这份 JSON 时，记事本 / PowerShell 5.1 会写成带 UTF-8 BOM
+    // 的文件；BOM 不是 JSON 语法，不剥掉就会把合法别名表当损坏并从空表重写。
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    match serde_json::from_slice::<BTreeMap<String, String>>(json) {
         Ok(map) => AliasRead::Good(map),
         Err(e) => {
             tracing::error!("设备别名文件解析失败，原文另存为 .json.bad 后重新开始: {e}");

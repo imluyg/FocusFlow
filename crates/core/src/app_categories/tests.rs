@@ -93,6 +93,34 @@ fn a_corrupt_file_is_kept_as_bad_and_reported() {
     assert_eq!(load().table.get("code.exe"), Some(Category::Neutral));
 }
 
+/// 手改 JSON 时编辑器加了 UTF-8 BOM 不是损坏：必须照常读出，且下一次写入不能丢别的条目。
+#[test]
+fn a_utf8_bom_from_manual_editing_is_not_corruption() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let (_tmp, path) = setup("appcats_bom");
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(br#"{"code.exe":"productive","chat.exe":"distracting"}"#);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let loaded = load();
+    assert!(
+        loaded.note.is_none(),
+        "带 UTF-8 BOM 的合法 JSON 不能被报成损坏: {:?}",
+        loaded.note
+    );
+    assert_eq!(loaded.table.get("code.exe"), Some(Category::Productive));
+    assert_eq!(loaded.table.get("chat.exe"), Some(Category::Distracting));
+
+    set("code.exe", Category::Neutral).unwrap();
+    let t = load().table;
+    assert_eq!(t.get("code.exe"), Some(Category::Neutral));
+    assert_eq!(
+        t.get("chat.exe"),
+        Some(Category::Distracting),
+        "一次归类写回不能把同文件里其余条目抹掉"
+    );
+}
+
 /// 读不出来的文件（这里用"路径是目录"造出来）不许被一次归类写回抹掉。
 #[test]
 fn an_unreadable_file_refuses_the_write() {

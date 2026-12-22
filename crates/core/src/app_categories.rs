@@ -203,7 +203,10 @@ fn try_read(path: &std::path::Path) -> Read {
             return Read::Unreadable;
         }
     };
-    let parsed: Result<BTreeMap<String, String>, _> = serde_json::from_slice(&bytes);
+    // 记事本 / PowerShell 5.1 的 UTF-8 存档会先在开头写 UTF-8 BOM；serde_json 不认它，
+    // 不剥掉就会把一份合法的手改归类文件报成「损坏」，随后一次归类把它整表覆盖掉。
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let parsed: Result<BTreeMap<String, String>, _> = serde_json::from_slice(json);
     match parsed {
         Ok(raw) => {
             let mut map = BTreeMap::new();

@@ -418,6 +418,30 @@ fn edge_cases_do_not_break() {
     });
 }
 
+/// 手改别名 JSON 存成 UTF-8 带 BOM 时照常读；下一次改名写回必须保留其余条目。
+#[test]
+fn a_utf8_bom_from_manual_editing_is_not_corruption() {
+    with_temp_dir("bom", || {
+        let a = "HID#VID_1234&PID_5678#x";
+        let b = "HID#VID_9ABC&PID_DEF0#y";
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(format!(r#"{{"{a}":"旧名A","{b}":"旧名B"}}"#).as_bytes());
+        std::fs::write(alias_path(), bytes).unwrap();
+        invalidate_cache();
+        assert_eq!(table().resolve(a), Some("旧名A"), "BOM 不该让整表变空");
+        assert_eq!(table().resolve(b), Some("旧名B"));
+
+        set(a, "新名A").unwrap();
+        let t = table();
+        assert_eq!(t.resolve(a), Some("新名A"));
+        assert_eq!(
+            t.resolve(b),
+            Some("旧名B"),
+            "一次改名写回不能把同文件里其余别名抹掉"
+        );
+    });
+}
+
 /// 无 VID/PID 的设备（触控板、PS/2、ACPI 键盘）：只按身份段认，没有型号回退。
 ///
 /// 口径与 B14-2 一致 —— 换个实例号（`#5&36f79095&0&0000` 那一段）还是同一台设备，
