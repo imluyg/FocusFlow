@@ -4,6 +4,20 @@
 //! 插件详情/视图 → 页面控件 → 页签/药丸 → 行」逐层分发。命中形状由 `app_input::control_at` 算。
 use crate::*;
 
+/// 设置页「清空应用归类…」那颗钮的点击裁决：`(点击后是否还在等确认, 这一下是否真的执行)`。
+///
+/// 这颗钮是破坏性且不可撤销的：只有「上一次点击已经把它置成待确认」且「这一下还落在同一颗钮上」
+/// 才执行；中途切页签/改设置/点开弹窗都不算确认。
+pub(crate) fn clear_cats_click(was_armed: bool, on_clear_button: bool) -> (bool, bool) {
+    if !on_clear_button {
+        (false, false)
+    } else if was_armed {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
 impl App {
     /// 右上角三颗：最小化 / 最大化-还原 / 关闭。
     /// 关闭走 `WM_CLOSE`——退出前的 flush 与备份那条路只在那一处。
@@ -25,6 +39,11 @@ impl App {
     }
 
     pub(crate) fn on_click(&mut self, hwnd: HWND, px: f32, py: f32) {
+        // 「清空应用归类…」的第二次点击必须是紧接着又点这颗钮：任何别的点击都先撤掉待确认。
+        // 否则用户切页签、翻分类或改一个普通设置（旧提示已被新状态盖住）之后隔很久回来，
+        // 只点一下就会直接清空全部归类。
+        let cats_clear_was_armed = self.cats_clear_armed;
+        self.cats_clear_armed = false;
         // 点到编辑框外面：先把这一笔提交掉（与网页版一致，失焦即保存）。
         if self.edit_target.is_some() {
             self.finish_edit(hwnd, true);
@@ -492,8 +511,9 @@ impl App {
                     }
                     SItem::Action(a) if a == CLEAR_CATS_ACTION => {
                         // 破坏性但可重来：同一颗钮连点两次才执行（第一下只给一句话）。
-                        if !self.cats_clear_armed {
-                            self.cats_clear_armed = true;
+                        let (armed, execute) = clear_cats_click(cats_clear_was_armed, true);
+                        self.cats_clear_armed = armed;
+                        if !execute {
                             self.status = Some(
                                 "再点一次「清空应用归类…」确认：归类删掉后要重新点".to_string(),
                             );
@@ -501,7 +521,6 @@ impl App {
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             }
                         } else {
-                            self.cats_clear_armed = false;
                             self.run_action(hwnd, a);
                         }
                     }

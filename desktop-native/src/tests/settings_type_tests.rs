@@ -257,3 +257,45 @@ fn dpi_changed_reads_the_new_dpi_from_the_message() {
         "0 表示消息没带，调用方要回退问窗口"
     );
 }
+
+/// 「清空应用归类…」必须连点同一颗钮两下才执行：中间点了别处（切页签、改设置、开弹窗）
+/// 就把待确认撤掉，不能隔很久回来只点一下就清空全部归类。
+#[test]
+fn clearing_app_categories_needs_two_consecutive_clicks_on_the_same_button() {
+    use crate::app_click::clear_cats_click;
+    assert_eq!(
+        clear_cats_click(false, false),
+        (false, false),
+        "没在等待确认时点别处：既不清，也不置待确认"
+    );
+    assert_eq!(
+        clear_cats_click(true, false),
+        (false, false),
+        "点别的控件/切页签必须撤销待确认，不能顺手执行"
+    );
+    assert_eq!(
+        clear_cats_click(false, true),
+        (true, false),
+        "第一下点清空钮：只置待确认并给提示"
+    );
+    assert_eq!(
+        clear_cats_click(true, true),
+        (false, true),
+        "紧接着再点同一颗钮：执行并清掉待确认"
+    );
+
+    let prod = crate::src_scan_util::prod_src_without_ui();
+    let start = prod
+        .find("pub(crate) fn on_click(")
+        .expect("on_click 不见了");
+    let body = &prod[start..start + prod[start..].find("\n    }\n").expect("on_click 没收尾")];
+    assert!(
+        body.contains("let cats_clear_was_armed = self.cats_clear_armed;")
+            && body.contains("self.cats_clear_armed = false;"),
+        "on_click 入口没有先把「清空归类」的待确认撤掉"
+    );
+    assert!(
+        body.contains("clear_cats_click(cats_clear_was_armed, true)"),
+        "清空归类那一支没有用点击前的待确认状态做裁决"
+    );
+}
