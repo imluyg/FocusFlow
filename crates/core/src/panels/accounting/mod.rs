@@ -497,6 +497,11 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.list_msg.clear();
     p.edit_msg.clear();
     p.pending_del = None;
+    // 「删除分类」的确认框也是弹窗态：只关 manage_open 而把它留到下回，
+    // 重开分类管理时旧确认框会带着上次选好的处理方式直接再弹出来。
+    p.pending_cat_del = None;
+    p.m_del_mode = "keep".to_string();
+    p.m_del_target.clear();
     p.q_input.clear();
     p.manage_open = false;
     p.m_cat.clear();

@@ -583,6 +583,47 @@ fn closing_clears_transients_but_keeps_the_filters_and_page() {
     assert_eq!(p.draft.category, p.prefs.last_cat);
 }
 
+/// 关掉记账面板必须撤掉「删除分类」的待确认：重开再进分类管理不能带着旧选择直接弹确认框。
+#[test]
+fn closing_the_panel_clears_a_pending_category_delete_confirmation() {
+    let (_lock, _tmp) = setup("acc_panel_close_cat_del");
+    add_in("午饭", "支出", 25.0, "食品饮料", "午餐");
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.action("open_manage");
+    p.action("m_del_cat_sel食品饮料");
+    assert!(
+        p.pending_cat_del.is_some(),
+        "分类下有记录：应进入待确认删除态"
+    );
+    p.set_field("m_del_mode", "move");
+    p.set_field("m_del_target", "工资收入");
+
+    p.action(PANEL_CLOSED);
+    assert!(
+        p.pending_cat_del.is_none(),
+        "关面板必须撤掉待确认的删除分类"
+    );
+    assert_eq!(p.m_del_mode, "keep");
+    assert!(p.m_del_target.is_empty());
+
+    p.action("open_manage");
+    let v = p.view();
+    assert!(
+        !modal_open(&v, "m_cat_del_modal"),
+        "重开分类管理不能自动弹出上一次的删除确认框"
+    );
+    assert!(crate::accounting::get_all_categories()
+        .0
+        .iter()
+        .any(|c| c.name == "食品饮料"));
+    assert_eq!(
+        crate::accounting::category_record_count("食品饮料").0,
+        1,
+        "未确认删除，记录必须还在"
+    );
+}
+
 /// 自定义日期范围也是筛选的一部分：关面板只收起瞬时弹窗，不能把下拉档位改回旧档
 /// 却把自定义起止日期留着 —— 重新打开时下拉写「本月」、实际数据却是 9 月。
 #[test]
