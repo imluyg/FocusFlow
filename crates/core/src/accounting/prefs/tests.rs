@@ -187,6 +187,50 @@ fn a_non_object_prefs_file_is_reported_as_unreadable() {
     );
 }
 
+/// 模板/预算两组值的容器类型写错（字符串模板、数组预算）：不是「从没设过」，
+/// 要各留一句 gap 并挡住后续保存，不能等记一笔账时把它整份覆盖成默认空表。
+#[test]
+fn wrong_typed_sections_are_reported_and_not_overwritten() {
+    for (tag, json, bad) in [
+        (
+            "acc_prefs_tpl_string",
+            r#"{"last_cat":"餐饮","templates":"不是数组","budget":{"total":500}}"#,
+            "templates 字段应为数组，实际是字符串",
+        ),
+        (
+            "acc_prefs_budget_array",
+            r#"{"last_cat":"餐饮","templates":[],"budget":[]}"#,
+            "budget 字段应为对象，实际是数组",
+        ),
+    ] {
+        let (_lock, _tmp) = isolated(tag);
+        std::fs::write(path(), json).unwrap();
+        let mut prefs = load();
+        assert!(
+            prefs.template_gap.contains("模板这次没读出来") && prefs.template_gap.contains(bad),
+            "模板一侧要说清读不出来的原因：{}",
+            prefs.template_gap
+        );
+        assert!(
+            prefs.budget_gap.contains("预算这次没读出来") && prefs.budget_gap.contains(bad),
+            "预算一侧要说清读不出来的原因：{}",
+            prefs.budget_gap
+        );
+        assert!(
+            prefs.write_blocked.is_some(),
+            "形状不对的文件必须留写屏障，修好/删掉前不能覆盖"
+        );
+        prefs.last_cat = "新分类".to_string();
+        prefs.budget.total = 800.0;
+        assert!(prefs.save().is_err(), "形状不对时保存要拒绝");
+        assert_eq!(
+            std::fs::read_to_string(path()).unwrap(),
+            json,
+            "被拒绝的保存一个字节都不能动原文件"
+        );
+    }
+}
+
 /// 模板逐条校验 + 20 条上限：收下的都能一键记账。
 #[test]
 fn templates_need_name_item_amount_and_type_and_stop_at_twenty() {

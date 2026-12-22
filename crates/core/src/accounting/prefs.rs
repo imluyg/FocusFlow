@@ -225,20 +225,37 @@ fn from_value(v: &Value, where_path: &std::path::Path) -> Prefs {
     let Some(obj) = v.as_object() else {
         // 不是对象：旧 plugin_store 判成读取失败（Lua 里 type(v) ~= "table" 的那几支）。
         // 原先静默返回默认值 —— 而「文件里是一份 JSON、只是形状不对」恰恰是下一次保存会覆盖掉它的形状。
-        let kind = match v {
-            Value::Null => "null",
-            Value::Bool(_) => "布尔值",
-            Value::Number(_) => "数字",
-            Value::String(_) => "字符串",
-            Value::Array(_) => "数组",
-            Value::Object(_) => "对象",
-        };
+        let kind = json_kind(v);
         tracing::warn!(
             "记账偏好内容不是一个对象（{}）：读到{kind}",
             where_path.display()
         );
         return blocked(where_path, &format!("内容不是 JSON 对象（读到{kind}）"));
     };
+    // 两大组值的容器类型不对同样不是「从没设过」：只静默退回空表，下一次保存就会把
+    // 用户那份（哪怕只是形状手滑写错）覆盖掉。与根不是对象同一道待遇：说清哪里不对、
+    // 留写屏障，修好或删掉文件重启前不写盘。
+    for (field, expected, ok) in [
+        (
+            "templates",
+            "数组",
+            obj.get("templates").map(Value::is_array),
+        ),
+        ("budget", "对象", obj.get("budget").map(Value::is_object)),
+    ] {
+        let Some(value) = obj.get(field) else {
+            continue;
+        };
+        if ok == Some(true) {
+            continue;
+        }
+        let why = format!("{field} 字段应为{expected}，实际是{}", json_kind(value));
+        tracing::warn!(
+            "记账偏好文件的字段形状不对（{}）：{why}",
+            where_path.display()
+        );
+        return blocked(where_path, &why);
+    }
     if let Some(t @ ("支出" | "收入")) = obj.get("last_type").and_then(Value::as_str) {
         prefs.last_type = t.to_string();
     }
@@ -248,6 +265,17 @@ fn from_value(v: &Value, where_path: &std::path::Path) -> Prefs {
     prefs.templates = templates_from(obj.get("templates"), &mut prefs.template_gap);
     prefs.budget = budget_from(obj.get("budget"));
     prefs
+}
+
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "布尔值",
+        Value::Number(_) => "数字",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
 }
 
 /// 模板数组：逐条校验、超过上限的按坏条目计。
