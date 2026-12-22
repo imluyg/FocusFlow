@@ -917,6 +917,55 @@ fn save_preserves_comments_blank_lines_and_unknown_keys() {
     );
 }
 
+/// 运行期已有 config.ini 但这次读不出来（被 ANSI/GBK 编辑器改成非 UTF-8、被占用/权限）：
+/// save() 必须失败并原样保留磁盘文件，不能把读失败当成「没有旧文件」用内存快照重建覆盖。
+#[test]
+fn a_save_never_overwrites_a_config_that_cannot_be_read() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let app = crate::paths::test_app_dir("cfg_unreadable_save");
+    let path = app.path().join("config.ini");
+    std::fs::write(&path, "[gui]\ntheme = dark\n").unwrap();
+    let cfg = FocusFlowConfig::load(&path).unwrap();
+    cfg.set_local("gui", "theme", "light");
+
+    // GBK 中文注释：read_to_string 报 InvalidData，但原子替换完全写得进去。
+    let external: &[u8] =
+        b"[gui]\ntheme = dark\n# \xd6\xd0\xce\xc4\n[app_stats]\nexclude = secret.exe\n";
+    std::fs::write(&path, external).unwrap();
+    let err = cfg.save().expect_err("读不出来的已有配置不能被重建覆盖");
+    let shown = format!("{err:#}");
+    assert!(
+        shown.contains("读不出来") && shown.contains("config.ini"),
+        "错误要说清是哪个文件读不出来、没覆盖: {shown}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        external,
+        "外部保存的非 UTF-8 配置字节（含 exclude）必须一份不动"
+    );
+    assert!(
+        cfg.last_save_error().is_some(),
+        "失败也要记在 last_save_error 里给界面"
+    );
+
+    // 反向腿：文件恢复为可读 UTF-8 后，这次挂起的主题改动仍能落盘，外部的 exclude 保留。
+    std::fs::write(
+        &path,
+        "[gui]\ntheme = dark\n[app_stats]\nexclude = secret.exe\n",
+    )
+    .unwrap();
+    cfg.save().expect("文件恢复可读后应当能保存");
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after.contains("theme = light"),
+        "挂起的 UI 改动不能丢:\n{after}"
+    );
+    assert!(
+        after.contains("exclude = secret.exe"),
+        "外部改的 exclude 必须保留:\n{after}"
+    );
+}
+
 /// 点叉清空一条热键，要能**跨重启**还是空的。
 ///
 /// 这条不是顺手加的：`get_or` 把"没这一行"与"这行是空的"捏成同一个默认值，所以落盘

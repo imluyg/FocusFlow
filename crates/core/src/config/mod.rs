@@ -921,8 +921,9 @@ impl FocusFlowConfig {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         // 原文件读得到 → 逐行重写（保注释/空行/节序/未知键，见函数注释）；
-        // 读不到（被占用/刚被删）→ 退回整份重建：那种情况下逐行重写同样没有
-        // 输入可用，"文件里有而内存没有"的键本来就已无处可保，与旧行为一致。
+        // 确认 NotFound（刚被删）→ 退回整份重建。其它读失败（被占用/权限、
+        // 或被 ANSI/GBK 编辑器改成非 UTF-8）绝不能当成「没有旧文件」：那样会把
+        // 用户刚在外部改的值、注释和未知键整份覆盖掉，还报保存成功。
         let out = match std::fs::read_to_string(&self.path) {
             Ok(original) => {
                 backup_original_once(&self.path, &original);
@@ -935,7 +936,13 @@ impl FocusFlowConfig {
                 }
                 serialize_preserving_structure(&snapshot, &original)
             }
-            Err(_) => serialize_rebuilt(&snapshot),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serialize_rebuilt(&snapshot),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "配置文件 {} 本次读不出来，没敢覆盖它（先检查文件是否被占用/编码是否异常）: {e}",
+                    self.path.display()
+                ));
+            }
         };
         if let Some(parent) = self.path.parent() {
             // 父目录已经不在了就**不写**，也不去把它凭空建回来。
