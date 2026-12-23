@@ -209,29 +209,7 @@ impl App {
                                 "导入后今日已按库值重锚（采集开着时屏上那个今日读的是写线程缓存）",
                             );
                         }
-                        let mut line = format!("导入完成：{} 个年度库", s.year_dbs.len());
-                        if reanchor_pending {
-                            line.push_str("；今日读数重锚未完成，将自动重试");
-                        }
-                        if !s.records_by_year.is_empty() {
-                            let total: i64 = s.records_by_year.iter().map(|(_, n)| *n).sum();
-                            line.push_str(&format!("，共 {total} 条"));
-                        }
-                        if !s.copied_aux.is_empty() {
-                            line.push_str(&format!("；附属库 {} 份", s.copied_aux.len()));
-                        }
-                        if !s.backed_up_aux.is_empty() {
-                            // 覆盖前把当前那份改了名：用户要能知道旧账还在、去了哪里，
-                            // 否则"导入完成"看起来就像旧数据被换掉了。
-                            line.push_str(&format!("；覆盖前已留档 {} 份", s.backed_up_aux.len()));
-                        }
-                        if !s.skipped.is_empty() {
-                            line.push_str(&format!("；跳过 {} 项", s.skipped.len()));
-                        }
-                        if !s.errors.is_empty() {
-                            line.push_str(&format!("；错误：{}", s.errors.join("；")));
-                        }
-                        line
+                        import_status_line(&s, reanchor_pending)
                     }
                     7 => {
                         let src = focusflow_core::data_location::current_data_home();
@@ -663,6 +641,50 @@ impl ShotCleanupPlan {
             mb_text(self.delete_bytes)
         )
     }
+}
+
+/// 「导入旧数据」的状态行：只有**完全没有错误**才叫「导入完成」；`summary.errors`
+/// 非空（旧目录没列全、附属库问不出、年度库合并失败等）一律以「导入未完成」开头并
+/// 带上错误条数与原因。错误文案未必含「失败」二字，所以标题本身要进警告口径，不能让
+/// 界面用正常灰字展示一条其实没导全的结果。
+pub(crate) fn import_status_line(
+    summary: &focusflow_core::migration::ImportSummary,
+    reanchor_pending: bool,
+) -> String {
+    let failed = !summary.errors.is_empty();
+    let mut line = if failed {
+        format!("导入未完成：已导入 {} 个年度库", summary.year_dbs.len())
+    } else {
+        format!("导入完成：{} 个年度库", summary.year_dbs.len())
+    };
+    if reanchor_pending {
+        line.push_str("；今日读数重锚未完成，将自动重试");
+    }
+    if !summary.records_by_year.is_empty() {
+        let total: i64 = summary.records_by_year.iter().map(|(_, n)| *n).sum();
+        line.push_str(&format!("，共 {total} 条"));
+    }
+    if !summary.copied_aux.is_empty() {
+        line.push_str(&format!("；附属库 {} 份", summary.copied_aux.len()));
+    }
+    if !summary.backed_up_aux.is_empty() {
+        // 覆盖前把当前那份改了名：用户要能知道旧账还在、去了哪里。
+        line.push_str(&format!(
+            "；覆盖前已留档 {} 份",
+            summary.backed_up_aux.len()
+        ));
+    }
+    if !summary.skipped.is_empty() {
+        line.push_str(&format!("；跳过 {} 项", summary.skipped.len()));
+    }
+    if failed {
+        line.push_str(&format!(
+            "；共 {} 项错误：{}",
+            summary.errors.len(),
+            summary.errors.join("；")
+        ));
+    }
+    line
 }
 
 /// 字节 → `26.6 MB`。截图都在 0.1 MB 以上，一档小数就够读。

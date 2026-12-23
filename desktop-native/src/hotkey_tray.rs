@@ -666,6 +666,8 @@ pub(crate) fn status_is_warning(line: &str) -> bool {
         || line.starts_with("没存盘：")
         || line.starts_with("图没编出来：")
         || line.starts_with("没有可出的图：")
+        || line.starts_with("导入未完成：")
+        || line.starts_with("设备名没有还原：")
         || line.contains("没改成")
         || line.starts_with("设置没有改：")
         || line.starts_with("热键没有改：")

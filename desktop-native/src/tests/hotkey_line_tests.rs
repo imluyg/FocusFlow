@@ -195,3 +195,82 @@ fn the_top_bar_shows_warnings_on_every_page_and_receipts_on_the_plugin_page() {
         "顶栏回执没接在 draw_screen 上：插件页的回执还是看不到"
     );
 }
+
+/// 导入旧数据有错误时标题必须是「导入未完成」并进警告色；即使错误文本本身
+/// 不含「失败」二字（例如「附属库没列全」「问不出」），也不能用正常灰字念成成功。
+#[test]
+fn an_import_with_errors_is_titled_incomplete_and_painted_as_a_warning() {
+    use crate::app_actions::import_status_line;
+    use focusflow_core::migration::ImportSummary;
+    let base = || ImportSummary {
+        year_dbs: vec![2026],
+        records_by_year: vec![(2026, 2)],
+        copied_aux: Vec::new(),
+        backed_up_aux: Vec::new(),
+        skipped: Vec::new(),
+        errors: Vec::new(),
+    };
+    let ok = import_status_line(&base(), false);
+    assert!(ok.starts_with("导入完成：1 个年度库，共 2 条"), "{ok}");
+    assert!(!status_is_warning(&ok), "无错误的导入回执不该标红: {ok}");
+
+    for err in [
+        "旧目录里的附属库没列全（权限被拒）",
+        "focusflow_clipboard.db 问不出大小——本次跳过这一份",
+    ] {
+        let mut s = base();
+        s.errors.push(err.to_string());
+        let line = import_status_line(&s, false);
+        assert!(
+            line.starts_with("导入未完成：已导入 1 个年度库"),
+            "有错误却还叫导入完成（错误：{err}）: {line}"
+        );
+        assert!(
+            line.contains("共 1 项错误") && line.contains(err),
+            "要说出错误条数并保留原因: {line}"
+        );
+        assert!(
+            status_is_warning(&line),
+            "导入未完成的标题要进警告色（不能靠错误文本碰巧含「失败」）: {line}"
+        );
+    }
+    // 一条年度库都没导进来、只有错误：更不能念成完成；重锚未完成那半句仍在。
+    let mut none = ImportSummary {
+        year_dbs: Vec::new(),
+        records_by_year: Vec::new(),
+        copied_aux: Vec::new(),
+        backed_up_aux: Vec::new(),
+        skipped: Vec::new(),
+        errors: vec!["年度库没列全".to_string()],
+    };
+    let line = import_status_line(&none, true);
+    assert!(line.starts_with("导入未完成：已导入 0 个年度库"), "{line}");
+    assert!(
+        line.contains("今日读数重锚未完成") && line.contains("年度库没列全"),
+        "{line}"
+    );
+    assert!(status_is_warning(&line), "{line}");
+    none.errors.clear();
+    assert!(import_status_line(&none, false).starts_with("导入完成：0 个年度库"));
+
+    // 接线守卫：后台导入分支必须走这份 helper，不能再自己拼「导入完成」。
+    let prod = crate::src_scan_util::prod_src_without_ui();
+    let at = prod
+        .find("let s = focusflow_core::migration::import_legacy_data(&dir);")
+        .expect("后台导入调用不见了");
+    let rest = &prod[at..];
+    let branch = &rest[..rest.find("7 => {").expect("导入分支收尾不见了")];
+    let code: String = branch
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        code.contains("import_status_line(&s, reanchor_pending)"),
+        "后台导入不再走 import_status_line：有错误时界面又会念「导入完成」"
+    );
+    assert!(
+        !code.contains("导入完成："),
+        "导入分支又自己写死了「导入完成」标题"
+    );
+}
