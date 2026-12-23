@@ -1704,7 +1704,9 @@ mod render_probe {
             // 所见即所得的另一半：把这一刻的选区+标注合成、编码、落盘（写进**临时目录**，
             // 不碰真实 data/screenshots，也不碰用户剪贴板），再把 PNG 解回来对像素。
             // 这条盯的是"文件里那张 == 屏上那一批像素"：色块那块必须红，块外必须还是原图。
-            let (baked, outw, outh) = baked_selection().expect("没有可出的图");
+            let (baked, outw, outh) = baked_selection()
+                .expect("烘焙查询不该报错")
+                .expect("没有可出的图");
             assert_eq!(
                 (outw, outh),
                 (sel.2 - sel.0, sel.3 - sel.1),
@@ -2211,7 +2213,9 @@ mod render_probe {
                 s.marks.clear();
             }
             let t0 = Instant::now();
-            let (buf, w, h) = baked_selection().expect("整屏选区该能出图");
+            let (buf, w, h) = baked_selection()
+                .expect("烘焙查询不该报错")
+                .expect("整屏选区该能出图");
             let bake = t0.elapsed();
             let t1 = Instant::now();
             let png = png_bytes(&buf, w, h).expect("编码没成");
@@ -4037,7 +4041,7 @@ mod tests {
                 font: 30,
             },
         }];
-        let out = render_marks(&img, 4, 4, &marks);
+        let out = render_marks(&img, 4, 4, &marks).expect("块状标注烘焙不该失败");
         let at = |x: i32, y: i32| {
             let i = ((y * 4 + x) as usize) * 4;
             [out[i], out[i + 1], out[i + 2]]
@@ -4068,7 +4072,7 @@ mod tests {
                 font: 30,
             },
         }];
-        let out = render_marks(&img, 2, 1, &marks);
+        let out = render_marks(&img, 2, 1, &marks).expect("马赛克标注烘焙不该失败");
         assert_eq!(&out[0..3], &[20, 20, 20]);
         assert_eq!(&out[4..7], &[20, 20, 20]);
     }
@@ -4089,7 +4093,10 @@ mod tests {
     fn baking_no_marks_returns_the_same_pixels() {
         // 快速版（没画任何东西）必须与原图逐字节相同：这条挡住"烤图顺手改了没标注的图"
         let img: Vec<u8> = (0..4 * 4 * 4).map(|i| i as u8).collect();
-        assert_eq!(render_marks(&img, 4, 4, &[]), img);
+        assert_eq!(
+            render_marks(&img, 4, 4, &[]).expect("无标注直接回原图"),
+            img
+        );
     }
 
     /// 图外不落笔：那一笔被拖出选区边界以外时，烤图一个字节都不许写；跨出边界的另一半
@@ -4153,17 +4160,23 @@ mod tests {
         };
         // 整块在底边之外（图只有 4 行，块从第 4 行开始）
         assert_eq!(
-            render_marks(&img, 4, 4, &block(1, 4, 2, 2)),
+            render_marks(&img, 4, 4, &block(1, 4, 2, 2)).expect("图外块不写也不该失败"),
             img,
             "拖出底边那一笔不该改任何像素"
         );
         // 整块在右边之外
-        assert_eq!(render_marks(&img, 4, 4, &block(4, 1, 2, 2)), img);
+        assert_eq!(
+            render_marks(&img, 4, 4, &block(4, 1, 2, 2)).expect("右边外不写"),
+            img
+        );
         // 整块在上方之外（旧写法这一支本来就被 `dy < 0` 挡住了）
-        assert_eq!(render_marks(&img, 4, 4, &block(1, -3, 2, 2)), img);
+        assert_eq!(
+            render_marks(&img, 4, 4, &block(1, -3, 2, 2)).expect("上边外不写"),
+            img
+        );
 
         // 跨出底边的那一块：图内那行照写，图外那行照不写
-        let out = render_marks(&img, 4, 4, &block(1, 3, 2, 2));
+        let out = render_marks(&img, 4, 4, &block(1, 3, 2, 2)).expect("跨底边的块应能烘焙");
         let at = |x: i32, y: i32| {
             let i = ((y * 4 + x) as usize) * 4;
             [out[i], out[i + 1], out[i + 2]]
@@ -5182,5 +5195,88 @@ mod tests {
             "不拖拽只移动鼠标时，坐标读数还停在覆盖层弹出那一刻"
         );
         assert_eq!(s.drag, None, "没有按键的移动不该被当成拖拽");
+    }
+
+    /// 标注烘焙的 GDI 失败（取不到屏幕 DC、DIB/内存 DC 建不出来、位图选不进 DC）
+    /// 不能再静默返回原图冒充成品：那会让保存路径写出一张没有标注的 PNG 并报「已存」。
+    /// 无头环境造不出真实 GDI 资源耗尽，这里钉住每条失败臂交回 Err，以及保存入口
+    /// 在 Err 时不落盘、留在覆盖层把原因说出来。
+    #[test]
+    fn a_baking_gdi_failure_is_reported_and_never_saved_as_an_unmarked_image() {
+        let whitespace_free = |src: &str| -> String {
+            src.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
+        let draw = include_str!("snip/draw.rs").replace("\r\n", "\n");
+        let at = draw
+            .find("pub fn render_marks(")
+            .expect("render_marks 不见了");
+        let rest = &draw[at..];
+        let body = &rest[..rest.find("/// 读数条").expect("render_marks 收尾不见了")];
+        let flat = whitespace_free(body);
+        for needle in [
+            "pubfnrender_marks(img:&[u8],w:i32,h:i32,marks:&[Mark],)->std::result::Result<Vec<u8>,String>",
+            "ifscreen.0.is_null()",
+            "letdib=matchCreateDIBSection",
+            "ifpv.is_null()",
+            "ifmem.0.is_null()",
+            "ifold.0.is_null()",
+            "合成标注位图时建不了DIB内存",
+            "合成标注位图时建不了内存DC",
+            "合成标注位图时无法把DIB选进内存DC",
+        ] {
+            assert!(
+                flat.contains(needle),
+                "render_marks 漏了这项失败处理「{needle}」：GDI 失败会退成未标注原图"
+            );
+        }
+        assert!(
+            !flat.contains("returnout;"),
+            "render_marks 又有失败分支直接返回未标注原图（old out）"
+        );
+        assert!(
+            !flat.contains("->Vec<u8>{"),
+            "render_marks 又退回不可失败的返回类型"
+        );
+
+        let commit = include_str!("snip/commit.rs").replace("\r\n", "\n");
+        let bake_at = commit
+            .find("pub(super) fn baked_selection(")
+            .expect("baked_selection 不见了");
+        let bake_rest = &commit[bake_at..];
+        let bake = whitespace_free(
+            &bake_rest[..bake_rest
+                .find("pub(super) fn png_bytes(")
+                .expect("baked_selection 收尾不见了")],
+        );
+        assert!(
+            bake.contains("->std::result::Result<Option<(Vec<u8>,i32,i32)>,String>")
+                && bake.contains("render_marks(&img,w,h,&marks).map("),
+            "baked_selection 又把 render_marks 的 Err 吞成 Option/原图"
+        );
+        let ci_at = commit
+            .find("let (buf, w, h) = match baked_selection()")
+            .expect("commit_into 没接 baked_selection");
+        let ci_rest = &commit[ci_at..];
+        let ci = whitespace_free(
+            &ci_rest[..ci_rest
+                .find("let png = match png_bytes(")
+                .expect("commit 编码段不见了")],
+        );
+        assert!(
+            ci.contains("Err(e)=>{")
+                && ci.contains("图没编出来：{e}")
+                && ci.contains("Verdict::Stay"),
+            "commit_into 合成失败必须留在覆盖层报原因，不能继续写盘报已存"
+        );
+        assert!(
+            !ci.contains("saved=Some") && !ci.contains("write_png_named"),
+            "合成失败分支之前不该已经进入保存"
+        );
     }
 }

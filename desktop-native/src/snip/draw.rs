@@ -296,32 +296,60 @@ pub(super) unsafe fn draw_shape(hdc: HDC, shape: &Shape, st: Style, ox: i32, oy:
 /// 用 DIB 段而不是 `CreateCompatibleBitmap`：马赛克要**读原图、写结果**，只有 DIB 段能同时
 /// 拿到那块内存；顺带省掉一次 `GetDIBits` 往返。马赛克永远从传进来的 `img` 取样，
 /// 所以压在它下面的笔迹会被它盖掉而不是被它打码 —— 与旧 Webview 版一致。
-pub fn render_marks(img: &[u8], w: i32, h: i32, marks: &[Mark]) -> Vec<u8> {
+///
+/// GDI 失败（取不到屏幕 DC、建不了 DIB/内存 DC、位图选不进 DC、DIB 内存为空）必须交回
+/// `Err`：旧实现把前两种失败直接 `return out`（原图 = 没有任何标注），后面又不管
+/// `CreateCompatibleDC`/`SelectObject` 的空句柄，把「标注一笔没画」当成烘焙成功交给
+/// 保存路径落盘并报「截图已存」。失败要说出来，让调用方留在覆盖层让人重试。
+pub fn render_marks(
+    img: &[u8],
+    w: i32,
+    h: i32,
+    marks: &[Mark],
+) -> std::result::Result<Vec<u8>, String> {
     let need = (w.max(0) as usize) * (h.max(0) as usize) * 4;
     let mut out = img.to_vec();
     if marks.is_empty() || w <= 0 || h <= 0 || img.len() != need {
-        return out;
+        return Ok(out);
     }
     unsafe {
         let screen = GetDC(None);
+        if screen.0.is_null() {
+            return Err("合成标注位图时拿不到屏幕 DC（GDI 资源不足或桌面会话不可用）".to_string());
+        }
         let info = BITMAPINFO {
             bmiHeader: focusflow_core::capture::win::dib_header(w as u32, h as u32),
             ..Default::default()
         };
         let mut pv: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(dib) = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut pv, None, 0)
-        else {
-            ReleaseDC(None, screen);
-            return out;
+        let dib = match CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut pv, None, 0) {
+            Ok(d) => d,
+            Err(e) => {
+                ReleaseDC(None, screen);
+                return Err(format!(
+                    "合成标注位图时建不了 DIB 内存（GDI 资源不足）: {e}"
+                ));
+            }
         };
         if pv.is_null() {
             let _ = DeleteObject(dib.into());
             ReleaseDC(None, screen);
-            return out;
+            return Err("合成标注位图时 DIB 内存为空（GDI 资源不足）".to_string());
         }
         std::ptr::copy_nonoverlapping(img.as_ptr(), pv as *mut u8, need);
         let mem = CreateCompatibleDC(Some(screen));
+        if mem.0.is_null() {
+            let _ = DeleteObject(dib.into());
+            ReleaseDC(None, screen);
+            return Err("合成标注位图时建不了内存 DC（GDI 资源不足）".to_string());
+        }
         let old = SelectObject(mem, dib.into());
+        if old.0.is_null() {
+            let _ = DeleteDC(mem);
+            let _ = DeleteObject(dib.into());
+            ReleaseDC(None, screen);
+            return Err("合成标注位图时无法把 DIB 选进内存 DC（GDI 资源不足）".to_string());
+        }
         for m in marks {
             match &m.shape {
                 Shape::Mosaic(x, y, mw, mh) => {
@@ -348,7 +376,7 @@ pub fn render_marks(img: &[u8], w: i32, h: i32, marks: &[Mark]) -> Vec<u8> {
         let _ = DeleteObject(dib.into());
         ReleaseDC(None, screen);
     }
-    out
+    Ok(out)
 }
 
 /// 读数条的左上角该落在哪：**整条盒子**都必须留在 DC 的可见区里。

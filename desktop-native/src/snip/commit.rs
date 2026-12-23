@@ -12,22 +12,23 @@ use super::*;
 ///
 /// 单独成一段是为了"所见即所得"能被机器判：屏上探针拿这一刻的像素写进**临时目录**再解回来对，
 /// 不必碰真实的 `data/screenshots`，也不必覆盖用户的剪贴板（那两条只能在独立进程里跑）。
-pub(super) fn baked_selection() -> Option<(Vec<u8>, i32, i32)> {
+/// `Ok(None)` = 没有有效选区/越出冻结画面；`Err` = GDI 合成失败（不能拿原图冒充成品）。
+pub(super) fn baked_selection() -> std::result::Result<Option<(Vec<u8>, i32, i32)>, String> {
     let (base, base_w, sel, marks) = match SNIP.lock() {
         Ok(s) => (s.base.clone(), s.base_w, s.sel, s.marks.clone()),
-        Err(_) => return None,
+        Err(_) => return Ok(None),
     };
     let (l, t, r, b) = sel;
     let (w, h) = (r - l, b - t);
     if w < MIN_SEL || h < MIN_SEL || base.is_empty() {
         tracing_note("截图取消：没有有效选区");
-        return None;
+        return Ok(None);
     }
     match crop_rect(&base, base_w, l, t, w, h) {
-        Some(img) => Some((render_marks(&img, w, h, &marks), w, h)),
+        Some(img) => render_marks(&img, w, h, &marks).map(|buf| Some((buf, w, h))),
         None => {
             tracing_note("截图失败：选区越出冻结画面");
-            None
+            Ok(None)
         }
     }
 }
@@ -254,8 +255,16 @@ pub(super) fn commit_into(dir: &std::path::Path, clipboard: bool, pin: bool) -> 
         SNIP.lock()
             .map(|s| (s.origin, s.sel, s.owner))
             .unwrap_or(((0, 0), (0, 0, 0, 0), 0));
-    let Some((buf, w, h)) = baked_selection() else {
-        return Verdict::Stay("没有可出的图：先框一个区域，再按 Enter".to_string());
+    let (buf, w, h) = match baked_selection() {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return Verdict::Stay("没有可出的图：先框一个区域，再按 Enter".to_string());
+        }
+        Err(e) => {
+            // 合成失败不能退成原图继续写盘并报「已存」：留在覆盖层让用户重试。
+            tracing_note(&format!("截图合成失败：{e}"));
+            return Verdict::Stay(format!("图没编出来：{e}"));
+        }
     };
     let png = match png_bytes(&buf, w, h) {
         Ok(p) => p,
