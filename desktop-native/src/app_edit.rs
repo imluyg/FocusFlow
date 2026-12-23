@@ -257,7 +257,14 @@ impl App {
                                 self.refresh_now();
                                 tracing_note(&format!("设备别名已保存：{alias:?}"));
                             }
-                            Err(err) => tracing_note(&format!("设备别名保存失败：{err}")),
+                            Err(err) => {
+                                // 失败不能只进日志：编辑框已收起、表里还是旧名字，用户只看到
+                                // 「改名没生效」；必须把 core 交回的原因（读不出/另存失败/写盘失败）
+                                // 显示到状态栏，才知道稍后重试还是先去处理文件占用。
+                                let msg = device_alias_failure_status(&err.to_string());
+                                tracing_note(&msg);
+                                self.status = Some(msg);
+                            }
                         }
                     }
                     EditTarget::Setting(idx) => {
@@ -374,4 +381,12 @@ pub(crate) fn committed_setting_value(
     } else {
         Err(())
     }
+}
+
+/// 行内改设备别名失败时状态栏要说的话（成功不走这里）。
+///
+/// 旧实现只 `tracing_note`：编辑框照旧关掉、名字没变，屏上没有任何原因，用户
+/// 只会觉得改名按钮坏了。core 的 Err 本来就带着可行动说明，原样上屏。
+pub(crate) fn device_alias_failure_status(err: &str) -> String {
+    format!("设备别名没有改：{err}")
 }

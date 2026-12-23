@@ -418,3 +418,31 @@ fn clearing_a_numeric_setting_writes_its_default_not_a_parse_error() {
         "设置行内提交没有接线到 committed_setting_value"
     );
 }
+
+/// 行内改设备别名保存失败：界面必须显示原因，不能只进日志、静默回到旧名。
+#[test]
+fn a_failed_inline_device_alias_save_is_shown_in_the_status_bar() {
+    use crate::app_edit::device_alias_failure_status;
+    let msg = device_alias_failure_status("设备别名文件此刻读不出来（被占用），已取消本次改动");
+    assert!(
+        msg.contains("设备别名没有改") && msg.contains("读不出来"),
+        "状态栏文案要说清没有改并原样带上 core 的原因: {msg}"
+    );
+    let prod = crate::src_scan_util::prod_src();
+    let at = prod
+        .find("EditTarget::Device(key)")
+        .expect("Device 编辑分支不见了");
+    let rest = &prod[at..];
+    let end = rest
+        .find("EditTarget::Setting(idx)")
+        .expect("Device 分支收尾不见了");
+    let branch: String = rest[..end]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        branch.contains("self.status = Some(msg)"),
+        "设备别名保存失败只记日志没赋 self.status，界面会静默回到旧名"
+    );
+}
