@@ -196,6 +196,10 @@ impl App {
 
     /// 重算当前打开的内置页面那一帧（自刷节拍与动作之后都走这里）。
     pub(crate) fn refresh_panel_view(&mut self) {
+        // 视图内容换了，按 (页名, 宽, 高, 滚动) 复用的命中/悬停矩形就作废：尺寸与滚动位
+        // 没变时旧缓存会继续命中已不存在或挪走的行/分页按钮，点击却按新视图重算 ——
+        // 手型与高亮落在空处、新控件反而没有反馈。
+        self.invalidate_pv_targets();
         let Some(id) = self
             .plugin_open
             .clone()
@@ -206,6 +210,18 @@ impl App {
         };
         self.panel_view = self.panels.get(&id).map(|p| (id.clone(), p.view()));
         self.panel_refreshed_at = std::time::Instant::now();
+    }
+
+    /// 丢掉内置页当前这一帧的控件几何与悬停缓存（[`Self::refresh_panel_view`] 每次换内容前调用）。
+    ///
+    /// `pv_targets_update` 的缓存键只有页名/宽/高/滚动位，内容（筛选项、自动刷新后的行集合）
+    /// 变化不体现在键里；不显式作废就会用旧矩形处理悬停/手型。tooltip 文本也属于旧控件。
+    pub(crate) fn invalidate_pv_targets(&mut self) {
+        self.pv_targets_key = None;
+        self.pv_targets.clear();
+        self.pv_hot.clear();
+        self.pv_hover = None;
+        self.tooltip_text = None;
     }
 
     /// 当前打开页面的视图。

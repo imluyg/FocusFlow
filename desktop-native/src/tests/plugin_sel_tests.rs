@@ -42,6 +42,45 @@ fn esc_and_the_back_button_share_one_plugin_view_cleanup() {
     );
 }
 
+/// 内置页改字段/自动刷新之后，按 (页名, 宽, 高, 滚动位) 复用的 pv_targets 必须失效：
+/// 同一尺寸同一滚动位下旧行/旧分页矩形不能继续命中（点击按新视图算、悬停按旧缓存）。
+#[test]
+fn refreshing_a_builtin_page_invalidates_pointer_targets() {
+    let prod = crate::src_scan_util::prod_src();
+    let body_of = |name: &str| -> String {
+        let at = prod.find(name).unwrap_or_else(|| panic!("{name} 不见了"));
+        let rest = &prod[at..];
+        let body = &rest[..rest.find("\n}\n").expect("函数体切不出来")];
+        body.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let refresh = body_of("pub(crate) fn refresh_panel_view(");
+    assert!(
+        refresh.contains("self.invalidate_pv_targets()"),
+        "refresh_panel_view 换掉 panel_view 前没作废命中缓存：字段回写/自动刷新后旧矩形继续命中"
+    );
+    let set_field = body_of("pub(crate) fn set_plugin_field(");
+    assert!(
+        set_field.contains("refresh_panel_view()") || set_field.contains("invalidate_pv_targets()"),
+        "set_plugin_field 没走刷新/失效：下拉筛完，悬停与手型还停在旧行/旧分页按钮"
+    );
+    let clear = body_of("pub(crate) fn invalidate_pv_targets(");
+    for field in [
+        "self.pv_targets_key = None",
+        "self.pv_targets.clear()",
+        "self.pv_hot.clear()",
+        "self.pv_hover = None",
+        "self.tooltip_text = None",
+    ] {
+        assert!(
+            clear.contains(field),
+            "invalidate_pv_targets 漏清 {field}：缓存仍会命中旧控件"
+        );
+    }
+}
+
 fn map(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
     pairs
         .iter()
