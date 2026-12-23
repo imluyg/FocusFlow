@@ -1382,3 +1382,63 @@ fn both_legacy_dir_listers_route_through_the_entry_error_counter() {
         );
     }
 }
+
+/// 旧版 ensure_schema 对每个年度库都无条件建了 key_log（多为空表）。目标年已存在、
+/// 走合并且源库是「聚合计数 + 空 key_log 表」时，必须与「没有 key_log 表」一视同仁：
+/// 返回 Ok(0) 并在 summary.skipped 里说明只剩聚合表/旧聚合计数未并，不能静默报导入 0 条。
+#[test]
+fn an_empty_source_key_log_table_is_reported_like_a_missing_one() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("merge_empty_keylog");
+    let year = 2025i32;
+    let src_dir = _dir.path().join("old");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src_path = src_dir.join(format!("focusflow_{year}.db"));
+    {
+        let conn = Connection::open(&src_path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        // 旧版 schema 常态：key_log 表存在但 0 行。
+        connection::ensure_staging_table(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts(date_key, count, seconds) VALUES (20000, 42, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let dst = paths::year_db_path(year);
+        let conn = connection::open_rw(&dst).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts(date_key, count, seconds) VALUES (20000, 5, 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let summary = import_legacy_data(&src_dir);
+    assert!(
+        summary.errors.is_empty(),
+        "空 key_log 不是错误，但必须有 skipped 说明: {:?}",
+        summary.errors
+    );
+    assert!(
+        summary
+            .skipped
+            .iter()
+            .any(|s| s.contains(&year.to_string()) && s.contains("只剩聚合表")),
+        "源库有空的 key_log 表时必须像没有这张表一样写 skipped，不能静默报 0 条: {:?}",
+        summary.skipped
+    );
+    // 旧聚合计数按既定口径不累加：目标库原有 5 不被 42 覆盖或叠加（这是既有口径，
+    // 本条只防止「静默」——上面 skipped 才是回归断言）。
+    let after: i64 = connection::open_ro(&paths::year_db_path(year))
+        .unwrap()
+        .query_row(
+            "SELECT count FROM daily_counts WHERE date_key = 20000",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, 5);
+}

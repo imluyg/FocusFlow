@@ -486,8 +486,11 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
     // 早就只剩聚合表（暂存明细聚合完就被丢弃），那种库走不到下面那段。
     merge_active_seconds_from_src(&src_conn, &dst_conn)?;
 
-    // 源库 key_log 的内容指纹：没有这张表就是"只剩聚合表"，没有明细可导。
-    let Some(kl_now) = key_log_fingerprint(&src_conn)? else {
+    // 源库 key_log 的内容指纹：没有这张表、或旧版 `ensure_schema` 留下的空表，都是
+    // "只剩聚合表"、没有明细可导。空表必须与无表一视同仁（count==0 过滤掉 ⇒ None）：
+    // 指纹对空表返回 Some((0,0))，不滤的话会绕过下面这段 skipped，静默报导入 0 条
+    // 并写下一个「已导入过 0 条明细」的标记，用户不知道旧聚合计数根本没并。
+    let Some(kl_now) = key_log_fingerprint(&src_conn)?.filter(|(count, _)| *count > 0) else {
         // **这条分支是本仓年度库的常态**：明细聚完就丢表，所以"上一个版本记的那一年"
         // 天生就是只剩聚合表。此时按键数/按日/按小时/按键明细整段不并（口径早已定成
         // "不累加"，见 migration_test 里那条"聚合计数不做累加（无法幂等去重）"），
