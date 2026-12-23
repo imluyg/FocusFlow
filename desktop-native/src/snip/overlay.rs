@@ -1092,7 +1092,14 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         SelectObject(hdc, oldp);
                         let _ = DeleteObject(pen.into());
                         // 角上有四个小白块：不看也知道能拖哪里（与选区手柄同一形状，小一档）
+                        let mut last_handle: Option<(i32, i32)> = None;
                         for (hx, hy) in endpoint_points(m).unwrap_or([(0, 0); 4]) {
+                            // 箭头/画笔只有两个真端点，四个槽里后两槽是前两槽的备份：
+                            // 相邻同点只画一个方块（两槽的差值就是手握手柄的命中口径）。
+                            if last_handle == Some((hx, hy)) {
+                                continue;
+                            }
+                            last_handle = Some((hx, hy));
                             let brush = CreateSolidBrush(COLORREF(0x00FF_FFFF));
                             let old = SelectObject(hdc, brush.into());
                             let hp = CreatePen(PS_SOLID, 1, COLORREF(ACCENT));

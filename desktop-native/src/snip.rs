@@ -4309,8 +4309,13 @@ mod tests {
         // 左上角拖过右下角 ⇒ 折回来：宽高不许变负（负宽高就是裁出 0 像素那一类错）
         resize_mark(&mut m, 0, 300, 300);
         assert_eq!(mark_bbox(&m), Some((160, 140, 300, 300)));
-        // 箭头：左半改起点、右半改终点
+        // 箭头：前两槽（0/1）是起点、后两槽（2/3）是终点
         let mut a = mk(Shape::Arrow(10, 10, 90, 90), 3);
+        assert_eq!(
+            endpoint_points(&a),
+            Some([(10, 10), (10, 10), (90, 90), (90, 90)]),
+            "箭头手柄要落在真实起终点上，不是包围盒四角"
+        );
         resize_mark(&mut a, 0, 5, 6);
         resize_mark(&mut a, 2, 7, 8);
         assert_eq!(mark_bbox(&a), Some((5, 6, 7, 8)));
@@ -4324,6 +4329,63 @@ mod tests {
             endpoint_points(&mk(Shape::Text(1, 1, "字".to_string()), 3)),
             None
         );
+    }
+
+    /// 逆向箭头与斜画笔：手柄必须落在真实端点（起/终、首/尾）上，拖哪个端只改哪个端。
+    ///
+    /// 旧 `endpoint_points` 对 Arrow/Pen 一律拿包围盒四角：逆方向箭头 (300,300)→(100,100)
+    /// 的箭头头在终点，拖头（idx0）却改 `x0,y0` 把尾带走、头钉在原地；斜画笔的白方块画在
+    /// 不在笔迹上的包围盒角上，拖一下就把首/尾跳到角上，整条折线变形。
+    #[test]
+    fn reverse_arrows_and_sloped_pens_have_their_handles_on_the_real_endpoints() {
+        // 逆向箭头：起点=尾 (300,300)、终点=箭头头 (100,100)。
+        let mut back = mk(Shape::Arrow(300, 300, 100, 100), 3);
+        assert_eq!(
+            endpoint_points(&back),
+            Some([(300, 300), (300, 300), (100, 100), (100, 100)]),
+            "箭头手柄是真实起点与终点"
+        );
+        assert_eq!(hit_endpoint(&back, 300, 300), Some(0), "尾上的手柄");
+        assert_eq!(hit_endpoint(&back, 100, 100), Some(2), "箭头头上的手柄");
+        assert_eq!(
+            hit_endpoint(&back, 300, 100),
+            None,
+            "包围盒另外两个角不是手柄，不许在那里改端点"
+        );
+        // 拖箭头头（终点）：只动终点；尾保持 (300,300)。
+        resize_mark(&mut back, 2, 80, 70);
+        match &back.shape {
+            Shape::Arrow(x0, y0, x1, y1) => assert_eq!((*x0, *y0, *x1, *y1), (300, 300, 80, 70)),
+            other => panic!("应仍是箭头: {other:?}"),
+        }
+        // 拖尾（起点）：只动起点；箭头头保持 (80,70)。
+        resize_mark(&mut back, 0, 310, 320);
+        match &back.shape {
+            Shape::Arrow(x0, y0, x1, y1) => assert_eq!((*x0, *y0, *x1, *y1), (310, 320, 80, 70)),
+            other => panic!("应仍是箭头: {other:?}"),
+        }
+
+        // 左下→右上的斜画笔：首点在左下 (10,90)、尾点在右上 (90,10)。
+        let mut pen = mk(Shape::Pen(vec![(10, 90), (50, 50), (90, 10)]), 3);
+        assert_eq!(
+            endpoint_points(&pen),
+            Some([(10, 90), (10, 90), (90, 10), (90, 10)]),
+            "画笔手柄是真实的首点与尾点"
+        );
+        assert_eq!(
+            hit_endpoint(&pen, 10, 10),
+            None,
+            "包围盒左上角不在笔迹上，不该有手柄"
+        );
+        assert_eq!(hit_endpoint(&pen, 10, 90), Some(0), "首点手柄");
+        assert_eq!(hit_endpoint(&pen, 90, 10), Some(2), "尾点手柄");
+        // 拖尾点只改尾、拖首点只改首，中间折点不动。
+        resize_mark(&mut pen, 2, 100, 20);
+        resize_mark(&mut pen, 1, 5, 80);
+        match &pen.shape {
+            Shape::Pen(pts) => assert_eq!(pts, &vec![(5, 80), (50, 50), (100, 20)]),
+            other => panic!("应仍是画笔: {other:?}"),
+        }
     }
 
     #[test]

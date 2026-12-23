@@ -675,10 +675,25 @@ pub fn shift_mark(m: &mut Mark, dx: i32, dy: i32) {
     }
 }
 
-/// 选中那一笔的四个角手柄（选区本地坐标）。文字没有角：它跟着字号走。
+/// 选中那一笔的手柄槽（选区本地坐标）。文字没有手柄：它跟着字号走。
+///
+/// - 块/框/马赛克：包围盒四个角，顺序左上、右上、右下、左下；
+/// - 箭头/画笔：没有四个角，只有**真实**起点与终点（画笔为首点/尾点）。四个槽填成
+///   `[起, 起, 终, 终]`：前两槽都改起点、后两槽都改终点，绘制端按相邻去重只画两个方块。
+///   旧实现拿包围盒四角充当手柄：逆方向箭头的「头」不在起点槽上，拖头反而把尾拖走；
+///   斜画笔的方块落在笔迹之外，拖一下就把首/尾直接跳到包围盒角上。
 pub fn endpoint_points(m: &Mark) -> Option<[(i32, i32); 4]> {
-    match m.shape {
+    match &m.shape {
         Shape::Text(..) => None,
+        Shape::Arrow(x0, y0, x1, y1) => {
+            let (s, e) = ((*x0, *y0), (*x1, *y1));
+            Some([s, s, e, e])
+        }
+        Shape::Pen(pts) => {
+            let first = *pts.first()?;
+            let last = *pts.last()?;
+            Some([first, first, last, last])
+        }
         _ => mark_bbox(m).map(|(l, t, r, b)| [(l, t), (r, t), (r, b), (l, b)]),
     }
 }
@@ -694,8 +709,8 @@ pub fn hit_endpoint(m: &Mark, x: i32, y: i32) -> Option<u8> {
     None
 }
 
-/// 把选中那一笔的某个角拖到 (x,y)。按形状的语义改：块/框/马赛克改包围盒（不许翻面，
-/// 最小留 1 像素），箭头按左右两侧改起点或终点，画笔改首/尾那个点，文字不动。
+/// 把选中那一笔的某个手柄拖到 (x,y)。按形状的语义改：块/框/马赛克改包围盒（不许翻面，
+/// 最小留 1 像素），箭头/画笔的 0/1 槽改起点（首点）、2/3 槽改终点（尾点），文字不动。
 pub fn resize_mark(m: &mut Mark, idx: u8, x: i32, y: i32) {
     match &mut m.shape {
         Shape::Rect(l, t, w, h) | Shape::Block(l, t, w, h) | Shape::Mosaic(l, t, w, h) => {
@@ -725,7 +740,7 @@ pub fn resize_mark(m: &mut Mark, idx: u8, x: i32, y: i32) {
             *h = (nb.max(nt) - *t).max(1);
         }
         Shape::Arrow(x0, y0, x1, y1) => match idx {
-            0 | 3 => {
+            0 | 1 => {
                 *x0 = x;
                 *y0 = y;
             }
