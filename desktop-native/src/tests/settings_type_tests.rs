@@ -355,3 +355,66 @@ fn other_inputs_cancel_the_clear_categories_arming() {
         );
     }
 }
+
+/// 设置页数值项「清空＝恢复默认」：空串不能再先被数字校验挡成「不是数字」。
+///
+/// `finish_edit` 对 kind=1（整数，如 goal.daily_keys）与 kind=2（浮点，如 rest.after_minutes）
+/// 原先先拿空串 parse，必然失败 ⇒ 永远到不了 `(true, _) => default` 那一支，清空提交只报
+/// 「设置没有改："" 不是数字」。这里把换算抽成 `committed_setting_value` 并用用例钉住：
+/// 空串写该行 default；非空垃圾仍拒绝；热键空串仍是「不注册」写空。
+#[test]
+fn clearing_a_numeric_setting_writes_its_default_not_a_parse_error() {
+    use crate::app_edit::committed_setting_value;
+
+    // kind=1 整数与 kind=2 浮点的空串都回落到该行默认值。
+    assert_eq!(
+        committed_setting_value(1, "goal", "", "20000"),
+        Ok("20000".to_string()),
+        "清空每日目标要恢复默认 20000，而不是解析空串报错"
+    );
+    assert_eq!(
+        committed_setting_value(2, "rest", "", "50"),
+        Ok("50".to_string()),
+        "清空久坐分钟要恢复默认"
+    );
+    assert_eq!(
+        committed_setting_value(2, "listener", "", "0.25"),
+        Ok("0.25".to_string())
+    );
+
+    // 非空有效数字照常写；非空垃圾仍必须拒绝（别把校验整块绕过去）。
+    assert_eq!(
+        committed_setting_value(1, "goal", "30000", "20000"),
+        Ok("30000".to_string())
+    );
+    assert_eq!(
+        committed_setting_value(2, "rest", "1.5", "50"),
+        Ok("1.5".to_string())
+    );
+    assert!(
+        committed_setting_value(1, "goal", "12abc", "20000").is_err(),
+        "整数项的垃圾文本必须仍报不是数字"
+    );
+    assert!(
+        committed_setting_value(2, "rest", "abc", "50").is_err(),
+        "浮点项的垃圾文本必须仍报不是数字"
+    );
+
+    // 热键空串是「这条不注册」，写空而不是写回默认组合。
+    assert_eq!(
+        committed_setting_value(3, "hotkey", "", "Ctrl+K"),
+        Ok(String::new())
+    );
+    // 文本项空串仍按既有手势恢复默认。
+    assert_eq!(
+        committed_setting_value(0, "gui", "", "light"),
+        Ok("light".to_string())
+    );
+
+    // 接线：finish_edit 必须走这份换算（别只把用例挂在没人读的 helper 上）。
+    let prod = crate::src_scan_util::prod_src();
+    assert!(
+        prod.contains("committed_setting_value(kind, section, &value, &default)"),
+        "设置行内提交没有接线到 committed_setting_value"
+    );
+}

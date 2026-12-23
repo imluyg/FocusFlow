@@ -268,12 +268,6 @@ impl App {
                         });
                         if let Some((section, key, kind, default)) = row {
                             let value = text.trim().to_string();
-                            // 数字格子先验一遍再写：写进。
-                            let numeric_ok = match kind {
-                                1 => value.parse::<i64>().is_ok(),
-                                2 => value.parse::<f64>().is_ok(),
-                                _ => true,
-                            };
                             // 热键组合同样先验：写进去解析不了的值会让界面显示的和注册的各说各话。
                             // 空串只有热键那几行是合法值（＝这条不注册），其余项的空串仍是
                             // "恢复默认"那个既有的手势。
@@ -285,7 +279,9 @@ impl App {
                             } else {
                                 None
                             };
-                            if !numeric_ok {
+                            let committed =
+                                committed_setting_value(kind, section, &value, &default);
+                            if committed.is_err() {
                                 tracing_note(&format!(
                                     "设置 {section}.{key} 的值 {value:?} 不是数字，未写入"
                                 ));
@@ -297,13 +293,9 @@ impl App {
                                 self.status = Some(format!("热键没有改：{why}"));
                                 tracing_note(&format!("热键 {key} 未写入：{why}"));
                             } else {
-                                // 热键那几行的空串是**他要的状态**（点了叉＝这条不注册），
-                                // 退回默认串就等于把那一叉吞掉；其余设置项保持既有手势：清空＝恢复默认。
-                                let v = match (value.is_empty(), section) {
-                                    (true, "hotkey") => String::new(),
-                                    (true, _) => default,
-                                    (false, _) => value,
-                                };
+                                // 清空＝恢复默认的换算（含数值项）已由 `committed_setting_value` 做完：
+                                // 热键那几行的空串是「这条不注册」，其余项的空串写回该行 default。
+                                let v = committed.unwrap_or_default();
                                 // 与 `toggle_setting` 同一把尺子：当场落盘、当场问结局。
                                 // 这一支从前也写着 `Err` 分支，而 `config::set` 恒回 `Ok`，
                                 // 那句"设置写入失败"永远走不到；热键那几行还会顺手把
@@ -355,5 +347,31 @@ impl App {
             let _ = SetFocus(Some(hwnd));
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+    }
+}
+
+/// 设置行内输入换算成要写入配置的串。
+///
+/// - 空串：热键组＝空（这条不注册）；其余项＝该行默认值 —— 「清空 = 恢复默认」对
+///   数值项（kind 1/2）同样成立，不能先拿空串去 `parse` 然后报「不是数字」。
+/// - 非空数值项先验数，解析不了回 `Err(())`：界面提示「设置没有改」且不写。
+pub(crate) fn committed_setting_value(
+    kind: u8,
+    section: &str,
+    value: &str,
+    default: &str,
+) -> std::result::Result<String, ()> {
+    if value.is_empty() && section != "hotkey" {
+        return Ok(default.to_string());
+    }
+    let numeric_ok = match kind {
+        1 => value.parse::<i64>().is_ok(),
+        2 => value.parse::<f64>().is_ok(),
+        _ => true,
+    };
+    if numeric_ok {
+        Ok(value.to_string())
+    } else {
+        Err(())
     }
 }
