@@ -180,11 +180,22 @@ impl App {
     /// 走 `reveal::open_dir` 而不是在这里自己起 Explorer：`data_home` 是允许手写成正斜杠
     /// 形式的，而本机实测 `explorer C:/…`（含给它整串加引号那一版）开出来的是「文档」——
     /// 不报错也不提示，屏上只多一个看错地方的窗口。斜杠那把尺子 core 里已经有一份。
-    pub(crate) fn open_data_dir(&self) {
+    pub(crate) fn open_data_dir(&mut self, hwnd: HWND) {
         let dir = focusflow_core::data_location::current_data_home();
         match focusflow_core::reveal::open_dir(&dir) {
-            Ok(_) => tracing_note(&format!("打开数据目录：{}", dir.display())),
-            Err(e) => tracing_note(&format!("打不开数据目录：{e}")),
+            Ok(_) => {
+                let msg = format!("已打开数据目录：{}", dir.display());
+                tracing_note(&msg);
+                self.status = Some(msg);
+            }
+            Err(e) => {
+                let msg = format!("打不开数据目录：{e}");
+                tracing_note(&msg);
+                self.status = Some(msg);
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
 
@@ -201,8 +212,15 @@ impl App {
                     focusflow_core::device_alias::invalidate_cache();
                     self.refresh_now();
                     tracing_note("设备名已还原");
+                    self.status = Some("设备名已还原".to_string());
                 }
-                Err(e) => tracing_note(&format!("还原设备名失败：{e}")),
+                Err(e) => {
+                    // 别名文件读不出/坏文件另存失败时不能只进日志：列表仍是旧名，用户只
+                    // 看到按钮没反应；把 core 交回的原因写到状态栏并进警告色。
+                    let msg = format!("设备名没有还原：{e}");
+                    tracing_note(&msg);
+                    self.status = Some(msg);
+                }
             }
         }
         unsafe {

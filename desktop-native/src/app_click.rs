@@ -550,7 +550,7 @@ impl App {
                         self.status = Some(toggle_theme(hwnd));
                     }
                     SItem::Basic(Basic::RenderDevice) => self.toggle_render_device(hwnd),
-                    SItem::Basic(Basic::DataDir) => self.open_data_dir(),
+                    SItem::Basic(Basic::DataDir) => self.open_data_dir(hwnd),
                     SItem::Setting(i) => {
                         // 先问值框右沿那颗小钮：点它不该顺手把值框打开。
                         let hk = self.snap.lock().ok().and_then(|s| {
