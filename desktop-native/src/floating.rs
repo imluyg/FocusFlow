@@ -670,6 +670,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // 重新显示时由 `set_visible` 补一次，用户不会看到旧数字。
                 if is_visible() {
                     let _ = repaint(hwnd);
+                } else {
+                    // 不画 ≠ 不采样：隐藏期间照常喂久坐判定（只丢返回值不绘制），否则用户
+                    // 趁隐藏休息够久再打开卡片，旧段没被清、回来的点击又把 idle 归 0 ⇒ 立刻误报。
+                    paint::tick_rest_while_hidden();
                 }
                 LRESULT(0)
             }

@@ -102,6 +102,18 @@ fn input_idle_secs() -> Option<i64> {
     Some(idle.as_secs() as i64)
 }
 
+/// 用给定的单调秒与空闲秒推进一拍久坐判定（不碰系统钟、暂停位与全局配置）。
+///
+/// 可见绘制与隐藏期间的定时拍共用这一份状态推进：`RestTracker` 只有被 `observe` 时
+/// 才能看见「空闲已够久」并清掉旧段，隐藏时若整个跳过，休息过的事实就永远看不见。
+fn rest_observe_with(
+    cfg: &focusflow_core::rest::RestConfig,
+    now_secs: i64,
+    idle_secs: i64,
+) -> Option<i64> {
+    REST.with(|r| r.borrow_mut().observe(now_secs, idle_secs.max(0), cfg))
+}
+
 /// 这一拍卡片上该不该出"久坐 N 分"：关着/暂停/刚休息过都回 `None`。
 fn rest_minutes_now() -> Option<i64> {
     if crate::collect::is_paused() {
@@ -110,7 +122,17 @@ fn rest_minutes_now() -> Option<i64> {
     }
     let idle = input_idle_secs()?;
     let cfg = focusflow_core::rest::RestConfig::from_config(focusflow_core::config::instance());
-    REST.with(|r| r.borrow_mut().observe(rest_now_secs(), idle, &cfg))
+    rest_observe_with(&cfg, rest_now_secs(), idle)
+}
+
+/// 隐藏期间这一拍也要喂久坐判定，只是不画（`WM_TIMER` 的隐藏分支调用）。
+///
+/// 隐藏时若连 `observe` 都跳过：用户趁隐藏去休息够久（`idle >= break_gap`）再回来点开卡片，
+/// 回来的这次点击把 `dwTime` 刷新、`idle` 归 0，而 `RestTracker` 从没见过那次休息，
+/// 旧 `session_start` 一减就是「久坐 60 分」立刻误报。定时器不随 `SW_HIDE` 停，所以隐藏时
+/// 复用同一套判定（暂停时清段、休息够久清段、真坐够仍累计），只是丢掉返回值不绘制。
+pub(super) fn tick_rest_while_hidden() {
+    let _ = rest_minutes_now();
 }
 
 /// 把三格数拼成卡片内容（活跃 / 时长 / 速度；久坐到点时再加一行）。
@@ -624,5 +646,87 @@ pub(super) unsafe fn make_font(
         }
         let h = g::CreateFontIndirectW(&raw const lf);
         (!h.0.is_null()).then_some(h)
+    }
+}
+
+#[cfg(test)]
+mod rest_hidden_tests {
+    use super::*;
+    use focusflow_core::rest::RestConfig;
+
+    /// 隐藏期间也要喂判定：坐了 40 分后趁隐藏休息 6 分钟，回来点开卡片不能立刻报久坐。
+    ///
+    /// 旧行为隐藏期间根本不调用 `observe`：旧段一直留到重新显示，回来的那次点击把
+    /// `idle` 归 0，`now - 旧 session_start` 正好越过 50 分阈值 ⇒ 立刻误报「久坐 N 分」。
+    #[test]
+    fn a_break_taken_while_hidden_clears_the_sitting_streak() {
+        let cfg = RestConfig::from_values(true, 50, 5);
+        assert_eq!(rest_observe_with(&cfg, 0, 0), None);
+        assert_eq!(
+            rest_observe_with(&cfg, 2400, 0),
+            None,
+            "40 分还没到 50 分阈值"
+        );
+        // 隐藏期间用户离开，t=2760 这一拍照常看到 idle=360（≥ 300 算休息够）。
+        assert_eq!(
+            rest_observe_with(&cfg, 2760, 360),
+            None,
+            "休息够久必须清掉旧段"
+        );
+        // 回来点开卡片：点击让 idle 归 0；此时只坐了 1 秒，不能报「久坐 50 分」。
+        assert_eq!(
+            rest_observe_with(&cfg, 2761, 0),
+            None,
+            "隐藏期间的休息被当成一直在坐着"
+        );
+    }
+
+    /// 反向腿：隐藏期间一直坐着没休息，重新显示后累计不能丢，到点照样提醒。
+    #[test]
+    fn sitting_through_the_hidden_period_still_reaches_the_reminder() {
+        let cfg = RestConfig::from_values(true, 50, 5);
+        assert_eq!(rest_observe_with(&cfg, 0, 0), None);
+        assert_eq!(
+            rest_observe_with(&cfg, 2999, 120),
+            None,
+            "不到 break_gap 的短暂停顿不清段"
+        );
+        assert_eq!(
+            rest_observe_with(&cfg, 3000, 0),
+            Some(50),
+            "隐藏期间没休息的连续久坐到点要照常提醒"
+        );
+    }
+
+    /// 接线守卫：`WM_TIMER` 的隐藏分支真的调用 `tick_rest_while_hidden()`，且不绘制。
+    ///
+    /// 上面两条只钉状态推进；没有这条，把隐藏分支留成空操作也能全绿。
+    #[test]
+    fn the_hidden_timer_branch_feeds_the_rest_tracker_without_repainting() {
+        let src = include_str!("../floating.rs").replace("\r\n", "\n");
+        let at = src.find("wm::WM_TIMER =>").expect("WM_TIMER 分支不见了");
+        let rest = &src[at..];
+        let body = &rest[..rest
+            .find("WM_APP_REFRESH =>")
+            .expect("WM_APP_REFRESH 分支不见了")];
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let visible = code.find("if is_visible() {").expect("可见分支不见了");
+        let hidden = code
+            .find("} else {")
+            .expect("隐藏分支不见了：隐藏期间不喂判定，休息后重新显示会立刻误报久坐");
+        assert!(visible < hidden);
+        let hidden_branch = &code[hidden..];
+        assert!(
+            hidden_branch.contains("tick_rest_while_hidden()"),
+            "WM_TIMER 隐藏分支没喂久坐判定: {hidden_branch}"
+        );
+        assert!(
+            !hidden_branch.contains("repaint("),
+            "隐藏分支不该绘制（分层窗口不可见）: {hidden_branch}"
+        );
     }
 }
