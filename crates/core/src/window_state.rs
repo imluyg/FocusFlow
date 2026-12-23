@@ -115,7 +115,9 @@ fn parse(text: &str) -> Option<MainWindowState> {
     let mut top = None;
     let mut width = None;
     let mut height = None;
-    let mut scale = 1.0;
+    // 缺省（手写存档没写这一行）才按 1.0；**写了**却不是数字与 width=abc 一样整份作废，
+    // 不能静默落回 1.0 —— 150% 屏上存的逻辑坐标会被按 100% 还原，窗口缩小且偏位。
+    let mut scale: Option<f64> = None;
     let mut maximized = false;
 
     for line in text.lines() {
@@ -140,7 +142,7 @@ fn parse(text: &str) -> Option<MainWindowState> {
             "top" => top = value.parse::<f64>().ok(),
             "width" => width = value.parse::<f64>().ok(),
             "height" => height = value.parse::<f64>().ok(),
-            "scale" => scale = value.parse::<f64>().unwrap_or(1.0),
+            "scale" => scale = Some(value.parse::<f64>().ok()?),
             "maximized" => {
                 maximized = matches!(
                     value.to_ascii_lowercase().as_str(),
@@ -156,7 +158,7 @@ fn parse(text: &str) -> Option<MainWindowState> {
         top: top?,
         width: width?,
         height: height?,
-        scale,
+        scale: scale.unwrap_or(1.0),
         maximized,
     })
 }
@@ -225,6 +227,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_from(&path), None, "不是数字的尺寸不能当 0 用");
+        // 写了 scale 却不是数字：不许静默当 1.0。150% 屏上存的位置/尺寸会被按 100%
+        // 还原成偏位且缩小的窗口；与 width=abc 同口径整份作废、回默认矩形。
+        std::fs::write(
+            &path,
+            "[main]\nleft = 300\ntop = 120\nwidth = 1000\nheight = 700\nscale = abc\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_from(&path),
+            None,
+            "写了但不是数字的 scale 不能静默回落 1.0 当正常存档用"
+        );
+        // 反向腿：写对了就按存档的缩放还原，不能把显式 scale 也拒掉。
+        std::fs::write(
+            &path,
+            "[main]\nleft = 300\ntop = 120\nwidth = 1000\nheight = 700\nscale = 1.5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_from(&path).map(|s| s.scale),
+            Some(1.5),
+            "显式合法的 scale 应原样读回"
+        );
     }
 
     #[test]
