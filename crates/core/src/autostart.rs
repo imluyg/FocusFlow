@@ -239,10 +239,50 @@ fn approved_enabled(path: &str, value: &str) -> Option<bool> {
 }
 
 /// 把这一格里那条覆盖删掉：删了 = 回到"系统默认允许"，这正是「打开」该做的事。
-fn clear_approved(path: &str, value: &str) {
-    let _ = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+///
+/// 只有确认 NotFound（项/值本来就没有）才算成功；ACL 拒绝、hive 被占等失败必须
+/// 交回原因 —— 旧写法 `let _ = ...` 把失败吞掉，调用方随后照样报「已启用」，
+/// 而 StartApproved 禁用标记还在，下次开机根本不会启动。
+fn clear_approved(path: &str, value: &str) -> Result<(), String> {
+    let key = match winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey_with_flags(path, winreg::enums::KEY_SET_VALUE)
-        .and_then(|key| key.delete_value(value));
+    {
+        Ok(k) => k,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("打开注册表项 {path} 失败：{e}")),
+    };
+    match key.delete_value(value) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("删除注册表值 {path}\\{value} 失败：{e}")),
+    }
+}
+
+/// 删除启动文件夹里的快捷方式：只有确认不存在（NotFound）才算「已经没了」。
+///
+/// 不能先 `lnk.exists()` 再删：exists 在 metadata 失败（权限/共享/同步占位）时
+/// 返回 false，于是跳过删除、回报成功并顺手清掉禁用标记，下次开机反而照常启动。
+fn remove_shortcut_file(lnk: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(lnk) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("删除启动快捷方式 {} 失败：{e}", lnk.display())),
+    }
+}
+
+/// 快捷方式已建好之后，清禁用标记的结果 → 对外成败与文案。
+fn enable_outcome(clear: Result<(), String>) -> (bool, String) {
+    match clear {
+        Ok(()) => (true, "已启用开机自启，开机后将自动后台运行".to_string()),
+        Err(e) => {
+            let msg = format!(
+                "没有完全启用开机自启：快捷方式已创建，但清除任务管理器禁用标记失败（{e}）；\
+                 Windows 可能仍不会开机启动 FocusFlow，请重试"
+            );
+            tracing::error!("{msg}");
+            (false, msg)
+        }
+    }
 }
 
 /// 是否已启用开机自启。
@@ -275,9 +315,14 @@ pub fn enable_autostart() -> (bool, String) {
             remove_legacy_registry();
             // 任务管理器里被关过的那一条要一起删掉：只重建 .lnk 的话 Windows 照旧不
             // 启动它，而这一头会报「已启用」。
-            clear_approved(STARTUP_FOLDER_APPROVED_PATH, APPROVED_VALUE_NAME);
-            tracing::info!("已启用开机自启: {}", lnk.display());
-            (true, "已启用开机自启，开机后将自动后台运行".to_string())
+            let outcome = enable_outcome(clear_approved(
+                STARTUP_FOLDER_APPROVED_PATH,
+                APPROVED_VALUE_NAME,
+            ));
+            if outcome.0 {
+                tracing::info!("已启用开机自启: {}", lnk.display());
+            }
+            outcome
         }
         Err(e) => {
             let msg = format!("启用开机自启失败: {e}");
@@ -290,19 +335,27 @@ pub fn enable_autostart() -> (bool, String) {
 /// 禁用开机自启，返回 (成功, 消息)。
 pub fn disable_autostart() -> (bool, String) {
     let lnk = shortcut_path();
-    let r1 = if lnk.exists() {
-        std::fs::remove_file(&lnk).is_ok()
-    } else {
-        true
-    };
+    if let Err(e) = remove_shortcut_file(&lnk) {
+        // 快捷方式没删掉时绝不能去清禁用标记（清了下次开机就真启动了），也不能报成功。
+        let msg = format!("取消开机自启失败：{e}；本次没有改动任务管理器的禁用标记");
+        tracing::error!("{msg}");
+        return (false, msg);
+    }
     remove_legacy_registry();
     // 快捷方式没了，这一格就只剩一条陈旧标记：一并收掉，别留给下一次「打开」。
-    clear_approved(STARTUP_FOLDER_APPROVED_PATH, APPROVED_VALUE_NAME);
-    if r1 {
-        tracing::info!("已取消开机自启");
-        (true, "已取消开机自启".to_string())
-    } else {
-        (false, "删除启动快捷方式失败".to_string())
+    match clear_approved(STARTUP_FOLDER_APPROVED_PATH, APPROVED_VALUE_NAME) {
+        Ok(()) => {
+            tracing::info!("已取消开机自启");
+            (true, "已取消开机自启".to_string())
+        }
+        Err(e) => {
+            let msg = format!(
+                "启动快捷方式已删除，但清理任务管理器的残留禁用标记失败（{e}）；\
+                 请重试或在任务管理器里确认"
+            );
+            tracing::error!("{msg}");
+            (false, msg)
+        }
     }
 }
 
@@ -536,17 +589,97 @@ mod tests {
         );
         let on = body("pub fn enable_autostart(");
         assert!(
-            on.contains("clear_approved(STARTUP_FOLDER_APPROVED_PATH, APPROVED_VALUE_NAME)"),
+            on.split_whitespace()
+                .collect::<String>()
+                .replace(",)", ")")
+                .contains("clear_approved(STARTUP_FOLDER_APPROVED_PATH,APPROVED_VALUE_NAME)"),
             "打开那一头不清旧标记：任务管理器关过之后，重建 .lnk 也不会真的开机启动"
         );
         let off = body("pub fn disable_autostart(");
         assert!(
-            off.contains("clear_approved(STARTUP_FOLDER_APPROVED_PATH, APPROVED_VALUE_NAME)"),
+            off.split_whitespace()
+                .collect::<String>()
+                .replace(",)", ")")
+                .contains("clear_approved(STARTUP_FOLDER_APPROVED_PATH,APPROVED_VALUE_NAME)"),
             "关闭那一头留着一条陈旧标记"
         );
         assert_eq!(
             APPROVED_VALUE_NAME, SHORTCUT_NAME,
             "那一格的值名是快捷方式文件名"
+        );
+    }
+
+    /// 删除快捷方式只有确认不存在（NotFound）才算「已删掉」；删不掉的文件/目录
+    /// 必须交回 Err，不能像旧 `exists()` 那样跳过还报成功。
+    #[test]
+    fn shortcut_removal_treats_only_not_found_as_already_gone() {
+        let _lock = crate::paths::test_app_dir_lock();
+        let dir = crate::paths::test_app_dir("autostart_remove_result");
+        let lnk = dir.path().join(SHORTCUT_NAME);
+        assert!(remove_shortcut_file(&lnk).is_ok(), "本来就没有 = 已经删掉");
+        std::fs::write(&lnk, b"shortcut placeholder").unwrap();
+        assert!(remove_shortcut_file(&lnk).is_ok());
+        assert!(!lnk.exists(), "存在且可删的快捷方式必须真被删掉");
+
+        // 同名目录不能用 remove_file 删掉：必须 Err 并带原因，不许当成功。
+        let dir_as_lnk = dir.path().join("blocked.lnk");
+        std::fs::create_dir_all(&dir_as_lnk).unwrap();
+        let err = remove_shortcut_file(&dir_as_lnk).expect_err("删不掉的路径不能报成功");
+        assert!(
+            err.contains("删除启动快捷方式") && err.contains("blocked.lnk"),
+            "要说明是哪一份没删掉: {err}"
+        );
+    }
+
+    /// 启用时清禁用标记失败绝不能回报「已启用」：那会让开关随后又显示未启用，
+    /// 且下次开机实际不启动。只有清理成功（含本来就没有标记）才报成功。
+    #[test]
+    fn enable_reports_registry_clear_failure_instead_of_claiming_enabled() {
+        let (ok, msg) = enable_outcome(Err("拒绝访问".to_string()));
+        assert!(!ok, "清禁用标记失败不能报成功: {msg}");
+        assert!(
+            msg.contains("禁用标记") && msg.contains("拒绝访问") && msg.contains("仍不会"),
+            "要说清哪一步失败、后果是什么并带上原因: {msg}"
+        );
+        let (ok, msg) = enable_outcome(Ok(()));
+        assert!(ok, "{msg}");
+        assert!(msg.contains("已启用开机自启"), "{msg}");
+    }
+
+    /// 接线守卫：enable/disable 不再忽略 clear_approved 的返回值；disable 不用
+    /// Path::exists() 决定删不删，快捷方式删失败时绝不继续去清禁用标记。
+    #[test]
+    fn autostart_does_not_discard_registry_or_shortcut_failures() {
+        let src = include_str!("autostart.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块起点找不到了")];
+        let body = |head: &str| -> String {
+            let at = prod.find(head).unwrap_or_else(|| panic!("{head} 不见了"));
+            let rest = &prod[at..];
+            let end = rest.find("\n}\n").expect("函数体切不出来");
+            rest[..end]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let on = body("pub fn enable_autostart(");
+        assert!(
+            on.contains("enable_outcome(clear_approved("),
+            "enable 没把 clear_approved 的结果交给成败判定（或又写回忽略返回值）"
+        );
+        let off = body("pub fn disable_autostart(");
+        assert!(
+            off.contains("remove_shortcut_file(&lnk)") && !off.contains(".exists()"),
+            "disable 又用 exists() 决定删不删快捷方式：读不到时跳过删除还报成功"
+        );
+        assert!(
+            off.contains("return (false, msg)") && off.contains("match clear_approved("),
+            "disable 删快捷方式失败必须立刻失败返回，且要检查 clear_approved 的失败"
+        );
+        let clear = body("fn clear_approved(");
+        assert!(
+            clear.contains("NotFound") && !clear.contains("let _ ="),
+            "clear_approved 又吞掉了注册表失败（除 NotFound 外必须 Err）"
         );
     }
 }
