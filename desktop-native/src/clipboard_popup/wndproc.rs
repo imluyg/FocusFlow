@@ -241,6 +241,13 @@ pub(super) unsafe extern "system" fn edit_proc(
         draw_search_hint(hwnd);
         return result;
     }
+    // Enter/Esc 的 WM_KEYDOWN 已交给列表（`edit_key_goes_to_list`）并 return 0，但系统仍会
+    // 为这次按键生成 WM_CHAR('\r'/0x1B) 投给同一个 EDIT；单行编辑框收到它默认会 beep。
+    // 行内/设置搜索框的同一子类（edit_host.rs 的 `WM_CHAR if w.0 == VK_RETURN || ...`）
+    // 早就静默吞掉，这里补齐，只拦这两个控制字符、不影响正常打字/粘贴。
+    if msg == WM_CHAR && (w.0 == VK_RETURN.0 as usize || w.0 == VK_ESCAPE.0 as usize) {
+        return LRESULT(0);
+    }
     if msg == WM_SYSKEYDOWN {
         let parent = GetParent(hwnd).unwrap_or_default();
         if handle_sys_key(parent, w.0 as u32) {

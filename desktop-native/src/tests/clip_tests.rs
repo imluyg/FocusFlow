@@ -726,6 +726,44 @@ fn clip_search_forwards_navigation_keys_but_keeps_text_keys() {
     );
 }
 
+/// 剪贴板弹窗搜索框：Enter/Esc 的 WM_KEYDOWN 已交给列表后，系统仍会生成一条 WM_CHAR
+/// （'\r' / 0x1B）；单行 EDIT 收到它会响系统提示音。`edit_proc` 必须在 DefSubclassProc
+/// 之前静默吞掉这两条 WM_CHAR（与 edit_host 的行内/设置搜索框同一口径）。
+#[test]
+fn the_popup_search_edit_swallows_enter_and_esc_char_messages() {
+    let src = include_str!("../clipboard_popup/wndproc.rs").replace("\r\n", "\n");
+    let at = src
+        .find("pub(super) unsafe extern \"system\" fn edit_proc(")
+        .expect("edit_proc 不见了");
+    let rest = &src[at..];
+    let end = rest
+        .find("pub(super) fn edit_key_goes_to_list(")
+        .expect("edit_proc 的收尾不见了");
+    // 去掉注释行再比：注释里写着 WM_CHAR/VK_RETURN 不能算接线。
+    let flat: String = rest[..end]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let guard =
+        "ifmsg==WM_CHAR&&(w.0==VK_RETURN.0asusize||w.0==VK_ESCAPE.0asusize){returnLRESULT(0);}";
+    assert!(
+        flat.contains(guard),
+        "edit_proc 没拦下 Enter/Esc 的 WM_CHAR：单行 EDIT 会 beep。实际: {flat}"
+    );
+    let guard_at = flat.find("ifmsg==WM_CHAR").unwrap();
+    let def_at = flat
+        .rfind("DefSubclassProc(hwnd,msg,w,l)")
+        .expect("DefSubclassProc 不见了");
+    assert!(
+        guard_at < def_at,
+        "WM_CHAR 拦截必须排在 DefSubclassProc 之前，否则字符已经喂给 EDIT 了"
+    );
+}
+
 /// 周报数「达标」的那把尺子必须与面板/连续打卡那一份同值。
 ///
 /// 现量症状（`goal.daily_keys = 0`）：周报里「达标天数 7 / 7（每日目标 0 次）」连零活动
