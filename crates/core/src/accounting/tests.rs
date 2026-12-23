@@ -2626,3 +2626,123 @@ fn reserved_filter_labels_cannot_become_categories_or_subcategories() {
     let (ok, _) = update_subcategory("出行", "地铁", "公交");
     assert!(ok);
 }
+
+/// 名称是必填：只打空格的 item_name 能骗过 `is_empty()`，落库后成为列表/导出里
+/// 只剩金额的无名账。宿主写入口（插件可直接调）与更新入口都按 trim 后为空拒绝，
+/// 存进去的名字去掉首尾空白。
+#[test]
+fn blank_item_names_are_refused_at_host_write_and_update() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_blank_names");
+    init_db().expect("建库失败");
+    let count = || -> i64 {
+        open()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM expenses", [], |r| r.get(0))
+            .unwrap()
+    };
+    for blank in ["", "   ", " \t "] {
+        let why = add_expense_outcome("支出", blank, None, "2026-09-05", 12.5, None, None, None)
+            .expect_err("空白名称不该写得进");
+        assert!(
+            why.contains("名称") && why.contains("不能为空"),
+            "原因要说明名称不能为空: {why}"
+        );
+    }
+    assert_eq!(count(), 0, "被拒的空白名不许留下无名账");
+
+    let id = add_expense_outcome(
+        "支出",
+        "  午饭  ",
+        None,
+        "2026-09-05",
+        12.5,
+        None,
+        None,
+        None,
+    )
+    .expect("正常名称应当写得进");
+    assert_eq!(
+        get_expense_by_id(id).unwrap().item_name,
+        "午饭",
+        "首尾空白要去掉再存，界面/导出看到的名字与提示一致"
+    );
+
+    let mut e = get_expense_by_id(id).unwrap();
+    e.item_name = "   ".to_string();
+    let why = update_expense_outcome(id, &e).expect_err("编辑成空白名也要拒");
+    assert!(why.contains("名称") && why.contains("不能为空"), "{why}");
+    assert_eq!(
+        get_expense_by_id(id).unwrap().item_name,
+        "午饭",
+        "被拒的更新不许把原名称改成空白"
+    );
+}
+
+/// 巨大的有限金额（1e17）能过 `is_finite`/`> 0`，但按分 CAST 到 i64 会饱和、
+/// 两条同额 SUM 还会整数溢出让整月合计读不出来。写入口直接按单条上限拒绝，
+/// 上限内的金额照常可存且月度合计与明细一致。
+#[test]
+fn absurd_amounts_are_refused_so_cent_totals_cannot_overflow() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_amount_cap");
+    init_db().expect("建库失败");
+    let count = || -> i64 {
+        open()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM expenses", [], |r| r.get(0))
+            .unwrap()
+    };
+    for huge in [1.0e17, 1.0e308] {
+        let why = add_expense_outcome("支出", "大额", None, "2026-09-05", huge, None, None, None)
+            .expect_err("超过单条上限的金额不该写得进");
+        assert!(
+            why.contains("超过单条上限"),
+            "被拒原因要点明金额上限，不能只说写入失败: {why}"
+        );
+    }
+    assert_eq!(count(), 0, "被拒的超大金额不许留下任何一行");
+
+    // 上限本身允许：两条上限金额相加 20 亿元 = 2e11 分，远在 i64 内，月度合计精确。
+    let a = add_expense_outcome(
+        "支出",
+        "大额一",
+        None,
+        "2026-09-05",
+        MAX_EXPENSE_AMOUNT,
+        None,
+        None,
+        None,
+    )
+    .expect("上限金额应当允许写入");
+    let b = add_expense_outcome(
+        "支出",
+        "大额二",
+        None,
+        "2026-09-06",
+        MAX_EXPENSE_AMOUNT,
+        None,
+        None,
+        None,
+    )
+    .expect("第二条上限金额也应当允许");
+    assert!(a > 0 && b > 0);
+    let (expense, income) = monthly_summary("2026-09");
+    assert_eq!(
+        expense,
+        2.0 * MAX_EXPENSE_AMOUNT,
+        "两条上限金额的月度支出合计应为 20 亿元（按分整数相加，不饱和/不溢出）"
+    );
+    assert_eq!(income, 0.0);
+
+    // 编辑成超大金额同样拒绝，原值保留。
+    let mut e = get_expense_by_id(a).unwrap();
+    e.amount = 1.0e17;
+    let why = update_expense_outcome(a, &e).expect_err("改成超大金额也要拒");
+    assert!(why.contains("超过单条上限"), "{why}");
+    assert_eq!(
+        get_expense_by_id(a).unwrap().amount,
+        MAX_EXPENSE_AMOUNT,
+        "被拒的更新不许改动原金额"
+    );
+}

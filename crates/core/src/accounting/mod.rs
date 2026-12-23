@@ -203,6 +203,15 @@ where
 /// 静默算 0 —— 记录在列表里看得见、钱却怎么也对不上。挡在写入口比在读侧猜意图便宜。
 const EXPENSE_TYPES: [&str; 2] = ["支出", "收入"];
 
+/// 单条记账金额的上限（元）。
+///
+/// 汇总（`sum_cents`）把每条 `ROUND(amount * 100)` CAST 成 i64 再 SUM：1e17 元这类
+/// 「有限正数」能过 `is_finite`/`> 0`，但 ×100 超出 i64，SQLite 饱和成 i64::MAX，
+/// 单条总额错成 9.22e16；两条同额记录整数 SUM 直接 overflow，整月合计读不出来。
+/// 上限取 10 亿元：个人记账远够用，而 1e9 元 = 1e11 分，离 i64 上限还有约 9e7 倍，
+/// 正常条数不可能把它加爆。
+pub const MAX_EXPENSE_AMOUNT: f64 = 1_000_000_000.0;
+
 /// 分类的「适用方向」合法值 —— **不是** [`EXPENSE_TYPES`] 那一组。
 ///
 /// 两串中文是**流水**的收支（写进 `expenses.type`，被合计 SQL 按字面量比较）；
@@ -268,6 +277,14 @@ pub fn add_expense_outcome(
         tracing::warn!("记账类型「{rtype}」不在允许值里（支出/收入），这条没写进去");
         return Err(format!("记账类型「{rtype}」不在允许值里（支出/收入）"));
     }
+    // 名称是记账的必填项：面板提示「请填写名称」，但宿主是插件可直接调用的入口。
+    // 只打空格的名称 `is_empty()` 看不出来，会落成一条在列表里只剩金额的无名账；
+    // 首尾空白一并去掉（内部空格保留），库里存的就是界面上看到的名字。
+    let item_name = item_name.trim();
+    if item_name.is_empty() {
+        tracing::warn!("记账名称为空或只有空白，这条没写进去");
+        return Err("记账名称不能为空（只打空格也不行），写 午饭 这种名字".to_string());
+    }
     // 金额必须是有限数：面板那格是自由文本，`tonumber("1e999")` 在 Lua 里就是 `inf`，
     // 它能过面板那句"金额要大于 0"。写进库之后 inf 跟着进月度合计，一次手滑就让总额
     // 再也对不上；NaN 则被 SQLite 存成 NULL —— 那一行读取侧整行丢掉，条数却照算。
@@ -281,6 +298,12 @@ pub fn add_expense_outcome(
     if amount <= 0.0 {
         tracing::warn!("记账金额「{amount}」不是正数，这条没写进去");
         return Err(format!("金额「{amount}」必须大于 0（记账不收负数与零）"));
+    }
+    if amount > MAX_EXPENSE_AMOUNT {
+        tracing::warn!("记账金额「{amount}」超过单条上限 {MAX_EXPENSE_AMOUNT} 元，这条没写进去");
+        return Err(format!(
+            "金额「{amount}」超过单条上限 {MAX_EXPENSE_AMOUNT:.0} 元（过大的数会让月度合计按分溢出、读不出来）"
+        ));
     }
     // 日期尺子与读侧同一把（见 `normalize_date_filter`）。**空串也拒**：原先空值
     // 原样落库（`purchase_date TEXT NOT NULL` 容得下 `""`），因为**面板**自己会在
@@ -345,6 +368,12 @@ pub fn update_expense_outcome(id: i64, e: &Expense) -> Result<(), String> {
         tracing::warn!("记账类型「{rtype}」不在允许值里（支出/收入），#{id} 没改");
         return Err(format!("记账类型「{rtype}」不在允许值里（支出/收入）"));
     }
+    // 与 add 同一道名称闸：编辑不能把一条账改成空白名字（旧实现直接写回原字符串）。
+    let item_name = e.item_name.trim();
+    if item_name.is_empty() {
+        tracing::warn!("记账名称为空或只有空白，#{id} 没改");
+        return Err(format!("记账名称不能为空（只打空格也不行），#{id} 没改"));
+    }
     // 与 `add_expense_outcome` 同一道闸：改一笔同样能把 inf/NaN 写进库。
     if !e.amount.is_finite() {
         tracing::warn!("记账金额「{}」不是有限数，#{id} 没改", e.amount);
@@ -357,6 +386,16 @@ pub fn update_expense_outcome(id: i64, e: &Expense) -> Result<(), String> {
         tracing::warn!("记账金额「{}」不是正数，#{id} 没改", e.amount);
         return Err(format!(
             "金额「{}」必须大于 0（记账不收负数与零）",
+            e.amount
+        ));
+    }
+    if e.amount > MAX_EXPENSE_AMOUNT {
+        tracing::warn!(
+            "记账金额「{}」超过单条上限 {MAX_EXPENSE_AMOUNT} 元，#{id} 没改",
+            e.amount
+        );
+        return Err(format!(
+            "金额「{}」超过单条上限 {MAX_EXPENSE_AMOUNT:.0} 元（过大的数会让月度合计按分溢出、读不出来）",
             e.amount
         ));
     }
@@ -383,7 +422,7 @@ pub fn update_expense_outcome(id: i64, e: &Expense) -> Result<(), String> {
          amount=?5, category=?6, subcategory=?7, note=?8 WHERE id=?9",
         rusqlite::params![
             rtype,
-            e.item_name,
+            item_name,
             e.store,
             date,
             e.amount,

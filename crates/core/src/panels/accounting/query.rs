@@ -758,7 +758,10 @@ fn del_confirm(p: &mut AccountingPanel) {
 
 fn add_record(p: &mut AccountingPanel) {
     let amount = p.draft.amount.trim().parse::<f64>().unwrap_or(0.0);
-    if p.draft.item.is_empty() || amount <= 0.0 {
+    // 首尾空白先去掉：题干显示「请填写名称」，只打空格不算填写；成功时库里也存
+    // 去空白后的名字（否则列表/导出看到的名字与提示里说的不一致）。
+    let item = p.draft.item.trim().to_string();
+    if item.is_empty() || amount <= 0.0 {
         p.list_msg =
             "没保存：请填写名称，金额要大于 0（小数写 12.50 这种，别写 1,234）".to_string();
         return;
@@ -774,7 +777,6 @@ fn add_record(p: &mut AccountingPanel) {
     }
     let saved_date = p.draft.date.clone();
     let rtype = p.draft.rtype.clone();
-    let item = p.draft.item.clone();
     let store = p.draft.store.clone();
     let category = p.draft.category.clone();
     let subcategory = p.draft.subcategory.clone();
@@ -823,7 +825,8 @@ fn save_edit(p: &mut AccountingPanel) {
         return;
     };
     let amount = p.draft.amount.trim().parse::<f64>().unwrap_or(0.0);
-    if p.draft.item.is_empty() || amount <= 0.0 {
+    let item = p.draft.item.trim().to_string();
+    if item.is_empty() || amount <= 0.0 {
         // 刻意不清 editing_id：弹窗带着原草稿重新开出来，改完就能再保存。
         p.list_msg =
             "没保存：请填写名称，金额要大于 0（小数写 12.50 这种，别写 1,234）".to_string();
@@ -838,7 +841,7 @@ fn save_edit(p: &mut AccountingPanel) {
     let e = Expense {
         id: editing,
         rtype: p.draft.rtype.clone(),
-        item_name: p.draft.item.clone(),
+        item_name: item,
         store: non_blank(&p.draft.store),
         purchase_date: date,
         amount,

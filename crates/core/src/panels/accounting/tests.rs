@@ -2175,3 +2175,72 @@ fn opening_one_subpage_closes_the_other() {
     assert!(!p.budget_open);
     assert_eq!(p.view().title, "记账本");
 }
+
+/// 表单与编辑框只打空格不能保存成无名账；正常名称保存时首尾空白去掉，
+/// 被拒时草稿/弹窗保持原样方便改。
+#[test]
+fn whitespace_only_names_are_refused_and_real_names_are_saved_trimmed() {
+    let (_lock, _tmp) = setup("acc_panel_blank_item");
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.set_field("d_item", " \t ");
+    p.set_field("d_amount", "25");
+    p.action("add_record");
+    assert_eq!(
+        p.list_msg,
+        "没保存：请填写名称，金额要大于 0（小数写 12.50 这种，别写 1,234）"
+    );
+    assert!(
+        accounting::get_all_expenses(10).is_empty(),
+        "只打空格不许生成无名账"
+    );
+    assert_eq!(p.draft.item, " \t ", "被拒时保留用户输入方便改");
+
+    p.set_field("d_item", "  午饭  ");
+    p.set_field("d_amount", "25");
+    p.action("add_record");
+    assert!(p.list_msg.starts_with("已保存 #1："), "{}", p.list_msg);
+    let rows = accounting::get_all_expenses(10);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].item_name, "午饭", "存的名字要去掉首尾空白");
+
+    p.action("edit_1");
+    p.set_field("d_item", "   ");
+    p.action("save_edit");
+    assert_eq!(
+        p.list_msg,
+        "没保存：请填写名称，金额要大于 0（小数写 12.50 这种，别写 1,234）"
+    );
+    assert_eq!(p.editing_id, Some(1), "被拒时编辑弹窗保持打开");
+    assert_eq!(
+        accounting::get_expense_by_id(1).unwrap().item_name,
+        "午饭",
+        "编辑成空白名的更新不许落库"
+    );
+}
+
+/// 表单填 1e17 这类超大金额：宿主拒绝，面板显示原因、不生成记录，草稿保留给用户改。
+#[test]
+fn an_absurd_amount_in_the_form_is_refused_with_the_cap_reason_and_draft_kept() {
+    let (_lock, _tmp) = setup("acc_panel_amount_cap");
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.set_field("d_item", "大额");
+    p.set_field("d_amount", "100000000000000000");
+    p.action("add_record");
+    assert!(
+        p.list_msg.starts_with("没保存：")
+            && p.list_msg.contains("超过单条上限")
+            && p.list_msg.ends_with("没有生成记录"),
+        "要显示金额上限的原因且说清没生成记录: {}",
+        p.list_msg
+    );
+    assert!(
+        accounting::get_all_expenses(10).is_empty(),
+        "超大金额不许落库"
+    );
+    assert_eq!(
+        p.draft.amount, "100000000000000000",
+        "被拒时保留草稿，用户能直接改小再存"
+    );
+}
