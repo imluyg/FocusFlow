@@ -584,13 +584,21 @@ pub(crate) fn reset_stale_filters(p: &mut AccountingPanel) {
 /// 失败只记日志、不挡记账：这是便利功能；而且失败的原因已经由 prefs 侧交回，
 /// 页面上再插一句多半只是噪声（Lua 也是这么处理的）。
 pub(crate) fn save_last(p: &mut AccountingPanel) {
+    // 分类属于类型（食品饮料是支出分类、工资收入是收入分类）。类型变了而这次没写分类时，
+    // 旧分类必须一起清掉，否则重开面板会预填「收入 + 食品饮料」这种错配 ——
+    // 快速记账那一路已在 `quick.rs` 按同一规则清（d02f3c4），表单/编辑走这里同样清。
+    let type_changed = p.prefs.last_type != p.draft.rtype;
     p.prefs.last_type = p.draft.rtype.clone();
     // 分类/子分类只在**真有分类**时更新（旧 Lua 的 `if draft.category ~= "" then`）：
     // 保存一条「（无）」的记录不该把记住的上次分类清空 —— 下次记一笔是常态，
-    // 而"这次没分类"几乎是刻意的一次性选择。类型与渠道照旧无条件更新。
+    // 而"这次没分类"几乎是刻意的一次性选择。**类型没变时**照此保留；
+    // 类型切换又没写分类则属于上一条错配，不能沿用。类型与渠道照旧无条件更新。
     if !p.draft.category.is_empty() {
         p.prefs.last_cat = p.draft.category.clone();
         p.prefs.last_sub = p.draft.subcategory.clone();
+    } else if type_changed {
+        p.prefs.last_cat.clear();
+        p.prefs.last_sub.clear();
     }
     p.prefs.last_store = p.draft.store.clone();
     if let Err(e) = p.prefs.save() {

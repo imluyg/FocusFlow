@@ -848,6 +848,75 @@ fn saving_without_category_keeps_the_last_category() {
     assert_eq!(after.last_sub, "地铁");
 }
 
+/// 添加表单：切了收支类型又没写分类，旧类型记下的分类不能继续预填（d02f3c4 修过快速
+/// 记账那一腿，表单这条 `save_last` 漏了）。
+#[test]
+fn the_add_form_clears_the_last_category_when_the_type_changes_without_one() {
+    let (_lock, _tmp) = setup("acc_form_type_change_no_cat");
+    let prefs = Prefs {
+        last_cat: "食品饮料".to_string(),
+        last_sub: "午餐".to_string(),
+        ..Prefs::default()
+    };
+    prefs.save().expect("写偏好");
+
+    let mut p = AccountingPanel::new();
+    p.view();
+    assert_eq!(p.draft.rtype, "支出");
+    assert_eq!(p.draft.category, "食品饮料");
+    p.set_field("d_type", "收入");
+    p.set_field("d_category", "");
+    p.set_field("d_item", "红包");
+    p.set_field("d_amount", "50");
+    p.action("add_record");
+    assert!(p.list_msg.starts_with("已保存"), "{}", p.list_msg);
+    assert_eq!(p.prefs.last_type, "收入");
+    assert_eq!(
+        p.prefs.last_cat, "",
+        "切换类型又没写分类，旧支出分类必须清掉，不能留给下一次收入预填"
+    );
+    assert_eq!(p.prefs.last_sub, "");
+    let saved = crate::accounting::prefs::load();
+    assert_eq!(saved.last_type, "收入");
+    assert_eq!(saved.last_cat, "", "清掉的旧分类也要落盘");
+    assert_eq!(saved.last_sub, "");
+
+    p.action(PANEL_CLOSED);
+    p.view();
+    assert_eq!(p.draft.rtype, "收入");
+    assert_eq!(p.draft.category, "", "重开不能预填 收入 + 食品饮料");
+    assert_eq!(p.draft.subcategory, "");
+}
+
+/// 编辑表单走同一个 `save_last`：把一条无分类的收入记录保存后，旧支出分类同样要清。
+#[test]
+fn editing_a_record_into_a_type_without_category_clears_the_last_category() {
+    let (_lock, _tmp) = setup("acc_edit_type_change_no_cat");
+    add("红包", "收入", 50.0);
+    let prefs = Prefs {
+        last_cat: "食品饮料".to_string(),
+        last_sub: "午餐".to_string(),
+        ..Prefs::default()
+    };
+    prefs.save().expect("写偏好");
+
+    let mut p = AccountingPanel::new();
+    p.view();
+    assert_eq!(p.draft.rtype, "支出");
+    p.action("edit_1");
+    assert_eq!(p.draft.rtype, "收入");
+    assert_eq!(p.draft.category, "");
+    p.action("save_edit");
+    assert!(p.list_msg.starts_with("已更新记录 #1"), "{}", p.list_msg);
+    assert_eq!(p.prefs.last_type, "收入");
+    assert_eq!(p.prefs.last_cat, "", "编辑保存后旧支出分类不能留给收入");
+    assert_eq!(p.prefs.last_sub, "");
+    let saved = crate::accounting::prefs::load();
+    assert_eq!(saved.last_type, "收入");
+    assert_eq!(saved.last_cat, "");
+    assert_eq!(saved.last_sub, "");
+}
+
 // ===== R-10 添加分类失败要说原因 =====
 
 /// 重名分类：原因要指到「已经存在，要改类型请用『修改分类』」，不是光秃秃一句失败。
