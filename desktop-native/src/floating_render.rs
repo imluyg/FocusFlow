@@ -242,6 +242,11 @@ pub const LABEL_PX: i32 = 13;
 pub const VALUE_PX: i32 = 13;
 /// 卡片再窄就放不下「标签 + 五位数」。旧 WebView 默认 90，这里给它当下限。
 pub const MIN_W: i32 = 90;
+/// 卡片逻辑尺寸的上限（宽、高共用）。
+///
+/// 配置是手改的：`inf`/`1e999` 经 `as i32` 会饱和成 `i32::MAX`，`1e12` 也足以让
+/// `CreateDIBSection` 永远失败或申请巨块内存；4096 逻辑像素已远超任何真实卡片。
+pub const MAX_DIM: i32 = 4096;
 
 /// 内容需要的最小高度（逻辑像素）。
 ///
@@ -261,10 +266,13 @@ pub fn row_count(metric: Metric) -> usize {
 
 /// 悬浮窗该有多高（逻辑像素）：配置值是**下限**，内容多一行就要多一行。
 pub fn pill_height(cfg_height: f64, rows: usize) -> i32 {
-    let floor = if cfg_height.is_nan() {
-        48
+    // 非有限（NaN/±inf）一律回落默认 48：`inf as i32` 会饱和成 i32::MAX，
+    // `Surface::new` 拿着这个尺寸永远建不出位图，卡片整张停在旧帧或一帧都不画。
+    // 有限的离谱大值夹到上限，不能按 1e12 逻辑像素去申请位图。
+    let floor = if cfg_height.is_finite() {
+        cfg_height.round().clamp(24.0, MAX_DIM as f64) as i32
     } else {
-        cfg_height.max(24.0).round() as i32
+        48
     };
     floor.max(content_height(rows))
 }
@@ -700,6 +708,27 @@ mod tests {
             48,
             "配置读不出来也要有能看见的高度"
         );
+        // 非有限与离谱大值：`inf as i32` 会饱和成 i32::MAX，Surface::new 永远建不起来，
+        // 卡片整张不再绘制。非有限一律回落默认 48（行数多时再被内容顶高），
+        // 有限大值夹到上限而不是无限膨胀。
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(
+                pill_height(bad, 2),
+                48,
+                "非有限高度 {bad} 必须回落默认高度，不能饱和成 i32::MAX"
+            );
+            assert_eq!(
+                pill_height(bad, 3),
+                66,
+                "回落默认高度之后仍要被三行内容顶高"
+            );
+        }
+        assert_eq!(
+            pill_height(1.0e12, 2),
+            MAX_DIM,
+            "离谱大的有限高度要夹到上限，不能按 1e12 去建位图"
+        );
+        assert_eq!(pill_height(1.0e12, 3), MAX_DIM);
     }
 
     /// 长高之后卡片该待在哪：往下够就不动，不够就整张往上让，收回来时回到**锚点**。

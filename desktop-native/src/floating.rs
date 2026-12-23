@@ -910,6 +910,7 @@ mod anchor_tests {
     // 本测试模是选择性导入（不是 `use super::*`）：新用例引用生产项要在这里补名字。
     use super::{
         anchor_now, card_logical_size, logical_position_value, overlaps_taskbar, saved_scale, Mon,
+        DEFAULT_W,
     };
     use crate::floating_render as fr;
 
@@ -997,6 +998,31 @@ mod anchor_tests {
         );
         // 配置值高于两者时原样保住用户要的
         assert_eq!(card_logical_size(400.0, 120.0, 2, 48), (400, 120));
+        // 非有限的宽/高（手改 `inf` / `1e999`）：回落到默认宽 104、默认高 48，
+        // 不能让 `as i32` 饱和成 i32::MAX——那会让 CreateDIBSection 永远失败、卡片不再绘制。
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(
+                card_logical_size(bad, bad, 2, 48),
+                (DEFAULT_W as i32, 48),
+                "非有限的宽/高 {bad} 必须回落默认尺寸"
+            );
+        }
+        assert_eq!(
+            card_logical_size(f64::INFINITY, 48.0, 2, 48),
+            (DEFAULT_W as i32, 48),
+            "只有宽坏了时宽回落默认、高照常"
+        );
+        assert_eq!(
+            card_logical_size(400.0, f64::INFINITY, 2, 48),
+            (400, 48),
+            "只有高坏了时高回落默认、宽照常"
+        );
+        // 离谱大的有限值同样夹到上限：1e12 逻辑像素建位图必失败（也会把窗口放到屏外）。
+        assert_eq!(
+            card_logical_size(1.0e12, 1.0e12, 2, 48),
+            (fr::MAX_DIM, fr::MAX_DIM),
+            "过大的宽/高要夹到上限"
+        );
     }
 
     /// 混 DPI 多屏：存档倍数要在还原时用上、拖完要写回。

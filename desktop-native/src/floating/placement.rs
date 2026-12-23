@@ -159,8 +159,15 @@ pub(super) fn card_logical_size(
     rows: usize,
     taskbar_h: i32,
 ) -> (i32, i32) {
+    // 宽的非有限值（手改 `inf`/`1e999`）以及 `1e12` 这类离谱大值：回落默认宽 / 夹到上限。
+    // 直接 `as i32` 会饱和成 i32::MAX，与高度那条一样让 CreateDIBSection 永远失败。
+    let width = if width_cfg.is_finite() {
+        width_cfg.clamp(fr::MIN_W as f64, fr::MAX_DIM as f64) as i32
+    } else {
+        DEFAULT_W as i32
+    };
     (
-        width_cfg.max(fr::MIN_W as f64) as i32,
+        width,
         // 高度取「配置值」与「内容需要值」的大者，再至少和任务栏一样高：两行内容 48
         // 正好对齐 100% 缩放下的任务栏，而分层窗口没有滚动条 —— 画不下就是看不见。
         fr::pill_height(height_cfg, rows).max(taskbar_h),
