@@ -117,12 +117,16 @@ pub fn collector_toggle_action(listening: bool, started: bool) -> CollectorActio
     }
 }
 
-/// 把关掉的采集重新开起来：**只解暂停，绝不再起一个监听线程**。
+/// 把关掉的采集重新开起来：解暂停，并把监听线程的 `alive` 复位（真退出过则重起一条）。
 ///
-/// 为什么不走 `listener.start()`：`stop()` 只是把 `alive` 置 false，而 rdev 那个线程还挂在
-/// 钩子消息泵里（本仓记着"rdev 钩子没有 Unhook 的口子"这条账）—— 回调其实照旧在跑。
-/// 这时候再 start 就是**第二个钩子**，而 `alive` 与 `PauseFlag` 都是共享的那一枚 ⇒
-/// 每次按键被记两遍。计数的闸只有一枚（`PauseFlag`），所以回来走的也是这一枚。
+/// 必须**无条件**调 `listener.start()`，哪怕 rdev 线程此刻还挂在钩子上：`stop()` 只把
+/// `alive` 置 false，而 rdev 线程没有 Unhook 的口子、仍挂在钩子消息泵里。若因为
+/// `is_running()` 为真就跳过 `start()` 只解暂停，`alive` 会一直是 false；此后 rdev 线程
+/// 一旦意外返回，退出判定读到 `alive == false` 直接走人，5 秒自动重启被静默废掉
+/// （界面报「已恢复」、暂停位也是 false，按键却不再计数）。
+/// `start()` 自己按 `(alive, thread_exited)` 分岔（core `listener::start_action`）：旧线程
+/// 还在（挂在钩子上或退避里）时只复位 `alive`/`wake` 并叫醒，**绝不 spawn 第二个钩子**；
+/// 只有确实退出过才新起一条。计数的闸仍只有 `PauseFlag` 这一枚。
 pub fn resume_listening() -> Result<(), String> {
     let guard = slot().lock();
     let Ok(g) = guard else {
@@ -131,22 +135,14 @@ pub fn resume_listening() -> Result<(), String> {
     let Some(rt) = g.as_ref() else {
         return Err("采集从没起来过，这条不该走".to_string());
     };
-    // 停用时线程可能还挂在 rdev 消息循环里（stop 只置 alive），这时再 start 就是
-    // 第二个钩子、每次按键双记；只有线程确实退出过才重开。`start()` 自己按 alive
-    // 幂等，判据在这里是为了让"还活着"那一路绝不去碰它。
-    if !rt.listener.is_running() {
-        let why = "采集没起来";
-        rt.listener
-            .start(Arc::clone(&rt.db))
-            .map_err(|e| format!("{why}：{e}"))?;
-        crate::tracing_note(
-            "采集已恢复：监听线程已就位（退出过的重起一条，仍在退避的只叫醒，不会双记）",
-        );
-    } else {
-        crate::tracing_note("采集已恢复：键鼠与设备计数重新开跑（原监听线程仍在，不会双记）");
-    }
+    rt.listener
+        .start(Arc::clone(&rt.db))
+        .map_err(|e| format!("采集没起来：{e}"))?;
     rt.listener.set_paused(false);
     rt.listening.store(true, Ordering::SeqCst);
+    crate::tracing_note(
+        "采集已恢复：监听线程已就位（仍在钩子上的只复位叫醒，退出过的重起一条，不会双记）",
+    );
     Ok(())
 }
 
@@ -475,12 +471,17 @@ mod tests {
         assert_eq!(collector_toggle_action(true, false), CollectorAction::Stop);
     }
 
-    /// 接线守卫：「再打开」那一条**绝不在老线程还活着时再起一个** —— rdev 的钩子没有
-    /// Unhook 的口子，老线程还挂在消息泵里，再 start 就是第二个钩子，每次按键双记。
-    /// 反过来，线程确实退出过（`is_running()` 为假）时必须重开，否则"恢复"只翻了
-    /// 暂停位、界面说已恢复而键鼠一条都不记。
+    /// 接线守卫：「再打开」必须**无条件**把监听线程交给 `start()` 复位/叫醒/重起。
+    ///
+    /// rdev 的钩子没有 Unhook 的口子，老线程可能还挂在消息泵里：`stop()` 把 `alive`
+    /// 置 false 之后，若恢复这条按 `is_running()` 分岔、这里因为 running=true 跳过
+    /// `start()`，`alive` 就一直是 false —— 此后 rdev 线程一旦意外返回，退出判定看到
+    /// `alive == false` 直接退出，5 秒自动重启一次也不跑，界面却仍说「已恢复」。
+    /// 不双记靠的是 `start()` 内部的 `start_action(false, false) == WakeExisting`（core
+    /// 的 `start_wakes_an_existing_thread_instead_of_spawning_a_second_one` 钉着），
+    /// 而不是在这里跳过它。
     #[test]
-    fn resuming_only_starts_a_listener_when_the_old_thread_is_gone() {
+    fn resuming_rearms_the_listener_unconditionally_so_auto_restart_stays_alive() {
         let src = include_str!("collect.rs").replace("\r\n", "\n");
         // 先摘注释行再比：本文件的文档里就写着「不走 `listener.start()`」这类反例，
         // 不摘干净的话守卫会被自己的说明文字命中（这仓里为这一条栽过两次）。
@@ -509,16 +510,20 @@ mod tests {
         };
         let body = seg(at);
         assert!(
-            !body.contains("listener.start(") || body.contains("!rt.listener.is_running()"),
-            "恢复那条路无条件起监听线程了：老线程还活着就是第二个钩子，会双记"
+            body.contains("rt.listener.start(Arc::clone(&rt.db))"),
+            "恢复那条路没把监听线程交给 start()：alive 不复位，线程意外返回后自动重启被废掉"
         );
         assert!(
-            body.contains("rt.listener.is_running()"),
-            "恢复那条路没问监听线程是否还活着：线程退出过时只解暂停＝永远不再计数"
+            !body.contains("is_running()"),
+            "恢复那条路按 is_running() 分岔了：钩子还挂着时跳过 start()，alive 留在 false"
         );
         assert!(
             body.contains("rt.listener.set_paused(false)"),
             "恢复那条路没解暂停，等于什么都没做"
+        );
+        assert!(
+            body.contains("rt.listening.store(true,"),
+            "恢复那条路没翻回 listening 位"
         );
         let stop_at = src
             .find("pub fn stop_listening")
