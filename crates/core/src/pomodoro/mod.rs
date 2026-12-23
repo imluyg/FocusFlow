@@ -279,7 +279,12 @@ pub fn get_recent_sessions(limit: i64) -> (Vec<Session>, String) {
 /// 把它作为第四个返回值给 Lua，面板照 `accounting_plugin` 那句「这次没读全」的写法念出来。
 pub fn today_summary() -> (i64, i64, i64, String) {
     let today = Local::now().format("%Y-%m-%d").to_string();
-    let (sessions, gap) = get_sessions_by_date(&today, 1000);
+    // 汇总要的是当天**全部**会话的合计，不是列表页那一屏：`get_sessions_by_date` 的
+    // `limit` 原本按「最近 1000 条」传，结果一天超过 1000 段（工作+休息都算行）后，较早的
+    // 当天记录被 `LIMIT` 截掉，完成数/键鼠/时长静默偏小，而第四个返回值只报「行读不出来」。
+    // 走同一条读路、只是不设上限（SQLite 的 LIMIT 收 64 位整数），行坏掉与读不动的缺读
+    // 原因照旧原样带回来。
+    let (sessions, gap) = get_sessions_by_date(&today, i64::MAX);
     let work: Vec<&Session> = sessions.iter().filter(|s| s.rtype == "work").collect();
     let count = work.len() as i64;
     let total_keys = work.iter().map(|s| s.key_count).sum();

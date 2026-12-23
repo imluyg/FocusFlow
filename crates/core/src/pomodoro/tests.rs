@@ -369,6 +369,41 @@ fn an_unreadable_pomodoro_db_is_reported_instead_of_becoming_zero() {
     assert!(rows.is_empty(), "障碍清掉后表本来是空的（不是读不出来）");
 }
 
+/// 今日汇总不是「最近 1000 条里数一数」：当天超过 1000 段时必须全算。
+///
+/// `today_summary` 走的是带 `LIMIT 1000` 的列表查询：工作+休息一共超过 1000 段后，
+/// 较早的当天会话被截掉，而第四个返回值（缺读原因）只报「行读不出来」，截断不报 ——
+/// 面板于是把偏小的完成数/键鼠数当成确定答案。
+#[test]
+fn today_summary_counts_more_than_a_thousand_sessions() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_many");
+    init_db().ok();
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let n: i64 = 1005;
+    for i in 0..n {
+        let stamp = format!("{today} 09:00:{:02}", i % 60);
+        save_session(&Session {
+            id: 0,
+            rtype: "work".into(),
+            start_time: stamp.clone(),
+            end_time: stamp.clone(),
+            planned_seconds: 1500,
+            actual_seconds: 2,
+            key_count: 1,
+            created_at: stamp,
+        })
+        .unwrap();
+    }
+    let (count, keys, secs, gap) = today_summary();
+    assert!(gap.is_empty(), "读得全时不该有缺读原因: {gap}");
+    assert_eq!(
+        (count, keys, secs),
+        (n, n, n * 2),
+        "当天超过 1000 段时汇总被截断，而且没有任何一句提示"
+    );
+}
+
 /// 退出路径必须把**进行中的一段**落库。
 ///
 /// 旧版这条链是 `PluginManager::drop` → `unload_plugin` → 番茄钟插件 `cleanup()`
