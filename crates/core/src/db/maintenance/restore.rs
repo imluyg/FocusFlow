@@ -146,19 +146,39 @@ pub fn stamp_of_backup_file(path: &Path) -> Option<String> {
 
 /// 列 `backup/` 里所有能整组恢复的备份，按时间倒序。
 ///
-/// 目录不存在 ⇒ 空清单（新装没有备份不是错误）；目录读不出来 ⇒ `Err`。
+/// 目录不存在 ⇒ 空清单（新装没有备份不是错误）；目录读不出来、枚举中途有条目出错、
+/// 或某个条目的 metadata 读不出来 ⇒ `Err`：清单不完整时绝不能把看得见的成员当成
+/// 一整组去恢复（那会得到跨时间点的混合数据，还以为「已整组恢复到同一时间点」）。
 pub fn list_backup_sets() -> std::result::Result<Vec<BackupSet>, String> {
     let dir = paths::backup_dir();
     let rd =
         std::fs::read_dir(&dir).map_err(|e| format!("读不了备份目录 {}: {e}", dir.display()))?;
+    // 目录迭代到一半的条目错误不能 continue 跳过：那一条若是某组的一个 .db，返回的
+    // BackupSet 就少一份，restore_set 只校验/替换看得见的成员并报成功，用户以为整组
+    // 恢复到同一时间点，实际是跨时间点的混合数据。
+    let (entries, unreadable, first_err) = collect_dir_entries(rd);
+    if unreadable > 0 {
+        let why = format!(
+            "备份目录 {} 里有 {unreadable} 个条目读不出来（{}）—— 备份组清单不完整，\
+             为免把不完整的组当成整组恢复，本次不列出也不恢复任何备份",
+            dir.display(),
+            first_err.unwrap_or_default()
+        );
+        tracing::error!("{why}");
+        return Err(why);
+    }
     let mut db_by_stamp: BTreeMap<String, Vec<BackupFile>> = BTreeMap::new();
     let mut skipped_by_stamp: BTreeMap<String, usize> = BTreeMap::new();
-    for entry in rd {
-        let Ok(entry) = entry else { continue };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
+    for entry in entries {
+        // metadata 一次取类型与大小：读不出来（同步盘占位/ACL 拒绝/磁盘错误）必须
+        // 上抛，不能把长度折成 0 或把类型当成「不是文件」静默漏掉这一份。
+        let meta = entry.metadata().map_err(|e| {
+            format!(
+                "读不了备份条目 {} 的信息（备份组清单不完整，本次不列出也不恢复任何备份）: {e}",
+                entry.path().display()
+            )
+        })?;
+        if !meta.is_file() {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -168,12 +188,11 @@ pub fn list_backup_sets() -> std::result::Result<Vec<BackupSet>, String> {
             let Some((stamp, unit)) = parse_backup_db_name(&name) else {
                 continue;
             };
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
             db_by_stamp.entry(stamp).or_default().push(BackupFile {
                 name,
                 unit,
                 path: entry.path(),
-                len,
+                len: meta.len(),
             });
         } else if let Some(stamp) = stamp_of_any_backup_file(&name) {
             // WAL/SHM 是残留不是"没恢复的一项"。

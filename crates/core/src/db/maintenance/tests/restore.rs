@@ -437,3 +437,36 @@ fn backup_names_parse_from_the_tail_so_underscored_units_survive() {
     let p = std::path::Path::new("E:\\x\\focusflow_clipboard_20260101_120000.db");
     assert_eq!(stamp_of_backup_file(p).as_deref(), Some("20260101_120000"));
 }
+
+/// 恢复用的备份清单不能吞掉目录枚举或条目 metadata 的失败：漏掉组里一份 .db 时，
+/// `restore_set` 会把看得见的成员当成完整一组恢复，得到跨时间点的混合数据。
+///
+/// 条目中途出错在真目录上不好稳定制造；这里钉住接线（与 backup_aux 的合成迭代器
+/// 用例互补）：走 `collect_dir_entries` 计数并返回 Err，不再 `let Ok(entry) = ... else continue`，
+/// metadata 失败不得折成 0 或静默跳过。
+#[test]
+fn backup_listing_does_not_swallow_entry_or_metadata_errors() {
+    let src = prod_src();
+    let at = src
+        .find("pub fn list_backup_sets(")
+        .expect("list_backup_sets 不见了");
+    let rest = &src[at..];
+    let body = &rest[..rest.find("\n}\n").expect("list_backup_sets 函数体切不出来")];
+    let code: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        code.contains("collect_dir_entries(") && code.contains("unreadable > 0"),
+        "list_backup_sets 没走 collect_dir_entries 的计错并拒绝：枚举中途漏一份会被当成完整组恢复"
+    );
+    assert!(
+        !code.contains("let Ok(entry) = entry"),
+        "枚举条目出错又被 continue 跳过了：备份组可能少一份"
+    );
+    assert!(
+        code.contains(".metadata().map_err") && !code.contains(".map(|m| m.len()).unwrap_or(0)"),
+        "条目 metadata 失败又被折成 0 长度/跳过：清单不完整必须 Err"
+    );
+}
