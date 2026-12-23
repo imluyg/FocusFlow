@@ -8,7 +8,8 @@
 //! 分析页必须把未归类单独列一桶，不许默认塞进"中性"或折成 0%。
 //!
 //! 写盘纪律（与别名表同一套）：读-改-写串行；原子替换；文件损坏时原文另存
-//! `.json.bad` 再从空表开始；文件被占用/权限不足（读不出但内容可能完好）时**拒绝写回**，
+//! `.json.bad` 再从空表开始，**另存失败则拒绝写回**（原文只剩这一份）；
+//! 文件被占用/权限不足（读不出但内容可能完好）时同样**拒绝写回**，
 //! 免得一次归类把其余全部归类抹掉。
 
 use std::collections::BTreeMap;
@@ -103,12 +104,23 @@ pub fn load() -> Loaded {
             table: Table { map },
             note: None,
         },
-        Read::Broken => Loaded {
+        Read::Broken { saved: true } => Loaded {
             table: Table::default(),
             note: Some(
                 "应用归类文件损坏，已把原文另存为 app_categories.json.bad；这一轮按未归类显示"
                     .to_string(),
             ),
+        },
+        // 留档失败时不能再说「已另存」：原文此刻只剩原文件这一份，下一次写回已被拒绝，
+        // 但用户得知道要先让目录可写/手动备份，否则以为 `.bad` 里已经有一份。
+        Read::Broken { saved: false } => Loaded {
+            table: Table::default(),
+            note: Some(format!(
+                "应用归类文件损坏，且原文另存为 {} 失败；为免覆盖唯一一份可手工修复的原文，\
+                 这一轮只按未归类显示、不写回文件（文件位置 {}）",
+                file_path().with_extension("json.bad").display(),
+                file_path().display()
+            )),
         },
         Read::Unreadable => Loaded {
             table: Table::default(),
@@ -128,7 +140,8 @@ pub fn set(app: &str, category: Category) -> anyhow::Result<usize> {
     let path = file_path();
     let mut map = match try_read(&path) {
         Read::Good(m) => m,
-        Read::Broken => BTreeMap::new(),
+        Read::Broken { saved: true } => BTreeMap::new(),
+        Read::Broken { saved: false } => return Err(broken_unsaved_err(&path)),
         Read::Unreadable => return Err(unreadable_err(&path)),
     };
     map.insert(app, category);
@@ -143,7 +156,8 @@ pub fn clear_app(app: &str) -> anyhow::Result<bool> {
     let path = file_path();
     let mut map = match try_read(&path) {
         Read::Good(m) => m,
-        Read::Broken => BTreeMap::new(),
+        Read::Broken { saved: true } => BTreeMap::new(),
+        Read::Broken { saved: false } => return Err(broken_unsaved_err(&path)),
         Read::Unreadable => return Err(unreadable_err(&path)),
     };
     let removed = map.remove(&app).is_some();
@@ -159,7 +173,8 @@ pub fn clear_all() -> anyhow::Result<usize> {
     let path = file_path();
     let map = match try_read(&path) {
         Read::Good(m) => m,
-        Read::Broken => BTreeMap::new(),
+        Read::Broken { saved: true } => BTreeMap::new(),
+        Read::Broken { saved: false } => return Err(broken_unsaved_err(&path)),
         Read::Unreadable => return Err(unreadable_err(&path)),
     };
     let n = map.len();
@@ -188,9 +203,24 @@ fn unreadable_err(path: &std::path::Path) -> anyhow::Error {
     )
 }
 
+/// 坏文件解析失败、且原文另存 `.json.bad` 也失败：原文件里的内容没有第二份拷贝，
+/// 任何整表写回都会把它永久盖掉，所以这一次改动必须整体取消。
+fn broken_unsaved_err(path: &std::path::Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "应用归类文件损坏，且原文另存为 {} 失败：为免覆盖唯一一份可手工修复的原文，\
+         已取消本次改动。请先让该目录可写（或手动备份文件）再试；文件位置 {}",
+        path.with_extension("json.bad").display(),
+        path.display()
+    )
+}
+
 enum Read {
     Good(BTreeMap<String, Category>),
-    Broken,
+    /// 解析失败。`saved` = 原文已经确实存进 `.json.bad`（含此前已存过同一份内容）；
+    /// `false` = 另存失败，原文只剩原文件这一份，整表写回一律拒绝。
+    Broken {
+        saved: bool,
+    },
     Unreadable,
 }
 
@@ -229,18 +259,25 @@ fn try_read(path: &std::path::Path) -> Read {
             Read::Good(map)
         }
         Err(e) => {
-            tracing::error!("应用归类文件解析失败，原文另存为 .json.bad 后重新开始: {e}");
+            tracing::error!("应用归类文件解析失败，尝试把原文另存为 .json.bad: {e}");
             let bad = path.with_extension("json.bad");
             let already_saved = std::fs::read(&bad).is_ok_and(|old| old == bytes);
-            if !already_saved {
-                if let Err(e) = std::fs::write(&bad, &bytes) {
-                    tracing::error!(
-                        "应用归类坏文件另存失败（{}）：下一次写回会覆盖这份原文: {e}",
-                        bad.display()
-                    );
+            let saved = if already_saved {
+                true
+            } else {
+                match std::fs::write(&bad, &bytes) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::error!(
+                            "应用归类坏文件另存失败（{}）：原文只剩这一份，下一次写回会覆盖它，\
+                             先拒绝改动: {e}",
+                            bad.display()
+                        );
+                        false
+                    }
                 }
-            }
-            Read::Broken
+            };
+            Read::Broken { saved }
         }
     }
 }

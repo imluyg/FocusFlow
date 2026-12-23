@@ -209,3 +209,61 @@ fn negative_seconds_do_not_break_the_sum() {
     assert_eq!(s.unclassified, 10);
     assert!(s.adds_up());
 }
+
+/// 坏文件另存 `.json.bad` 失败时：不许谎称已留档，更不许下一次归类把唯一一份原文覆盖掉。
+///
+/// 夹具用「同名目录占住 .bad」造出另存必失败：原文件是损坏 JSON，而 `.bad` 写不进去。
+/// 旧实现把另存失败只记一条 error 日志，`load()` 仍固定说「已把原文另存为 .bad」；
+/// 随后任意一次 `set()` 把坏原文整份原子替换掉 —— 用户再也拿不回可手工修复的原文。
+#[test]
+fn a_bad_file_that_cannot_be_archived_is_not_overwritten_or_called_saved() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let (_tmp, path) = setup("appcats_bad_archive_fails");
+    let corrupt = "{ broken and not valid json";
+    seed(&path, corrupt);
+    let bad = path.with_extension("json.bad");
+    std::fs::create_dir_all(&bad).unwrap(); // 占住 .bad：std::fs::write 必失败
+
+    let loaded = load();
+    assert!(loaded.table.is_empty(), "坏文件仍按空表显示");
+    let note = loaded.note.unwrap_or_default();
+    assert!(
+        note.contains("失败"),
+        "另存失败要在提示里说出来，不能只说文件损坏: {note}"
+    );
+    assert!(
+        !note.contains("已把原文另存为"),
+        "另存失败时不许谎称已把原文留档: {note}"
+    );
+
+    // 三种整表写回都必须拒绝：原文只剩这一份，写回一次就永久丢失。
+    let e_set = set("code.exe", Category::Neutral).expect_err("另存失败时 set 不许覆盖原文");
+    assert!(
+        e_set.to_string().contains("取消本次改动"),
+        "错误要说清改动被取消及原因: {e_set}"
+    );
+    let e_clear = clear_app("code.exe").expect_err("另存失败时 clear_app 不许覆盖原文");
+    assert!(e_clear.to_string().contains("取消本次改动"), "{e_clear}");
+    let e_all = clear_all().expect_err("另存失败时 clear_all 不许覆盖原文");
+    assert!(e_all.to_string().contains("取消本次改动"), "{e_all}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        corrupt,
+        "坏文件原文被整表写回抹掉了"
+    );
+
+    // 反向腿：让 .bad 可写之后，同一条路要能照旧自愈（原文归档、新归类写回）。
+    std::fs::remove_dir(&bad).unwrap();
+    let loaded = load();
+    assert!(
+        loaded
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("已把原文另存为")),
+        "归档成功后提示要回到已留档口径: {:?}",
+        loaded.note
+    );
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), corrupt);
+    assert_eq!(set("code.exe", Category::Neutral).unwrap(), 1);
+    assert_eq!(load().table.get("code.exe"), Some(Category::Neutral));
+}

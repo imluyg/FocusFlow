@@ -69,3 +69,44 @@ fn unreadable_file_is_not_overwritten_but_broken_file_self_heals() {
     );
     assert_eq!(table().resolve("k5"), Some("再来一次"));
 }
+
+/// 坏别名文件另存 `.json.bad` 失败时：原文只剩这一份，set/clear 必须拒绝覆盖。
+///
+/// 旧实现把另存失败只记一条 error 日志，仍按空表继续整表写回 —— 坏原文被
+/// 替换成新表，用户再也找不回可手工修复的内容。夹具用目录占住 `.bad` 让另存必失败。
+#[test]
+fn a_bad_alias_file_that_cannot_be_archived_is_not_overwritten() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("alias_bad_archive_fails");
+    let path = alias_path();
+    let corrupt = "{ broken alias json";
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, corrupt).expect("写坏别名文件");
+    invalidate_cache();
+    let bad = path.with_extension("json.bad");
+    std::fs::create_dir_all(&bad).unwrap(); // 占住 .bad：另存必失败
+
+    let e_set = set("k1", "办公键盘").expect_err("另存失败时 set 不许覆盖原文");
+    assert!(
+        e_set.to_string().contains("取消本次改动"),
+        "错误要说清改动被取消及原因: {e_set}"
+    );
+    let e_clear = clear("k1").expect_err("另存失败时 clear 不许覆盖原文");
+    assert!(e_clear.to_string().contains("取消本次改动"), "{e_clear}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        corrupt,
+        "坏别名文件原文被整表写回抹掉了"
+    );
+
+    // 反向腿：撤掉障碍后，读侧把原文归档，随后写回照旧自愈。
+    std::fs::remove_dir(&bad).unwrap();
+    let _ = table();
+    assert_eq!(
+        std::fs::read_to_string(&bad).unwrap(),
+        corrupt,
+        "恢复可写后原文要先归档到 .json.bad"
+    );
+    assert_eq!(set("k1", "办公键盘").expect("归档成功后应可写回"), 1);
+    assert_eq!(table().resolve("k1"), Some("办公键盘"));
+}

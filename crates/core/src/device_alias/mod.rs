@@ -201,9 +201,9 @@ pub fn migrate_exact_keys_to_identity() {
     let path = alias_path();
     let map = match try_read_map(&path) {
         AliasRead::Good(m) => m,
-        // Broken：原文已另存 .json.bad，从空表开始与 set() 的语义一致 ——
-        // 没有别名可迁，直接返回。
-        AliasRead::Broken => return,
+        // Broken（无论原文是否已成功另存）：迁移不写回、直接返回 ——
+        // 没有可信别名可迁；另存失败时改由 set()/clear() 拒绝覆盖原文。
+        AliasRead::Broken { .. } => return,
         AliasRead::Unreadable => {
             tracing::warn!("设备别名迁移跳过：别名文件此刻读不出来，下次启动重试");
             return;
@@ -367,11 +367,16 @@ fn cached_table(path: &Path, stamp: Stamp) -> Option<AliasTable> {
 ///   覆盖就是真丢数据，必须停手；
 /// - `Broken`：非法 UTF-8（记事本"另存为 ANSI"）或 JSON 截断 —— 这份内容我们自己已经
 ///   用不了，另存一份 `.json.bad` 之后可以从空表重新开始（既有测试断言的
-///   "坏文件后仍可正常写入"就是这一类，语义保留）；
+///   "坏文件后仍可正常写入"就是这一类，语义保留）；但**另存失败时**原文没有第二份，
+///   带 `saved: false` 交给写路拒绝覆盖（原先只记日志，下一次 set 就把原文抹掉）；
 /// - `Good`：正常，或文件本来不存在。
 enum AliasRead {
     Good(BTreeMap<String, String>),
-    Broken,
+    /// 解析失败。`saved` = 原文已经确实存进 `.json.bad`（含此前已存过同一份内容）；
+    /// `false` = 另存失败，原文只剩原文件这一份，整表写回一律拒绝。
+    Broken {
+        saved: bool,
+    },
     Unreadable,
 }
 
@@ -392,22 +397,31 @@ fn try_read_map(path: &std::path::Path) -> AliasRead {
     match serde_json::from_slice::<BTreeMap<String, String>>(json) {
         Ok(map) => AliasRead::Good(map),
         Err(e) => {
-            tracing::error!("设备别名文件解析失败，原文另存为 .json.bad 后重新开始: {e}");
+            tracing::error!("设备别名文件解析失败，尝试把原文另存为 .json.bad: {e}");
             // 留一份原文，名字还有机会救回来；只留一个文件，别把目录刷成一堆备份。
             // 判据是"内容是否已相同"而不是"文件是否存在"：第二次弄坏文件时旧的 `.bad`
             // 是上一代内容，跳过写入就等于下一行 set() 整表写回时把这一代原文直接盖掉 ——
             // 日志却还写着"原文另存为 .json.bad"。
+            // 另存失败时原文只剩原文件这一份：把 `saved = false` 交出去，让 set()/clear()
+            // 拒绝写回；只记一条 error 日志而照旧继续整表覆盖，等于把唯一可修复的原文丢掉。
             let bad = path.with_extension("json.bad");
             let already_saved = std::fs::read(&bad).is_ok_and(|old| old == bytes);
-            if !already_saved {
-                if let Err(e) = std::fs::write(&bad, &bytes) {
-                    tracing::error!(
-                        "设备别名坏文件另存失败（{}）：下一次写回会覆盖这份原文: {e}",
-                        bad.display()
-                    );
+            let saved = if already_saved {
+                true
+            } else {
+                match std::fs::write(&bad, &bytes) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::error!(
+                            "设备别名坏文件另存失败（{}）：原文只剩这一份，下一次写回会覆盖它，\
+                             先拒绝改动: {e}",
+                            bad.display()
+                        );
+                        false
+                    }
                 }
-            }
-            AliasRead::Broken
+            };
+            AliasRead::Broken { saved }
         }
     }
 }
@@ -417,6 +431,17 @@ fn alias_unreadable(path: &std::path::Path) -> anyhow::Error {
     anyhow::anyhow!(
         "设备别名文件此刻读不出来（常被同步盘或杀软短暂占用），已取消本次改动：\
          继续写会把其余别名一起抹掉。稍等几秒再试一次即可；文件位置 {}",
+        path.display()
+    )
+}
+
+/// 坏别名文件解析失败、且原文另存 `.json.bad` 也失败：原文件里的内容没有第二份拷贝，
+/// 任何整表写回都会把它永久盖掉，所以这一次改动必须整体取消。
+fn alias_broken_unsaved(path: &std::path::Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "设备别名文件损坏，且原文另存为 {} 失败：为免覆盖唯一一份可手工修复的原文，\
+         已取消本次改动。请先让该目录可写（或手动备份文件）再试；文件位置 {}",
+        path.with_extension("json.bad").display(),
         path.display()
     )
 }
@@ -463,7 +488,8 @@ pub fn set(device_key: &str, alias: &str) -> anyhow::Result<usize> {
     let path = alias_path();
     let mut map = match try_read_map(&path) {
         AliasRead::Good(m) => m,
-        AliasRead::Broken => BTreeMap::new(),
+        AliasRead::Broken { saved: true } => BTreeMap::new(),
+        AliasRead::Broken { saved: false } => return Err(alias_broken_unsaved(&path)),
         AliasRead::Unreadable => return Err(alias_unreadable(&path)),
     };
     let identity = hardware_identity_key(device_key);
@@ -484,7 +510,8 @@ pub fn clear(device_key: &str) -> anyhow::Result<bool> {
     let path = alias_path();
     let mut map = match try_read_map(&path) {
         AliasRead::Good(m) => m,
-        AliasRead::Broken => BTreeMap::new(),
+        AliasRead::Broken { saved: true } => BTreeMap::new(),
+        AliasRead::Broken { saved: false } => return Err(alias_broken_unsaved(&path)),
         AliasRead::Unreadable => return Err(alias_unreadable(&path)),
     };
     let identity = hardware_identity_key(device_key);
