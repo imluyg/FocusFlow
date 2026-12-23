@@ -677,6 +677,136 @@ fn cleanup_and_reset_cover_the_hanzi_store_with_the_same_boundary() {
     crate::db::connection::clear_aux_cache();
 }
 
+/// 按日期清理必须清掉过期的暂存明细 key_log：只删聚合表的话，下一次启动
+/// migrate_v2 会把过期明细重新聚回刚被清理的日期（而且边界按同一本地日期口径算）。
+#[test]
+fn cleanup_removes_stale_staged_key_log_so_migration_cannot_resurrect_old_days() {
+    use chrono::TimeZone;
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("cleanup_staged_keylog");
+    let year = Local::now().year();
+    let path = paths::year_db_path(year);
+    let old_day = Local::now().date_naive() - chrono::Days::new(10);
+    let old_dk = queries::day_key_of_date(old_day);
+    let old_ts = Local
+        .from_local_datetime(&old_day.and_hms_opt(12, 0, 0).unwrap())
+        .single()
+        .expect("本地正午应唯一")
+        .timestamp();
+    let now_ts = Local::now().timestamp();
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        connection::ensure_staging_table(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts(date_key, count) VALUES (?1, 9)",
+            [old_dk],
+        )
+        .unwrap();
+        for i in 0..3i64 {
+            conn.execute(
+                "INSERT INTO key_log(key_name, timestamp) VALUES (?1, ?2)",
+                rusqlite::params!["A", old_ts + i],
+            )
+            .unwrap();
+        }
+        // 保留窗口内（今天）的暂存明细不能跟着被清掉。
+        conn.execute(
+            "INSERT INTO key_log(key_name, timestamp) VALUES (?1, ?2)",
+            rusqlite::params!["A", now_ts],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+
+    let report = cleanup_old_data(1);
+    assert!(report.failed_years.is_empty(), "{report:?}");
+    assert_eq!(
+        report.deleted, 4,
+        "过期 daily 1 行 + 过期暂存明细 3 行都该算进删除数: {report:?}"
+    );
+    {
+        let conn = connection::open_ro(&path).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM key_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1, "今天那条暂存明细必须保留");
+    }
+    // 模拟下次启动：只剩今天那 1 条可迁移，10 天前被清理的计数绝不能复活。
+    let migrated = migrate_v2_file(&path, year);
+    assert_eq!(migrated, 1, "迁移只该看到今天留下的暂存明细");
+    let conn = connection::open_ro(&path).unwrap();
+    let old_daily: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM daily_counts WHERE date_key = ?1",
+            [old_dk],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let old_keys: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM key_counts WHERE date_key = ?1",
+            [old_dk],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        (old_daily, old_keys),
+        (0, 0),
+        "过期暂存明细被下次启动重新聚合回已清理的日期"
+    );
+}
+
+/// 只有暂存明细 key_log、还没落成任何聚合行的年度库（导入事务提交后崩溃/迁移失败）：
+/// 它也是「有数据」的年度库，清理必须看见它，不能因为聚合表全空就当空壳跳过。
+#[test]
+fn cleanup_sees_a_year_that_only_holds_staged_key_log_rows() {
+    use chrono::TimeZone;
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("cleanup_keylog_only_year");
+    let year = Local::now().year();
+    let path = paths::year_db_path(year);
+    let old_day = Local::now().date_naive() - chrono::Days::new(10);
+    let old_dk = queries::day_key_of_date(old_day);
+    let old_ts = Local
+        .from_local_datetime(&old_day.and_hms_opt(12, 0, 0).unwrap())
+        .single()
+        .expect("本地正午应唯一")
+        .timestamp();
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        connection::ensure_staging_table(&conn).unwrap();
+        for i in 0..2i64 {
+            conn.execute(
+                "INSERT INTO key_log(key_name, timestamp) VALUES (?1, ?2)",
+                rusqlite::params!["A", old_ts + i],
+            )
+            .unwrap();
+        }
+    }
+    queries::invalidate_years_cache();
+    assert!(
+        queries::try_available_years().unwrap().contains(&year),
+        "只带暂存明细的年度库不能被年份列表当空壳剔掉，否则清理根本不会看它"
+    );
+
+    let report = cleanup_old_data(1);
+    assert!(report.failed_years.is_empty(), "{report:?}");
+    assert_eq!(report.deleted, 2, "两条过期暂存明细应被清掉: {report:?}");
+    let migrated = migrate_v2_file(&path, year);
+    assert_eq!(migrated, 0, "清理后不应再有可迁移的过期明细");
+    let conn = connection::open_ro(&path).unwrap();
+    let old_daily: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM daily_counts WHERE date_key = ?1",
+            [old_dk],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_daily, 0, "只有暂存明细的旧日期在清理后又复活了");
+}
+
 /// 汉字库读不动时：清理/重置都要继续做完年度库那部分，同时把自己报成未完成并说清原因。
 #[test]
 fn unreadable_hanzi_db_is_reported_as_incomplete_with_a_reason() {

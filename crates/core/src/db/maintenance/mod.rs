@@ -76,5 +76,13 @@ pub(crate) const DATA_TABLES: [&str; 6] = [
     "device_key_counts",
 ];
 
+/// 暂存明细 `key_log.timestamp`（Unix 秒）→ 本地日序号（`date_key` 同口径）的 SQL 表达式。
+///
+/// 迁移（`archive::migrate_v2_file`）与按日期清理（`cleanup_old_data`）必须用同一式：
+/// 否则清理按一种本地日期口径删、迁移按另一种聚合，边界日的明细会漏删或错桶，
+/// 下一次启动又从 key_log 聚回已清理的日期。
+pub(crate) const KEY_LOG_LOCAL_DAY_KEY: &str =
+    "CAST(julianday(date(timestamp,'unixepoch','localtime')) - 2440587.5 AS INTEGER)";
+
 #[cfg(test)]
 mod tests;

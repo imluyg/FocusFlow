@@ -781,8 +781,7 @@ pub(crate) fn migrate_v2_file(path: &Path, year: i32) -> i64 {
         // 顺带修掉第二件事：`CAST(x / 86400 AS INTEGER)` 对**负数向零截断**，
         // 1970 年之前的时间戳会被塞进错的一天 —— 而且截出来的 0 是
         // "看起来合法"的 1970-01-01，事后根本查不出来。
-        const LOCAL_DAY_KEY: &str = "CAST(julianday(date(timestamp,'unixepoch','localtime')) \
-                                     - 2440587.5 AS INTEGER)";
+        const LOCAL_DAY_KEY: &str = KEY_LOG_LOCAL_DAY_KEY;
         // 换算不出本地日期的明细（脏到超出 SQLite 的 0000..9999 年，或这个构建没带
         // date/`localtime` 支持）先数一遍再决定要不要动手。
         // 实测：即使没有这道守卫，紧随其后的 hourly_counts 也会因为

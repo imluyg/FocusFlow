@@ -145,8 +145,32 @@ pub(crate) fn all_year_db_files_or_record(report: &mut MaintenanceReport) -> Opt
     Some(years)
 }
 
-/// 这个年度库的六张聚合表里是不是一行都没有了。
-fn year_has_no_aggregate_rows(conn: &Connection) -> rusqlite::Result<bool> {
+/// 暂存表 key_log 里早于 `cutoff_dk` 的明细数（没有这张表记 0；问不出/查失败要报错）。
+///
+/// `timestamp` 是 Unix 秒，用与迁移同一式（[`KEY_LOG_LOCAL_DAY_KEY`]）折成本地日；
+/// 换不出本地日期的脏行不计入（`< ?1` 对 NULL 不成立），留给 migrate_v2 的完整性闸拒绝、
+/// 不会被误删。
+fn stale_key_log_count(conn: &Connection, cutoff_dk: i64) -> anyhow::Result<i64> {
+    match connection::table_presence(conn, "key_log") {
+        connection::Presence::No => Ok(0),
+        connection::Presence::Unreadable(why) => {
+            Err(anyhow::anyhow!("问不出暂存表 key_log 是否存在: {why}"))
+        }
+        connection::Presence::Yes => conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM key_log WHERE {KEY_LOG_LOCAL_DAY_KEY} < ?1"),
+                [cutoff_dk],
+                |r| r.get(0),
+            )
+            .map_err(|e| anyhow::anyhow!("查 key_log 里的过期明细失败: {e}")),
+    }
+}
+
+/// 这个年度库里是不是已经没有任何数据行了：六张聚合表 + 待聚合的暂存明细 key_log。
+///
+/// key_log 里还有明细时不能当作空库去清导入指纹：那些明细下一次启动会聚合成数据，
+/// 指纹先被清掉就可能被同一份源再导一遍。
+fn year_has_no_aggregate_rows(conn: &Connection) -> anyhow::Result<bool> {
     for table in DATA_TABLES {
         let exists: i64 =
             conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |r| {
@@ -156,7 +180,16 @@ fn year_has_no_aggregate_rows(conn: &Connection) -> rusqlite::Result<bool> {
             return Ok(false);
         }
     }
-    Ok(true)
+    match connection::table_presence(conn, "key_log") {
+        connection::Presence::No => Ok(true),
+        connection::Presence::Unreadable(why) => {
+            Err(anyhow::anyhow!("问不出暂存表 key_log 是否存在: {why}"))
+        }
+        connection::Presence::Yes => {
+            let mut stmt = conn.prepare("SELECT 1 FROM key_log LIMIT 1")?;
+            Ok(!stmt.exists([])?)
+        }
+    }
 }
 
 /// 清理结果别名（保留旧名字，读代码时更直观）。
@@ -223,7 +256,17 @@ pub fn cleanup_old_data(keep_days: i64) -> CleanupReport {
                 continue;
             }
         };
-        if stale.is_some() {
+        let stale_keylog = match stale_key_log_count(&conn, cutoff_dk) {
+            Ok(n) => n,
+            Err(e) => {
+                // 与上面探测同一纪律：问不出暂存明细有没有过期行，就当本年度什么也没做。
+                tracing::error!("{year} 年暂存明细探测失败，本年度未清理: {e}");
+                let _ = conn.execute_batch("ROLLBACK");
+                report.failed_years.push(year);
+                continue;
+            }
+        };
+        if stale.is_some() || stale_keylog > 0 {
             if !snapshotted {
                 if let Some(w) = snapshot_before_destructive("cleanup_old_data") {
                     // 只记第一次：后面的年份共用这一轮快照，重复贴同一句只会淹没结论
@@ -233,18 +276,35 @@ pub fn cleanup_old_data(keep_days: i64) -> CleanupReport {
                 }
                 snapshotted = true;
             }
-            for table in DATA_TABLES {
+            if stale.is_some() {
+                for table in DATA_TABLES {
+                    match conn.execute(
+                        &format!("DELETE FROM {table} WHERE date_key < ?1"),
+                        [cutoff_dk],
+                    ) {
+                        Ok(n) => year_deleted += n as i64,
+                        Err(e) => {
+                            // 原先是 `.unwrap_or(0)`：某张表删失败（盘满、库被占）就当它
+                            // 本来没有过期行，最后报一个偏小的"已清理 N 条"，谁也看不出漏了。
+                            tracing::error!("{year} 年 {table} 删除失败: {e}");
+                            year_failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // 暂存明细也按同一个本地日边界删：只清聚合表不清 key_log，下一次启动
+            // migrate_v2 会把已过期的明细重新聚回刚删掉的日期（清理等于没清）。
+            // 注意即便这一年没有聚合行、只有过期的 key_log，也走上面快照 + 这里删除。
+            if !year_failed && stale_keylog > 0 {
                 match conn.execute(
-                    &format!("DELETE FROM {table} WHERE date_key < ?1"),
+                    &format!("DELETE FROM key_log WHERE {KEY_LOG_LOCAL_DAY_KEY} < ?1"),
                     [cutoff_dk],
                 ) {
                     Ok(n) => year_deleted += n as i64,
                     Err(e) => {
-                        // 原先是 `.unwrap_or(0)`：某张表删失败（盘满、库被占）就当它
-                        // 本来没有过期行，最后报一个偏小的"已清理 N 条"，谁也看不出漏了。
-                        tracing::error!("{year} 年 {table} 删除失败: {e}");
+                        tracing::error!("{year} 年暂存明细 key_log 删除失败: {e}");
                         year_failed = true;
-                        break;
                     }
                 }
             }

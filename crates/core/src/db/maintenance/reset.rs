@@ -72,6 +72,28 @@ pub fn reset_all_data() -> MaintenanceReport {
                 }
             }
         }
+        // 暂存明细 key_log 也是「统计数据」：只清六张聚合表不清它，下一次启动
+        // migrate_v2 会把刚被清空的旧明细重新聚合回 daily/hourly/key_counts ，
+        // 用户刚被告知「已清空」的数据又出现了。三态分开：确认没有就跳过；
+        // 问不出来或删失败都让本年度回滚并报 failed_years，不能当成功。
+        if !failed {
+            match connection::table_presence(&conn, "key_log") {
+                connection::Presence::No => {}
+                connection::Presence::Unreadable(why) => {
+                    tracing::error!(
+                        "{year} 年库问不出暂存明细 key_log 是否存在，本年度未清空: {why}"
+                    );
+                    failed = true;
+                }
+                connection::Presence::Yes => match conn.execute("DELETE FROM key_log", []) {
+                    Ok(n) => year_deleted += n as i64,
+                    Err(e) => {
+                        tracing::error!("{year} 年暂存明细 key_log 清空失败: {e}");
+                        failed = true;
+                    }
+                },
+            }
+        }
         // 导入指纹也一起清：它记的是「这份旧源库已经导过」，而它描述的那批统计数据
         // 刚刚被删掉了。留着的话，用户清空之后想用导入把旧目录找回来，会被
         // 大小+mtime 指纹直接跳过（报 0 条）—— 「清空重导」正是这个命令最自然的

@@ -365,5 +365,37 @@ pub(crate) fn year_has_aggregates(path: &std::path::Path) -> bool {
             }
         }
     }
+    // 待聚合的暂存明细 key_log 也是数据：只有它、还没跑 migrate_v2 的年度库不能当空壳。
+    // 否则 available_years 剔掉这一年 ⇒ cleanup 不去清它 ⇒ 下次启动 migrate_v2 又把
+    // 已过期的明细聚合回来（备份也会漏掉这份尚未落成聚合的数据）。
+    let staging = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='key_log'",
+        [],
+        |r| r.get::<_, i64>(0),
+    );
+    match staging {
+        Ok(0) => {}
+        Ok(_) => match conn
+            .prepare("SELECT 1 FROM key_log LIMIT 1")
+            .and_then(|mut s| s.exists([]))
+        {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::error!(
+                    "年度库 {} 的 key_log 读不出来，本年度按「有数据」处理: {e}",
+                    path.display()
+                );
+                return true;
+            }
+        },
+        Err(e) => {
+            tracing::error!(
+                "年度库 {} 的 sqlite_master 读不出来，本年度按「有数据」处理: {e}",
+                path.display()
+            );
+            return true;
+        }
+    }
     false
 }

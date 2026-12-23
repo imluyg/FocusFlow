@@ -672,3 +672,60 @@ fn cleanup_and_reset_clear_import_fingerprints_on_empty_years() {
         "reset 必须按年度库文件清空壳库的导入指纹，不能只走 available_years"
     );
 }
+
+/// 清空必须把暂存明细 key_log 一起清掉：否则下一次启动 migrate_v2 会把刚清空的
+/// 键鼠计数重新聚合回来（界面/CLI 已说「已清空」，数据却复活）。
+#[test]
+fn reset_clears_staged_key_log_so_migration_cannot_resurrect_cleared_counts() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("reset_staged_keylog");
+    let year = Local::now().year();
+    let path = paths::year_db_path(year);
+    let today_dk = queries::day_key_of_date(Local::now().date_naive());
+    let now_ts = Local::now().timestamp();
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        connection::ensure_staging_table(&conn).unwrap();
+        for i in 0..4i64 {
+            conn.execute(
+                "INSERT INTO key_log(key_name, timestamp) VALUES (?1, ?2)",
+                rusqlite::params!["A", now_ts + i],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO daily_counts(date_key, count) VALUES (?1, 5)",
+            [today_dk],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+
+    let report = reset_all_data();
+    assert!(!report.incomplete(), "reset 应成功: {report:?}");
+    // 模拟下次启动的迁移：它必须先看到 key_log 里没有可迁移的明细。
+    let migrated = migrate_v2_file(&path, year);
+    assert_eq!(
+        migrated, 0,
+        "清空后暂存明细还剩 {migrated} 条可迁移：下次启动会重新聚合"
+    );
+    let conn = connection::open_ro(&path).unwrap();
+    let daily: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM daily_counts WHERE date_key = ?1",
+            [today_dk],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let keys: i64 = conn
+        .query_row("SELECT COALESCE(SUM(count), 0) FROM key_counts", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        (daily, keys),
+        (0, 0),
+        "已清空的键鼠计数被暂存 key_log 在下次启动重新聚合回来了"
+    );
+}
