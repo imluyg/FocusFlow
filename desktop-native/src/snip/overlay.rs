@@ -815,20 +815,24 @@ pub(super) unsafe fn finish_text_edit(h: HWND, at: (i32, i32), keep: bool) {
                     let sel_w = (s.sel.2 - s.sel.0).max(1);
                     let sel_h = (s.sel.3 - s.sel.1).max(1);
                     let units = text.encode_utf16().count().max(1);
-                    if units > sel_w as usize {
-                        tracing_note("文字标注已放弃：选区宽度装不下这段文字");
-                    } else {
-                        let font = ui(s.font).min(sel_h).min(sel_w / units as i32).max(1);
-                        let st = Style {
-                            rgb: s.color,
-                            w: ui(s.width),
-                            font,
-                        };
-                        push_undo(&mut s);
-                        s.marks.push(Mark {
-                            shape: Shape::Text(at.0, at.1, text),
-                            style: st,
-                        });
+                    match fit_text_font(at, units, ui(s.font), sel_w, sel_h) {
+                        Some(font) => {
+                            let st = Style {
+                                rgb: s.color,
+                                w: ui(s.width),
+                                font,
+                            };
+                            push_undo(&mut s);
+                            s.marks.push(Mark {
+                                shape: Shape::Text(at.0, at.1, text),
+                                style: st,
+                            });
+                        }
+                        None => {
+                            // 落点本身在选区外，或剩余空间连 1 像素字号都放不下一个 UTF-16 单元：
+                            // 不能落一笔从落点画出选区、保存时被裁掉大半的文字。
+                            tracing_note("文字标注已放弃：从落点到选区边缘装不下这段文字");
+                        }
                     }
                 }
             }
@@ -879,8 +883,40 @@ pub(super) fn text_edit_box(
         click.1
     }
     .clamp(st, sb - height);
-    let max_units = (sel_w / font).max(1) as usize;
+    // 输入框在靠近右/下边缘时会整体向左/上挪，字的落点是挪后的框左上角（`at = x-sl,
+    // y-st`），不是点击点。能输入的字数必须按「从挪后的框左缘到选区右缘」算：原先拿
+    // 整个 sel_w/font 当上限，输入框移左后仍允许 33 个字，落字宽 900px 从 x=760 起
+    // 画到选区外，保存的 PNG 沿右缘被裁掉；bbox 却按 900px 记，拖动时还把字夹跳回左边。
+    let max_units = ((sr - x).max(1) / font).max(1) as usize;
     ((x, y, width, height), max_units)
+}
+
+/// 文字标注的最终字号：用**从落点 `at` 到选区右/下边缘的剩余空间**与
+/// `mark_bbox` 同一口径（每 UTF-16 单元宽 = 字号、高 = 字号）求适配。
+///
+/// `None` = 落点已在选区外，或剩余宽度连字号 1 都放不下一个单元。返回值保证
+/// `at.0 + units * font <= sel_w` 且 `at.1 + font <= sel_h`，画/DIB/命中/拖动都落在选区内。
+pub(super) fn fit_text_font(
+    at: (i32, i32),
+    units: usize,
+    requested_font: i32,
+    sel_w: i32,
+    sel_h: i32,
+) -> Option<i32> {
+    let units = i64::try_from(units).ok().filter(|n| *n > 0)?;
+    let avail_w = i64::from(sel_w) - i64::from(at.0);
+    let avail_h = i64::from(sel_h) - i64::from(at.1);
+    if avail_w <= 0 || avail_h <= 0 {
+        return None;
+    }
+    let font = i64::from(requested_font.max(1))
+        .min(avail_h)
+        .min(avail_w / units);
+    if font < 1 {
+        None
+    } else {
+        Some(font.min(i64::from(i32::MAX)) as i32)
+    }
 }
 
 /// 在覆盖层上开一个文字输入框（原生 EDIT，自带中文输入法）。落点存的是选区本地坐标。

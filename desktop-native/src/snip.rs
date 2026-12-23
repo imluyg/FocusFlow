@@ -4290,7 +4290,99 @@ mod tests {
             "实得 {rect:?}"
         );
         assert_eq!((x + w, y + h), (400, 260), "贴边输入框应整体移回选区");
-        assert_eq!(max_units, 13, "上限必须按 UTF-16 单元与字号计算");
+        assert_eq!(
+            max_units, 8,
+            "框被移回 x=160 后，从框左缘到右缘只剩 240px，30px 字号只能放 8 个 UTF-16 单元；\
+             旧口径按整个选区宽 400/30=13，落字会从 160 画到 550 被裁掉右侧"
+        );
+    }
+
+    /// 文字标注的落点是**挪回后的输入框左上角**，可用空间只从那里到选区右/下边缘。
+    /// 旧实现用整个选区宽限制/定字号：靠右写的 30 个字保存时约 28 个字被 DIB 裁掉；
+    /// bbox 却按全宽记，再选中拖动就整段跳到左边。
+    #[test]
+    fn text_annotations_fit_from_their_anchor_to_the_selection_edge() {
+        let sel = (0, 0, 1000, 600);
+        // 审计场景：点击 (900,100)，输入框向左贴到右缘 x=760，宽 240。
+        let (rect, max_units) = text_edit_box(sel, (900, 100), 30);
+        assert_eq!((rect, max_units), ((760, 100, 240, 38), 8));
+        let at = (rect.0 - sel.0, rect.1 - sel.1);
+        let font = fit_text_font(at, max_units, 30, 1000, 600).expect("8 个字应放得下");
+        assert_eq!(font, 30);
+        let mut m = Mark {
+            shape: Shape::Text(at.0, at.1, "字".repeat(max_units)),
+            style: Style { rgb: 0, w: 3, font },
+        };
+        assert_eq!(
+            mark_bbox(&m),
+            Some((760, 100, 1000, 130)),
+            "8 个 30px 字从 x=760 起正好到选区右缘，b=130 在选区内"
+        );
+        // 已贴右缘：向右拖应原地不动（旧 bbox 宽 2700 会夹到 next_x=100，整段跳左）。
+        move_mark(&mut m, 10, 0, 1000, 600);
+        assert!(
+            matches!(m.shape, Shape::Text(760, 100, _)),
+            "贴右缘的文字被向右拖时不许跳到左边: {:?}",
+            m.shape
+        );
+
+        // 框没挪（点击 600，600+240≤1000）时，仍只能从 x=600 到 1000 用 400px。
+        let (rect2, max2) = text_edit_box(sel, (600, 100), 30);
+        assert_eq!((rect2, max2), ((600, 100, 240, 38), 13));
+        let font2 = fit_text_font((600, 100), 14, 30, 1000, 600).expect("14 个字应缩字号放下");
+        assert_eq!(
+            font2, 28,
+            "从落点到右缘 400px / 14 单元向下取整为 28px 字号"
+        );
+        for units in 1..=40usize {
+            if let Some(f) = fit_text_font((600, 100), units, 30, 1000, 600) {
+                assert!(
+                    600 + units as i32 * f <= 1000,
+                    "{units} 字 × {f}px 超出选区右缘"
+                );
+                assert!(100 + f <= 600, "字号 {f} 超出选区下缘");
+            }
+        }
+
+        // 字号被其它入口调大/调小后的边界：高度、整数除法、越界、尾部为 0。
+        assert_eq!(fit_text_font((760, 100), 20, 30, 1000, 600), Some(12));
+        assert_eq!(fit_text_font((0, 590), 1, 30, 1000, 600), Some(10));
+        assert_eq!(fit_text_font((760, 100), 241, 30, 1000, 600), None);
+        assert_eq!(fit_text_font((1000, 100), 1, 30, 1000, 600), None);
+        assert_eq!(fit_text_font((0, 600), 1, 30, 1000, 600), None);
+        assert_eq!(fit_text_font((0, 0), 0, 30, 1000, 600), None);
+
+        // 接线：finish 必须用同一把剩余空间尺子，text_edit_box 的输入上限也按挪后位置算。
+        let overlay = include_str!("snip/overlay.rs").replace("\r\n", "\n");
+        let finish = &overlay[overlay
+            .find("pub(super) unsafe fn finish_text_edit(")
+            .expect("finish_text_edit 不见了")..];
+        let finish = &finish[..finish
+            .find("pub(super) unsafe fn discard_text_edit_before_reselect")
+            .expect("finish 收尾不见了")];
+        let code: String = finish
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains("fit_text_font(at, units, ui(s.font), sel_w, sel_h)"),
+            "finish_text_edit 没用剩余空间定字号：落字可能超出选区被保存时裁掉"
+        );
+        assert!(
+            !code.contains("sel_w / units"),
+            "finish_text_edit 又按整个选区宽把字号缩回能画到选区外的值"
+        );
+        let edit_box = &overlay[overlay
+            .find("pub(super) fn text_edit_box(")
+            .expect("text_edit_box 不见了")..];
+        let box_body = &edit_box[..edit_box
+            .find("pub(super) unsafe fn open_text_edit(")
+            .expect("text_edit_box 收尾不见了")];
+        assert!(
+            box_body.contains("(sr - x).max(1) / font"),
+            "text_edit_box 的 max_units 没按挪后的框左缘到选区右缘算"
+        );
     }
 
     #[test]
