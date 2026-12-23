@@ -388,9 +388,125 @@ fn pending_restore_runs_once_and_clears_the_marker() {
 
     let report = run_pending_restore().expect("标记存在就该跑一次");
     assert!(report.error.is_none(), "这一轮应当成功: {report:?}");
-    assert!(!pending_restore_path().exists(), "成功后标记要删掉");
+    assert!(
+        !pending_restore_path().exists(),
+        "成功后原标记要离开待恢复位置"
+    );
+    let archived: Vec<String> = std::fs::read_dir(paths::data_dir())
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| n.starts_with("restore.pending.done-"))
+        .collect();
+    assert_eq!(
+        archived.len(),
+        1,
+        "成功消费的标记要改名归档（不再匹配 restore.pending，重启不会重放旧备份）: {archived:?}"
+    );
     assert_eq!(read_count(&path, 4), 42, "启动时执行的那一次要真的恢复");
     assert!(run_pending_restore().is_none(), "标记没了就不该再跑");
+}
+
+/// 恢复成功后改名归档失败（只读/被占/同步盘）时，必须退回原位改写为已消费终态：
+/// 不能留着原 stamp 让下次启动再把旧备份整组恢复一遍、覆盖首次恢复后新写入的数据。
+#[test]
+fn a_consumed_marker_that_cannot_be_renamed_is_cleared_in_place_and_never_replays() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_pending_consumed");
+    let path = pending_restore_path();
+    std::fs::write(&path, "stamp=20260101_120000\n").unwrap();
+    let done = path.with_file_name("restore.pending.done-test");
+    let at = consume_pending_marker_with(
+        &path,
+        &done,
+        |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "被占用",
+            ))
+        },
+        |p, b| std::fs::write(p, b),
+    )
+    .expect("改名失败要退回原位写 consumed 终态");
+    assert_eq!(at, path, "原位兜底不留下第二个文件");
+    assert!(path.exists());
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("consumed=1"),
+        "原位内容必须是已消费终态，不能再有 stamp= 原标记"
+    );
+    assert!(
+        run_pending_restore().is_none(),
+        "已消费终态不得被当成待恢复标记去重放旧备份"
+    );
+    assert!(!path.exists(), "读到 consumed 终态后应清理这份残留");
+}
+
+/// 改名与原地改写都失败：不能吞掉；报告必须带出「已恢复但标记没消费、重启会
+/// 重放旧备份覆盖新数据、请手动删 restore.pending」的原因，原标记保留现状。
+#[test]
+fn when_a_marker_cannot_be_marked_consumed_the_error_says_replay_risk() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_pending_stuck");
+    let path = pending_restore_path();
+    std::fs::write(&path, "stamp=20260101_120000\n").unwrap();
+    let done = path.with_file_name("restore.pending.done-test");
+    let err = consume_pending_marker_with(
+        &path,
+        &done,
+        |_, _| Err(std::io::Error::other("改名被拒")),
+        |_, _| Err(std::io::Error::other("写入被拒")),
+    )
+    .expect_err("两种终态都写不进必须交回 Err");
+    for needle in [
+        "待恢复标记无法置为已消费",
+        "改名被拒",
+        "写入被拒",
+        "下次启动可能用同一份旧备份再次恢复",
+        "手动删除",
+    ] {
+        assert!(err.contains(needle), "原因缺少「{needle}」: {err}");
+    }
+    assert!(
+        std::fs::read_to_string(&path).unwrap().contains("stamp="),
+        "失败路径不能用假成功掩盖：原标记仍在原位供日志/人工处理"
+    );
+}
+
+/// 标记存在性不能再用 Path::exists()（stat 失败返回 false 会让该恢复的备份静默不恢复）；
+/// 成功路径必须走 consume_pending_marker 而不是只 warn 的 remove_file。
+#[test]
+fn pending_restore_uses_tri_state_presence_and_consumes_the_marker() {
+    let src = include_str!("../restore.rs").replace("\r\n", "\n");
+    let at = src
+        .find("pub fn run_pending_restore(")
+        .expect("run_pending_restore 不见了");
+    let rest = &src[at..];
+    let body = &rest[..rest
+        .find("fn consume_pending_marker_with(")
+        .expect("收尾找不到了")];
+    let code: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        code.contains("std::fs::metadata(&path)") && code.contains("ErrorKind::NotFound"),
+        "待恢复标记的存在性必须三态探测：只有 NotFound 才算没有标记"
+    );
+    assert!(
+        !code.contains("path.exists()"),
+        "又在用 Path::exists()：stat 失败会被静默当成没有待恢复标记"
+    );
+    assert!(
+        code.contains("consume_pending_marker(&path)") && code.contains("report.error = Some(why)"),
+        "恢复成功后必须消费标记，消费失败必须挂到报告 error 上首屏"
+    );
+    assert!(
+        !code.contains("恢复成功但标记没删掉"),
+        "成功路径又回到「删不掉只 warn」：原 stamp 留下会让下次启动重放旧备份"
+    );
 }
 
 #[test]

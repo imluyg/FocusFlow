@@ -531,18 +531,41 @@ pub fn pending_restore_stamp() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 启动早期执行待恢复标记。`None` = 没有标记。
+/// 待恢复标记被成功消费后的原位内容（改名归档失败时的兜底终态）。
+const PENDING_CONSUMED_BODY: &str = "consumed=1\n";
+
+/// 启动早期执行待恢复标记。`None` = 没有标记（或只有一份已消费的终态标记）。
 ///
-/// 成功 ⇒ 删标记并交回报告；失败 ⇒ 标记改名 `restore.pending.failed-<时刻>`
-/// （**不无限重试**：同一份坏备份每次开机都试一遍，只会把启动日志刷满），
-/// 报告里 `error` 带着原因。
+/// 成功 ⇒ 把标记改名成 `restore.pending.done-…` 归档（不再匹配待恢复文件），交回报告；
+/// 改名失败则退化为原位改写为 [`PENDING_CONSUMED_BODY`]，绝不留着原样让下次启动
+/// 再恢复同一份旧备份、覆盖首次恢复之后新写入的数据。连终态都写不进去 ⇒ 报告仍带
+/// 已恢复列表，但 `error` 明说标记没消费、重启会重放，请手动删除。
+/// 失败 ⇒ 标记改名 `restore.pending.failed-<时刻>`（**不无限重试**），`error` 带原因。
+/// 存在性用 metadata 三态：只有 NotFound 算没有；读不出来时报可见错误，不静默当空。
 pub fn run_pending_restore() -> Option<RestoreReport> {
     let path = pending_restore_path();
-    if !path.exists() {
-        return None;
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            let why = format!(
+                "待恢复标记 {} 此刻读不出来（{e}）：本次启动没有执行恢复，标记保持原样；\
+                 请排除占用/权限问题后重启再试",
+                path.display()
+            );
+            tracing::error!("{why}");
+            return Some(RestoreReport {
+                restored: Vec::new(),
+                skipped: Vec::new(),
+                snapshot: None,
+                error: Some(why),
+            });
+        }
     }
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
+        // stat 之后被外部删掉：没有标记，不是故障。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             return Some(fail_pending(
                 &path,
@@ -550,6 +573,18 @@ pub fn run_pending_restore() -> Option<RestoreReport> {
             ))
         }
     };
+    // 改名归档失败时原位写下的已消费终态：不再触发恢复，顺手清掉残留。
+    if text.lines().any(|l| l.trim() == "consumed=1") {
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    "已消费的待恢复标记 {} 清理失败（不影响：不会再恢复）: {e}",
+                    path.display()
+                );
+            }
+        }
+        return None;
+    }
     let stamp = text
         .lines()
         .find_map(|line| line.trim().strip_prefix("stamp="))
@@ -562,12 +597,16 @@ pub fn run_pending_restore() -> Option<RestoreReport> {
         ));
     }
     match restore_set(&stamp) {
-        Ok(report) => {
-            if let Err(e) = std::fs::remove_file(&path) {
-                tracing::warn!(
-                    "恢复成功但标记没删掉（{}）: {e} —— 下次启动会再恢复一遍",
-                    path.display()
-                );
+        Ok(mut report) => {
+            match consume_pending_marker(&path) {
+                Ok(done) => {
+                    tracing::info!("待恢复标记已消费：{}", done.display());
+                }
+                Err(e) => {
+                    let why = format!("备份已恢复，但{e}");
+                    tracing::error!("{why}");
+                    report.error = Some(why);
+                }
             }
             tracing::info!(
                 "启动时已从备份 {stamp} 恢复 {} 份库；跳过 {} 份",
@@ -581,6 +620,52 @@ pub fn run_pending_restore() -> Option<RestoreReport> {
             Some(fail_pending(&path, e))
         }
     }
+}
+
+/// 成功恢复后把标记置为不再触发恢复的终态：
+/// 先改名成唯一的 `.done-…` 归档；改名不成（只读/被占/同步盘）就原位改写为
+/// [`PENDING_CONSUMED_BODY`]。两者都失败才交回 Err（调用方把原因挂到报告上）。
+pub(super) fn consume_pending_marker_with(
+    path: &Path,
+    done: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    overwrite: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::result::Result<PathBuf, String> {
+    let rename_err = match rename(path, done) {
+        Ok(()) => return Ok(done.to_path_buf()),
+        Err(e) => e,
+    };
+    match overwrite(path, PENDING_CONSUMED_BODY.as_bytes()) {
+        Ok(()) => Ok(path.to_path_buf()),
+        Err(e) => Err(format!(
+            "待恢复标记无法置为已消费：改名为 {} 失败（{rename_err}），原位改写为 consumed=1 也失败（{e}）；\
+             标记仍留在 {}，下次启动可能用同一份旧备份再次恢复、覆盖首次恢复后新写入的数据，\
+             请手动删除这份 restore.pending",
+            done.display(),
+            path.display()
+        )),
+    }
+}
+
+fn pending_done_path(path: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    path.with_file_name(format!(
+        "{PENDING_RESTORE_FILE}.done-{}-{stamp}",
+        std::process::id()
+    ))
+}
+
+fn consume_pending_marker(path: &Path) -> std::result::Result<PathBuf, String> {
+    let done = pending_done_path(path);
+    consume_pending_marker_with(
+        path,
+        &done,
+        |from, to| std::fs::rename(from, to),
+        |at, body| std::fs::write(at, body),
+    )
 }
 
 /// 失败时把标记改名留档（不删：下次要查"当时想恢复哪一组"就靠它）。
