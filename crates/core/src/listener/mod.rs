@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -412,27 +412,48 @@ pub struct InputListener {
     paused: PauseFlag,
     /// 事件回调（番茄钟 / 护眼提醒）
     key_callbacks: Mutex<Vec<KeyCallback>>,
-    /// 要监听线程活着吗（`start()` 置真、`stop()` 置假）
-    alive: Arc<Mutex<bool>>,
-    /// `stop()` 在自动重启退避期间也要能唤醒等待，否则关再开时旧线程会带着新的暂停位退出。
-    wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    /// 监听线程的生命周期与叫醒它的条件变量。
+    ///
+    /// `alive`（要线程活着吗：`start()` 置真、`stop()` 置假）与 `exited`（线程确实已退出，
+    /// 含退避中为 false）放在**同一把锁**里：`start()` 判「叫醒旧线程还是新起一条」与
+    /// 线程判「该不该退出并标记已退出」必须互斥。旧写法 `alive` 是 `Mutex<bool>`、
+    /// `thread_exited` 是独立原子：线程刚读到 `alive=false` 决定退出、还没置
+    /// `thread_exited=true` 时，`start()` 可以判成 `WakeExisting` 只把 `alive` 复位就返回，
+    /// 紧接着旧线程退出并置 `thread_exited=true` —— 留下 `alive=true`、已退出、无线程，
+    /// 之后的 `start()` 永远回 `AlreadyAlive`，键鼠计数静默死掉。
+    life: Arc<(Mutex<Life>, Condvar)>,
     /// rdev 钩子**此刻已经挂上**吗。与 `alive` 分开：`stop()` 只把 `alive` 置假，
     /// 线程可能还挂在 rdev 的消息循环里；这时再 `start()` 就是第二个钩子。
     /// 自动重启退避期间为假，好让「关再开」重起线程而不是只解除暂停。
     running: Arc<std::sync::atomic::AtomicBool>,
-    /// 监听线程真的退出去了吗（含退避中为 false）。`alive`/`running` 都答不了这一问：
-    /// `stop()` 置假 `alive` 时线程可能仍挂在 rdev 消息循环里，退避期间 `running`
-    /// 又是假 —— 只按 `alive` spawn 就会挂上第二个钩子，每次输入被记两遍。
-    thread_exited: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// 退出时把 `thread_exited` 置真；正常返回与 panic 都要走（panic 时 release 是 abort，
-/// 但测试/调试构建里线程仍会 unwind）。
-struct ListenerExitGuard(Arc<std::sync::atomic::AtomicBool>);
+/// 监听线程生命周期（与条件变量共用一把锁）。
+#[derive(Debug, Clone, Copy)]
+struct Life {
+    /// 线程应当继续监听 / 被要求挂上钩子。
+    alive: bool,
+    /// 线程确实已经不存在（从未起过、或已退出）。
+    exited: bool,
+}
+
+/// 线程退出守卫：正常退出时调用方在锁内把 `exited` 置真并 `armed = false`；
+/// panic 展开时（测试/调试构建会 unwind）仍由 Drop 兜底置真，并把 `alive` 复位 ——
+/// 否则 `alive=true` 会让之后的 `start()` 永远回 `AlreadyAlive`，而线程其实早没了。
+struct ListenerExitGuard {
+    life: Arc<(Mutex<Life>, Condvar)>,
+    armed: bool,
+}
 
 impl Drop for ListenerExitGuard {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        if !self.armed {
+            return;
+        }
+        let (lock, _) = &*self.life;
+        let mut l = lock.lock().unwrap_or_else(|e| e.into_inner());
+        l.exited = true;
+        l.alive = false;
     }
 }
 
@@ -470,11 +491,14 @@ impl InputListener {
             scroll: Mutex::new((None, "上")),
             paused,
             key_callbacks: Mutex::new(Vec::new()),
-            alive: Arc::new(Mutex::new(false)),
-            wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            life: Arc::new((
+                Mutex::new(Life {
+                    alive: false,
+                    exited: true,
+                }),
+                Condvar::new(),
+            )),
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            // 还没有线程：允许第一次 start() 直接 spawn。
-            thread_exited: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         listener.cfg.reload(config);
         Arc::new(listener)
@@ -731,91 +755,64 @@ impl InputListener {
     /// **之前**就置 true（失败后运行状态看着像在跑）、失败也照打
     /// 「键鼠监听已启动」。一起修掉。
     pub fn start(self: &Arc<Self>, db: Arc<Database>) -> anyhow::Result<()> {
-        let mut alive = self.alive.lock().unwrap_or_else(|e| e.into_inner());
-        match start_action(*alive, self.thread_exited.load(Ordering::SeqCst)) {
+        let (lock, cv) = &*self.life;
+        // 生命周期判定、spawn 与置位都在同一把锁里；新线程首件事也是锁它，
+        // 会等在这里放行，所以并发 start 不会双起线程。
+        let mut life = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match start_action(life.alive, life.exited) {
             StartAction::AlreadyAlive => return Ok(()),
             StartAction::WakeExisting => {
-                // 旧线程还活着（可能正挂在钩子上，也可能在 5 秒退避里）：只把它
-                // 叫醒，绝不再 spawn 一条。rdev 钩子没有 Unhook 的口子，双线程
-                // 就是双钩子 —— 每个物理按键/鼠标事件被记两遍。
-                *alive = true;
-                let (lock, cv) = &*self.wake;
-                *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
-                cv.notify_one();
+                // 旧线程还活着（可能正挂在钩子上，也可能在 5 秒退避里）：只复位 alive
+                // 并叫醒，绝不再 spawn 一条。rdev 钩子没有 Unhook 的口子，双线程就是
+                // 双钩子 —— 每个物理按键/鼠标事件被记两遍。
+                // 线程的退出判定也在这把锁里读 alive：它要么先置 exited=true（这里就
+                // 该走 Spawn），要么在这里之后才拿到锁、看到 alive=true 而继续活着。
+                life.alive = true;
+                cv.notify_all();
                 return Ok(());
             }
             StartAction::Spawn => {}
         }
         let this = Arc::clone(self);
         let running = Arc::clone(&self.running);
-        let wake = Arc::clone(&self.wake);
-        let exited = Arc::clone(&self.thread_exited);
-        // 先标记“线程存在”再 spawn；spawn 失败必须翻回去，否则以后再也起不来。
-        self.thread_exited.store(false, Ordering::SeqCst);
-        // 持锁跨 spawn：spawn 只是建线程不阻塞，锁到置位为止，
-        // 防两个并发 start 都过了检查、双起线程。
-        // 新线程首件事也是锁 alive —— 它会短暂等在这里，等我们置位后放行。
-        thread::Builder::new()
+        let life_arc = Arc::clone(&self.life);
+        // 先标记「线程存在」再 spawn；spawn 失败必须翻回去，否则以后再也起不来。
+        life.exited = false;
+        let spawned = thread::Builder::new()
             .name("input-listener".into())
             .spawn(move || {
-                let _exit = ListenerExitGuard(exited);
-                loop {
-                    if !*this.alive.lock().unwrap_or_else(|e| e.into_inner()) {
-                        break;
-                    }
-                    let (wake_lock, wake_cv) = &*wake;
-                    let mut wake = wake_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while *wake && *this.alive.lock().unwrap_or_else(|e| e.into_inner()) {
-                        wake = wake_cv.wait(wake).unwrap_or_else(|e| e.into_inner());
-                    }
-                    if !*this.alive.lock().unwrap_or_else(|e| e.into_inner()) {
-                        break;
-                    }
-                    *wake = false;
-                    drop(wake);
-                    let this2 = Arc::clone(&this);
-                    let db2 = Arc::clone(&db);
-                    running.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let result = listen(move |event: Event| {
-                        this2.process_event(&db2, &event);
-                    });
-                    running.store(false, std::sync::atomic::Ordering::SeqCst);
-                    if !*this.alive.lock().unwrap_or_else(|e| e.into_inner()) {
-                        break;
-                    }
-                    match result {
-                        Ok(()) => tracing::warn!("键鼠监听意外结束，5 秒后自动重启"),
-                        Err(e) => tracing::error!("键鼠监听失败，5 秒后自动重启: {e:?}"),
-                    }
-                    let wake = wake_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !*wake && *this.alive.lock().unwrap_or_else(|e| e.into_inner()) {
-                        let _ = wake_cv.wait_timeout(wake, Duration::from_secs(5));
-                    }
-                }
-                running.store(false, std::sync::atomic::Ordering::SeqCst);
-            })
-            .map_err(|e| {
-                self.thread_exited.store(true, Ordering::SeqCst);
+                let guard = ListenerExitGuard {
+                    life: Arc::clone(&life_arc),
+                    armed: true,
+                };
+                run_listener_thread(this, db, life_arc, running, guard);
+            });
+        match spawned {
+            Ok(_) => {
+                life.alive = true;
+                cv.notify_all();
+                drop(life);
+                tracing::info!("{}", Self::effective_switches(&self.cfg));
+                Ok(())
+            }
+            Err(e) => {
+                life.exited = true;
+                life.alive = false;
+                drop(life);
                 tracing::error!("启动输入监听线程失败: {e}");
-                anyhow::anyhow!("启动输入监听线程失败: {e}")
-            })?;
-        *alive = true;
-        let (lock, cv) = &*self.wake;
-        let mut wake = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *wake = false;
-        cv.notify_one();
-        drop(wake);
-        drop(alive);
-        tracing::info!("{}", Self::effective_switches(&self.cfg));
-        Ok(())
+                Err(anyhow::anyhow!("启动输入监听线程失败: {e}"))
+            }
+        }
     }
 
     /// 停止监听，并唤醒自动重启的退避等待。
     pub fn stop(&self) {
-        *self.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        let (lock, cv) = &*self.wake;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        cv.notify_one();
+        let (lock, cv) = &*self.life;
+        let mut l = lock.lock().unwrap_or_else(|e| e.into_inner());
+        l.alive = false;
+        // 退避等待里也要能立刻醒来并退出；旧实现另用一个 wake 布尔，现已并入同一把锁。
+        cv.notify_all();
+        drop(l);
         tracing::info!("键鼠监听已停止");
     }
 
@@ -823,6 +820,73 @@ impl InputListener {
     /// 自动重启退避期间为假，此时「关再开」可以唤醒旧线程重新挂钩。
     pub fn is_running(&self) -> bool {
         self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// 监听线程主体（从 `start()` 的 spawn 闭包抽出，便于看清生命周期三段判定）。
+///
+/// 三个退出/继续判定（listen 前、listen 返回后、5 秒退避里）都在 [`Life`] 的同一把锁里
+/// 读 `alive` 并置 `exited`：与 `start()` 的 `WakeExisting`/`Spawn` 判定互斥，不会出现
+/// 「`start()` 刚把 alive 复位成 true，旧线程却已经决定退出并置 exited=true」。
+fn run_listener_thread(
+    this: Arc<InputListener>,
+    db: Arc<Database>,
+    life: Arc<(Mutex<Life>, Condvar)>,
+    running: Arc<AtomicBool>,
+    mut guard: ListenerExitGuard,
+) {
+    let (lock, cv) = &*life;
+    loop {
+        // 1) 已被要求停用（或刚起来就赶上 stop）：锁内置 exited 再退出。
+        {
+            let mut l = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !l.alive {
+                running.store(false, Ordering::SeqCst);
+                l.exited = true;
+                guard.armed = false;
+                drop(l);
+                return;
+            }
+        }
+        let this2 = Arc::clone(&this);
+        let db2 = Arc::clone(&db);
+        running.store(true, Ordering::SeqCst);
+        let result = listen(move |event: Event| {
+            this2.process_event(&db2, &event);
+        });
+        running.store(false, Ordering::SeqCst);
+        // 2) listen 返回：停用期间返回就直接退出；返回前已被恢复就按「意外返回」继续自动重启。
+        {
+            let mut l = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !l.alive {
+                l.exited = true;
+                guard.armed = false;
+                drop(l);
+                return;
+            }
+        }
+        match result {
+            Ok(()) => tracing::warn!("键鼠监听意外结束，5 秒后自动重启"),
+            Err(e) => tracing::error!("键鼠监听失败，5 秒后自动重启: {e:?}"),
+        }
+        // 3) 5 秒退避：stop()/start() 都会 notify；醒来在同一把锁里再看 alive。
+        let mut l = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while l.alive {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (g, _) = cv.wait_timeout(l, rem).unwrap_or_else(|e| e.into_inner());
+            l = g;
+        }
+        if !l.alive {
+            running.store(false, Ordering::SeqCst);
+            l.exited = true;
+            guard.armed = false;
+            drop(l);
+            return;
+        }
+        drop(l);
     }
 }
 

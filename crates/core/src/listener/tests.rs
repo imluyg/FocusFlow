@@ -624,6 +624,9 @@ fn the_rdev_gap_rescue_only_covers_registered_names() {
 }
 
 /// running 必须紧贴 listen 的两侧，退避等待不能冒充正在监听；停止还要能唤醒退避。
+///
+/// 线程主体已抽到 `run_listener_thread`（与 `start()` 共用 `Life` 那把锁）；这里从
+/// 线程主体起扫，同时钉住 `start()`/`stop()` 都在同一条件变量上叫醒。
 #[test]
 fn the_running_flag_brackets_the_listener_thread() {
     let src = include_str!("mod.rs").replace("\r\n", "\n");
@@ -631,13 +634,9 @@ fn the_running_flag_brackets_the_listener_thread() {
         .find("\n#[cfg(test)]\nmod tests;")
         .expect("测试模块的起点找不到了")];
     let at = prod
-        .find("pub fn start(self: &Arc<Self>")
-        .expect("start 不见了");
-    let end = prod[at..]
-        .find("pub fn stop(&self)")
-        .map(|n| n + at)
-        .expect("stop 不见了");
-    let body = &prod[at..end];
+        .find("fn run_listener_thread(")
+        .expect("run_listener_thread 不见了");
+    let body = &prod[at..];
     let flat: String = body
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
@@ -655,20 +654,38 @@ fn the_running_flag_brackets_the_listener_thread() {
         "running 必须在 listen 之前置真"
     );
     assert!(
-        flat.find("running.store(false,").unwrap() > flat.find("letresult=listen(").unwrap(),
+        flat[flat.find("letresult=listen(").unwrap()..].contains("running.store(false,"),
         "listen 每次返回都要清掉 running"
     );
     assert!(
-        flat.contains("wait_timeout(wake,Duration::from_secs(5))"),
-        "自动重启仍要保留 5 秒退避"
+        flat.contains("Duration::from_secs(5)") && flat.contains("cv.wait_timeout(l,"),
+        "自动重启仍要保留 5 秒退避，且要在同一条件变量上被叫醒"
     );
     assert!(
-        flat.contains("cv.wait(wake)"),
-        "旧线程必须在退避/停止请求里可唤醒，不能睡满 5 秒才看停止请求"
+        flat.contains("if!l.alive{"),
+        "退避醒来必须在同一把锁里再看 alive，停用/恢复不能停在旧判定上"
+    );
+    // start() 与线程共用同一把 Life 锁：只唤醒不退出的旧实现已经不在了。
+    let start_at = prod
+        .find("pub fn start(self: &Arc<Self>")
+        .expect("start 不见了");
+    let start_end = prod[start_at..]
+        .find("/// 停止监听")
+        .map(|n| n + start_at)
+        .expect("start 到 stop 的边界不见了");
+    let start = &prod[start_at..start_end];
+    assert!(
+        start.contains("start_action(life.alive, life.exited)")
+            && start.contains("life.alive = true")
+            && start.contains("cv.notify_all()"),
+        "start() 必须在 Life 锁里判定并复位/叫醒旧线程"
     );
     let stop_at = prod.find("pub fn stop(&self)").unwrap();
     let stop = &prod[stop_at..prod[stop_at..].find("\n    }").unwrap() + stop_at + 6];
-    assert!(stop.contains("cv.notify_one()"), "stop 必须唤醒退避等待");
+    assert!(
+        stop.contains("l.alive = false") && stop.contains("cv.notify_all()"),
+        "stop 必须置 alive 并在同一条件变量上唤醒退避等待"
+    );
     assert!(
         prod.contains("pub fn is_running(&self) -> bool"),
         "没有对外的存活读数：调用方只能靠猜"
