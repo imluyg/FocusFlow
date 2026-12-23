@@ -729,3 +729,33 @@ fn reset_clears_staged_key_log_so_migration_cannot_resurrect_cleared_counts() {
         "已清空的键鼠计数被暂存 key_log 在下次启动重新聚合回来了"
     );
 }
+
+/// `--reset` 判断「有没有东西可清」与列出待清年份必须与 reset_all_data 同源：
+/// 磁盘上存在但没有任何聚合行/key_log 的空壳年度库不会进 try_available_years()，
+/// 但 reset 会处理它的导入指纹/设备登记；`year_db_files_for_reset` 必须看得见它。
+#[test]
+fn reset_file_list_sees_an_empty_shell_year_excluded_from_available_years() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("reset_files_empty_shell");
+    let year = Local::now().year();
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('imported_src_old', 'fingerprint')",
+            [],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    assert!(
+        !queries::try_available_years().unwrap().contains(&year),
+        "夹具前提：没有聚合行/key_log 的空壳不进读侧年份列表"
+    );
+    let files = super::super::year_db_files_for_reset().expect("枚举年度库文件");
+    assert!(
+        files.contains(&year),
+        "--reset 的年份清单必须包含磁盘上存在但为空的年度库: {files:?}"
+    );
+}

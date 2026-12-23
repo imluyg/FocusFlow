@@ -1090,11 +1090,32 @@ enum ResetPlan {
     Confirm(Vec<i32>),
 }
 
-fn reset_plan(readable: Result<Vec<i32>, String>) -> ResetPlan {
-    match readable {
-        Err(e) => ResetPlan::Blocked(e),
-        Ok(years) if years.is_empty() => ResetPlan::NothingToClear,
-        Ok(years) => ResetPlan::Confirm(years),
+fn reset_plan(
+    readable: Result<Vec<i32>, String>,
+    year_files: Result<Vec<i32>, String>,
+) -> ResetPlan {
+    let readable = match readable {
+        Ok(years) => years,
+        Err(e) => return ResetPlan::Blocked(e),
+    };
+    // reset_all_data 清的是磁盘上**全部** focusflow_YYYY.db（含没有聚合行的空壳库，
+    // 它们可能还留着导入指纹/设备登记），不能只按 try_available_years 的"有聚合行"
+    // 名单判断有没有东西可清：否则空壳库连确认都不进、原样留着指纹，下次导入被跳过。
+    let mut years = match year_files {
+        Ok(years) => years,
+        Err(e) => return ResetPlan::Blocked(e),
+    };
+    for y in readable {
+        if !years.contains(&y) {
+            years.push(y);
+        }
+    }
+    years.sort_unstable();
+    years.dedup();
+    if years.is_empty() {
+        ResetPlan::NothingToClear
+    } else {
+        ResetPlan::Confirm(years)
     }
 }
 
@@ -1221,7 +1242,10 @@ fn reset(_db: &db::Database) -> i32 {
     // 原先这里用 `available_years()`：它把"目录读不出来"和"每个年度库都打不开"都折成
     // `[]` ⇒ 提示里印一个空的 `[]` 还照旧讨一次 yes，用户在看不见要清什么的情况下
     // 确认了破坏性操作，而真正的失败要到下一步才听得见（那时执行前快照都已经做过了）。
-    let years = match reset_plan(check_years_readable()) {
+    let years = match reset_plan(
+        check_years_readable(),
+        focusflow_core::db::maintenance::year_db_files_for_reset(),
+    ) {
         ResetPlan::Blocked(e) => {
             eprintln!("无法确认要清空哪些库，已取消（没有改动任何数据）: {e}");
             return 1;
@@ -1230,7 +1254,7 @@ fn reset(_db: &db::Database) -> i32 {
             // 没有年度库不等于没有统计可清：汉字统计库独立成库，可能只有它在。
             if !hanzi_db_exists() {
                 println!(
-                    "没有需要清空的统计库（数据目录 {} 里既没有带聚合数据的 focusflow_年份.db，也没有 {}）",
+                    "没有需要清空的统计库（数据目录 {} 里既没有 focusflow_年份.db，也没有 {}）",
                     focusflow_core::paths::data_dir().display(),
                     focusflow_core::hanzi::store::DB_FILE_NAME
                 );
@@ -1242,13 +1266,13 @@ fn reset(_db: &db::Database) -> i32 {
     };
     if years.is_empty() {
         println!(
-            "警告：将清空数据目录 {} 下汉字统计库（{}）的全部记录（当前没有带聚合数据的年度库）\n输入 yes 确认: ",
+            "警告：将清空数据目录 {} 下汉字统计库（{}）的全部记录（当前没有年度库文件）\n输入 yes 确认: ",
             focusflow_core::paths::data_dir().display(),
             focusflow_core::hanzi::store::DB_FILE_NAME
         );
     } else {
         println!(
-            "警告：将清空数据目录 {} 下这些年份的全部统计记录：{years:?}，以及汉字统计库 {} 的全部记录\n输入 yes 确认: ",
+            "警告：将清空数据目录 {} 下这些年份的全部统计记录（含空壳库的导入指纹/设备登记）：{years:?}，以及汉字统计库 {} 的全部记录\n输入 yes 确认: ",
             focusflow_core::paths::data_dir().display(),
             focusflow_core::hanzi::store::DB_FILE_NAME
         );
@@ -1302,9 +1326,20 @@ fn reset(_db: &db::Database) -> i32 {
 
 /// 汉字统计辅助库是否已在数据目录里（`--reset` 判断「有没有东西可清」用）。
 fn hanzi_db_exists() -> bool {
-    focusflow_core::paths::data_dir()
-        .join(focusflow_core::hanzi::store::DB_FILE_NAME)
-        .is_file()
+    let path = focusflow_core::paths::data_dir().join(focusflow_core::hanzi::store::DB_FILE_NAME);
+    match std::fs::metadata(&path) {
+        Ok(m) => m.is_file(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        // 问不出来不等于确认没有：按「可能有」处理，别把 --reset 直接说成无事可做退 0；
+        // 真去清时 reset_all_data 会如实报告它打得开/清得掉与否。
+        Err(e) => {
+            eprintln!(
+                "汉字统计库 {} 此刻查不出来（{e}）；按可能有数据处理，不当作没有东西可清",
+                path.display()
+            );
+            true
+        }
+    }
 }
 
 /// 一份备份文件/时间戳 → 要恢复的那一组的时间戳。
@@ -2323,23 +2358,65 @@ mod tests {
     /// 看不清（拒绝并说明原因，且一个字节都不动）。
     #[test]
     fn reset_never_asks_confirmation_on_a_list_it_cannot_read() {
-        match reset_plan(Ok(vec![2026, 2025])) {
+        match reset_plan(Ok(vec![2026, 2025]), Ok(vec![2026, 2025])) {
             ResetPlan::Confirm(years) => {
-                assert_eq!(years, vec![2026, 2025], "确认提示要拿到将要清的年份清单");
+                assert_eq!(
+                    years,
+                    vec![2025, 2026],
+                    "确认提示要拿到将要清的年份清单（与 reset_all_data 同源的升序）"
+                );
             }
             other => panic!("读得动就该 Confirm，实得 {other:?}"),
         }
         assert!(
-            matches!(reset_plan(Ok(Vec::new())), ResetPlan::NothingToClear),
+            matches!(
+                reset_plan(Ok(Vec::new()), Ok(Vec::new())),
+                ResetPlan::NothingToClear
+            ),
             "一套库都没有时不该讨一次 yes，更不该做执行前快照"
+        );
+        // 空壳年度库（没有任何聚合行 ⇒ 读侧年份列表为空）在磁盘上仍存在，reset_all_data
+        // 会清它的导入指纹/设备登记：确认提示必须列出它，不能报「没有需要清空的」。
+        let empty_shell = reset_plan(Ok(Vec::new()), Ok(vec![2020]));
+        assert!(
+            matches!(&empty_shell, ResetPlan::Confirm(years) if years == &vec![2020]),
+            "只有空壳年度库也要进入确认/清理，不能 NothingToClear: {empty_shell:?}"
+        );
+        // 文件清单是全集；读侧有聚合的年份即使文件枚举异常缺了也要并回来，且排序。
+        let merged = reset_plan(Ok(vec![2026]), Ok(vec![2026, 2020]));
+        assert!(
+            matches!(&merged, ResetPlan::Confirm(years) if years == &vec![2020, 2026]),
+            "确认清单要与 reset_all_data 同源（全部现有年度库，升序去重）: {merged:?}"
         );
         // 这句只是"core 交回来一段拒绝文字"的替身：这里测的是**原样递给用户**，
         // 措辞本身的判据在 core（`check_years_readable` 那条用例钉年份、文件与下一步）。
         let bad = "这些年度库打不开，它们的计数不会出现在结果里: [2025]";
-        match reset_plan(Err(bad.to_string())) {
+        match reset_plan(Err(bad.to_string()), Ok(vec![2026])) {
             ResetPlan::Blocked(e) => assert_eq!(e, bad, "拒绝的原因要原样递给用户"),
             other => panic!("读不出清单必须 Blocked，不能退化成空白确认: {other:?}"),
         }
+        match reset_plan(Ok(Vec::new()), Err("目录列不出来".to_string())) {
+            ResetPlan::Blocked(e) => assert_eq!(e, "目录列不出来"),
+            other => panic!("年度库文件清单读不出来也必须 Blocked: {other:?}"),
+        }
+        // 汉字统计库存在性用三态 metadata：metadata 失败不能折成「没有」而报无事可做退 0。
+        let prod = include_str!("main.rs").replace("\r\n", "\n");
+        let at = prod
+            .find("fn hanzi_db_exists(")
+            .expect("hanzi_db_exists 不见了");
+        let rest = &prod[at..];
+        let body = &rest[..rest.find("\n}\n").expect("函数体切不出来")];
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains("std::fs::metadata(&path)")
+                && code.contains("ErrorKind::NotFound")
+                && code.contains("eprintln!"),
+            "hanzi_db_exists 又用 Path::is_file 吞掉 metadata 错误：会把可能有库说成没有东西可清"
+        );
     }
 
     #[cfg(windows)]

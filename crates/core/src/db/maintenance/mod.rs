@@ -39,7 +39,8 @@ pub use backup::{
 };
 pub use cleanup::{
     cleanup_line, cleanup_old_data, last_vacuum_stamp, maybe_auto_vacuum, parse_keep_days,
-    vacuum_all, vacuum_line, vacuum_path, CleanupReport, MaintenanceReport,
+    vacuum_all, vacuum_line, vacuum_path, year_db_files_for_reset, CleanupReport,
+    MaintenanceReport,
 };
 pub use reset::{delete_key_today, heal_daily_consistency, reset_all_data};
 pub use restore::{

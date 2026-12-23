@@ -145,6 +145,22 @@ pub(crate) fn all_year_db_files_or_record(report: &mut MaintenanceReport) -> Opt
     Some(years)
 }
 
+/// 数据目录里现有的全部年度库年份（含没有聚合行的空壳库），供 `--reset` 在讨确认与
+/// 判断「有没有东西可清」时使用 —— 必须与 [`reset_all_data`] 的清理名单同一口径。
+///
+/// 只看聚合行的年份列表会漏掉空壳库（例如只有 `meta.imported_src_*` 导入指纹或
+/// `devices` 登记）：那些库 reset 会处理，CLI 若说「没有需要清空的」则既不清也不提示，
+/// 指纹还会让下次导入同一份旧源库被静默跳过。
+pub fn year_db_files_for_reset() -> std::result::Result<Vec<i32>, String> {
+    let mut report = MaintenanceReport::default();
+    match all_year_db_files_or_record(&mut report) {
+        Some(years) => Ok(years),
+        None => Err(report
+            .dir_error
+            .unwrap_or_else(|| "年度库文件清单读不出来".to_string())),
+    }
+}
+
 /// 暂存表 key_log 里早于 `cutoff_dk` 的明细数（没有这张表记 0；问不出/查失败要报错）。
 ///
 /// `timestamp` 是 Unix 秒，用与迁移同一式（[`KEY_LOG_LOCAL_DAY_KEY`]）折成本地日；
