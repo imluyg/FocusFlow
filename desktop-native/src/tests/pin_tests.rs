@@ -126,12 +126,72 @@ fn the_close_box_stays_inside_even_a_tiny_pin() {
 
 #[test]
 fn the_badge_chrome_scales_with_the_monitor_dpi() {
-    assert_eq!(pin_badge_font_px(96), 16);
-    assert_eq!(pin_badge_font_px(144), 24);
-    assert_eq!(pin_badge_box(80, 96), (4, 54, 74, 76));
-    assert_eq!(pin_badge_box(80, 144), (6, 41, 111, 74));
-    assert_eq!(pin_badge_text_pos(80, 96), (10, 58));
-    assert_eq!(pin_badge_text_pos(80, 144), (15, 47));
+    assert_eq!(
+        pin_badge_layout(80, 80, 96, "100%"),
+        PinBadgeLayout {
+            rect: (4, 54, 74, 76),
+            font_px: 16,
+            text_pos: (10, 58),
+        }
+    );
+    assert_eq!(
+        pin_badge_layout(200, 80, 144, "100%"),
+        PinBadgeLayout {
+            rect: (6, 41, 111, 74),
+            font_px: 24,
+            text_pos: (15, 47),
+        }
+    );
+}
+
+/// 小图/高 DPI：角标框与文字必须夹在客户区内，不出现负坐标或被右边裁掉的缩放档。
+#[test]
+fn a_badge_on_a_tiny_pin_stays_inside_the_window_and_shrinks_its_font() {
+    for (w, h, dpi) in [
+        (40, 20, 96),
+        (60, 30, 144),
+        (30, 30, 144),
+        (25, 18, 192),
+        (10, 10, 96),
+        (1, 1, 96),
+    ] {
+        let text = pin_badge_text(1.25);
+        let l = pin_badge_layout(w, h, dpi, &text);
+        let (lft, top, r, b) = l.rect;
+        assert!(
+            lft >= 0 && top >= 0 && r <= w && b <= h && lft < r && top < b,
+            "{w}x{h}@{dpi} 角标框越出客户区: {l:?}"
+        );
+        assert!(l.font_px >= 1, "{w}x{h}@{dpi} 字号必须可画: {l:?}");
+        let (tx, ty) = l.text_pos;
+        assert!(
+            tx >= lft && tx < r && ty >= top && ty + l.font_px <= h && ty + l.font_px <= b,
+            "{w}x{h}@{dpi} 文字起点/字高越界，缩放档会被裁掉: {l:?}"
+        );
+        // 用与布局同口径的保守字宽（ASCII 0.7em，其它 1em）核对文字不越右边。
+        let units20: i64 = text
+            .chars()
+            .map(|c| if c.is_ascii() { 14 } else { 20 })
+            .sum();
+        let estimated = (i64::from(l.font_px) * units20 + 19) / 20;
+        // 图宽连 1px 字的 4 个字符都放不下（1×1 这种退化窗口）时只要求框/文字原点不越界；
+        // 其余小图都必须在缩字号后把整段缩放百分比留在右缘以内。
+        if i64::from(w) * 20 >= units20 {
+            assert!(
+                i64::from(tx) + estimated <= i64::from(r),
+                "{w}x{h}@{dpi} 字号 {} 下文字估宽 {estimated} 从 x={tx} 超出右缘 {r}: {l:?}",
+                l.font_px
+            );
+        }
+    }
+    // 审计里的两个具体形状：40×20@96 与 60×30@144。
+    let small = pin_badge_layout(40, 20, 96, "100%");
+    assert_eq!(small.rect, (0, 0, 40, 20));
+    assert!(small.text_pos.0 >= 0 && small.text_pos.1 >= 0);
+    assert!(small.text_pos.1 + small.font_px <= 20);
+    let hi = pin_badge_layout(60, 30, 144, "100%");
+    assert_eq!(hi.rect, (0, 0, 60, 30));
+    assert!(hi.text_pos.1 >= 0 && hi.text_pos.1 + hi.font_px <= 30);
 }
 
 #[test]

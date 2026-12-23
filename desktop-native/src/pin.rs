@@ -114,22 +114,61 @@ pub(crate) fn pin_close_box(w: i32, h: i32, dpi: u32) -> (i32, i32, i32, i32) {
     (w - side - inset, inset, side, side)
 }
 
-/// 缩放角标的框与字号：96 DPI 下仍是 `4 / (ch-26) / 74 / (ch-4)` 与 16 px 字。
-pub(crate) fn pin_badge_box(ch: i32, dpi: u32) -> (i32, i32, i32, i32) {
-    (
-        dip_px(4, dpi),
-        ch - dip_px(26, dpi),
-        dip_px(74, dpi),
-        ch - dip_px(4, dpi),
-    )
+/// 缩放角标在客户区里的整份布局（框、实际字号、文字起点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PinBadgeLayout {
+    pub rect: (i32, i32, i32, i32),
+    pub font_px: i32,
+    pub text_pos: (i32, i32),
 }
 
-pub(crate) fn pin_badge_font_px(dpi: u32) -> i32 {
-    dip_px(16, dpi).max(1)
-}
+/// 缩放角标的布局：常规图上保持 96 DPI 的 `4 / (ch-26) / 74 / (ch-4)`、16px 字
+/// 与 `(10, ch-22)` 起点；但**小图/高 DPI** 下宽高必须一起参与夹取。
+///
+/// 旧实现只看 `ch`（高），框宽固定 74 DIP、起点固定向右下偏移：40×20 的小贴图
+/// 得到 `(4,-6,74,16)`，上边与右边都伸出客户区，GDI 把框和「100%」文字裁成半截，
+/// 用户看不到当前缩放档。这里：
+/// - 框先按图宽/图高缩到能放下，四边都留在 `[0,w] × [0,h]`；
+/// - 字号同时受框高与文字可用宽限制（ASCII 按 0.7em、非 ASCII 按 1em 保守估宽），
+///   保证 `text_pos` 非负且 `text_pos.y + font_px <= h`；
+/// - 小图即使字号缩到几像素，也至少有 1px 的可画角标/文字，不产生负坐标。
+pub(crate) fn pin_badge_layout(w: i32, h: i32, dpi: u32, text: &str) -> PinBadgeLayout {
+    let w = w.max(1);
+    let h = h.max(1);
+    // 横向：优先左内缩 4 DIP、右缘在 74 DIP（宽 70）；放不下就占满可用宽并从 0 开始。
+    let rect_w = dip_px(70, dpi).min(w).max(1);
+    let left = dip_px(4, dpi).min(w - rect_w).max(0);
+    let right = left + rect_w;
+    // 纵向：优先底内缩 4 DIP、高 22 DIP；图比 26 DIP 还矮时占满整高。
+    let rect_h = dip_px(22, dpi).min(h).max(1);
+    let bottom = (h - dip_px(4, dpi)).max(rect_h).min(h);
+    let top = bottom - rect_h;
 
-pub(crate) fn pin_badge_text_pos(ch: i32, dpi: u32) -> (i32, i32) {
-    (dip_px(10, dpi), ch - dip_px(22, dpi))
+    let desired_font = dip_px(16, dpi).max(1);
+    // 文字左右留白随框宽一起缩，极窄时不超过框宽的四分之一。
+    let left_pad = dip_px(6, dpi).min(rect_w / 4);
+    let right_pad = dip_px(4, dpi).min(rect_w / 4);
+    let avail_w = (rect_w - left_pad - right_pad).max(1);
+    // 以 1/20 em 为单位估一行文字宽度：ASCII 14（0.7em，覆盖数字/% 的 YaHei 宽度），
+    // 其它字符 20（1em）。只用于缩字号上界，宁可略小也不让文字越出角标框。
+    let mut units20: i64 = 0;
+    for ch in text.chars() {
+        units20 += if ch.is_ascii() { 14 } else { 20 };
+    }
+    let width_fit = (i64::from(avail_w) * 20 / units20.max(1)).max(1);
+    let font_px = i64::from(desired_font)
+        .min(i64::from(rect_h))
+        .min(width_fit)
+        .max(1) as i32;
+    let x = left + left_pad;
+    // 常规位置为顶上内缩 4 DIP；字号占满框高时去掉顶距，保证 y + font <= bottom <= h。
+    let top_pad = dip_px(4, dpi).min((rect_h - font_px).max(0));
+    let y = top + top_pad;
+    PinBadgeLayout {
+        rect: (left, top, right, bottom),
+        font_px,
+        text_pos: (x, y),
+    }
 }
 
 /// 角标上的字：`125%`（四舍五入到整百分点）。

@@ -75,8 +75,10 @@ pub(crate) unsafe extern "system" fn pin_proc(
                         })
                         .unwrap_or(false);
                     if show_badge {
+                        let text = pin_badge_text(p.scale);
+                        let badge = pin_badge_layout(cw, ch, dpi, &text);
                         let font = CreateFontW(
-                            pin_badge_font_px(dpi),
+                            badge.font_px,
                             0,
                             0,
                             0,
@@ -94,15 +96,14 @@ pub(crate) unsafe extern "system" fn pin_proc(
                         let oldf = SelectObject(hdc, font.into());
                         let bg = CreateSolidBrush(COLORREF(0x0020_2020));
                         let oldb = SelectObject(hdc, bg.into());
-                        let (bx0, by0, bx1, by1) = pin_badge_box(ch, dpi);
+                        let (bx0, by0, bx1, by1) = badge.rect;
                         let _ = Rectangle(hdc, bx0, by0, bx1, by1);
                         let null = GetStockObject(NULL_BRUSH);
                         let _ = SelectObject(hdc, null);
                         let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
                         let _ = SetBkMode(hdc, TRANSPARENT);
-                        let text = pin_badge_text(p.scale);
                         let wide: Vec<u16> = text.encode_utf16().collect();
-                        let (tx, ty) = pin_badge_text_pos(ch, dpi);
+                        let (tx, ty) = badge.text_pos;
                         let _ = TextOutW(hdc, tx, ty, &wide);
                         SelectObject(hdc, oldb);
                         SelectObject(hdc, oldf);
