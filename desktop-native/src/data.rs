@@ -452,6 +452,15 @@ pub struct Snapshot {
     /// 设备那一栏的次数，除出来的是两把尺子的商，而不是"这台设备占了多少"。
     /// 与 `app_total` 同一个地位：每一屏的占比只认自己那一趟读回来的总数。
     pub device_total: i64,
+    /// 已登记设备总数：`devices` 表跨年按硬件身份去重后的台数，**不随顶部周期变化**。
+    ///
+    /// 看板「设备数」KPI 读的就是这一格（`focusflow_core::db::queries::device_registry_totals`）。
+    /// 与上面的 `devices` / `device_total` 不是一把尺子：那一对问的是「当前窗口里有活动的设备」，
+    /// 没活动的设备不会出现 —— 拿它当「设备数」会让这台机器一觉醒来从两台变成零台。
+    pub device_registry: i64,
+    /// 登记设备数这一读有没有读全（某一年度库的 `devices` 表读不出来时为 true）。
+    /// 读不出时 `device_registry` 只是已读到那些年的下界，KPI 那一格要念「读不出」。
+    pub device_registry_unreadable: bool,
     /// 每日次数，窗口 = core 的 `chart_window_days(period)`（今日 1 天、总计按 30 天）。
     /// 每项是 `(YYYY-MM-DD, 次数)`：窗口内每天都有格子（当天没数据的是 0），图上刻度与
     /// 导出那一栏念的就是这里交回来的日期，不由调用方按下标反推。
@@ -877,6 +886,13 @@ pub fn load(period: i64) -> Snapshot {
         })
         .collect();
 
+    // 看板「设备数」KPI：问的是「我一共认得几台」，不跟随顶部周期。走 core 的登记表读数
+    // （跨年按硬件身份去重），不是上面那趟只列「窗口里有活动」的 `device_totals`；
+    // 读不出来的年份收进 `unreadable`，既不折成「那年没有设备」，也不让 KPI 印个偏小的数。
+    let registry_read = queries::device_registry_totals();
+    let device_registry = registry_read.devices;
+    let device_registry_unreadable = !registry_read.unreadable.is_empty();
+
     let app_read = queries::app_stats_totals(days, None);
     let mut apps: Vec<(String, i64)> = app_read.rows.into_iter().collect();
     apps.sort_by(|a, b| focusflow_core::format::cmp_rank_desc(&a.0, &a.1, &b.0, &b.1));
@@ -937,6 +953,7 @@ pub fn load(period: i64) -> Snapshot {
     let app_unreadable = !app_read.unreadable.is_empty();
     gaps.extend(app_read.unreadable);
     gaps.extend(device_read.unreadable);
+    gaps.extend(registry_read.unreadable);
     gaps.extend(daily_read.unreadable);
     gaps.extend(hourly_read.unreadable);
     gaps.extend(all.unreadable);
@@ -970,6 +987,8 @@ pub fn load(period: i64) -> Snapshot {
         app_cats_note: app_cats.note,
         devices,
         device_total: device_read.total,
+        device_registry,
+        device_registry_unreadable,
         daily,
         hourly: hours,
         rhythm: hourly_read.rhythm,
@@ -1708,6 +1727,31 @@ mod chart_window_tests {
             ),
             "「窗口相同就不另问」那道分支不见了 —— 剩下那一问会变成无条件重复扫。\
              （另一半不用钉：`else` 那支要是被删，`today_app_seconds` 就没定义，编不过）"
+        );
+    }
+
+    /// 看板「设备数」的登记表读数必须接在整份快照 `load()` 里，读不全的年份并进 gaps。
+    ///
+    /// 只改 board.rs 的话夹具能给字段赋 5、用例全绿，而真实刷新那条路的字段永远是默认 0 ——
+    /// 屏上「设备数」直接变成 0。所以这里钉的是接线本身。
+    #[test]
+    fn the_board_device_registry_read_is_wired_into_the_full_snapshot() {
+        let prod = prod();
+        let at = prod
+            .find("pub fn load(period: i64) -> Snapshot {")
+            .expect("面板那一拍的入口不见了");
+        let body = &prod[at..at + prod[at..].find("\n}").expect("load 的函数体没收尾")];
+        assert!(
+            body.contains("device_registry_totals()"),
+            "看板「设备数」KPI 的登记表读数没接进 load()：那一格会退回有活动的设备行数"
+        );
+        assert!(
+            body.contains("device_registry,") && body.contains("device_registry_unreadable,"),
+            "登记表读数没进 Snapshot：KPI 拿不到「一共认得几台」与「有没有读全」"
+        );
+        assert!(
+            body.contains("gaps.extend(registry_read.unreadable)"),
+            "登记表读不出来的年份没并进 gaps：屏上会把下界当成确定台数"
         );
     }
 

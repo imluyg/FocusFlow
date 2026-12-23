@@ -247,6 +247,14 @@ fn tick_arms(period: i64, collector_on: bool) -> Vec<TickArm> {
             let _ = queries::device_totals(days, None);
         }),
     ));
+    // 看板「设备数」KPI 读登记表总台数（跨年去重、不随周期）：生产 `data::load()`
+    // 在 `device_totals` 之后多这一问，复刻必须同序跟上，否则这份量具数的不是同一拍。
+    arms.push((
+        "device_registry_totals",
+        Box::new(|| {
+            let _ = queries::device_registry_totals();
+        }),
+    ));
     arms.push((
         "app_stats_totals",
         Box::new(move || {

@@ -41,6 +41,14 @@ pub fn board_view(snap: &Snapshot, period_label: &str) -> BoardView {
         // 读不出来不许印成 0：那会变成"一天都没连过"。
         None => "读不出".to_string(),
     };
+    // 「设备数」问的是**我一共认得几台**（devices 表跨年去重，与周期无关），不是这一轮
+    // 有活动的设备行数 —— 后者会随周期换数，今天没开机的设备更是直接归零。读不全时
+    // 剩下的只是下界，宁可念「读不出」也不印一个偏小的台数。
+    let devices = if snap.device_registry_unreadable {
+        "读不出".to_string()
+    } else {
+        snap.device_registry.to_string()
+    };
     let sentence = if snap.app_unreadable {
         format!(
             "{}共按键 {} 次，应用时长这一轮没读全，暂不下「最常用」的结论",
@@ -86,7 +94,7 @@ pub fn board_view(snap: &Snapshot, period_label: &str) -> BoardView {
             ("按键总数", fmt_thousands(keys)),
             ("活跃时长", active),
             ("连续天数", streak),
-            ("设备数", snap.devices.len().to_string()),
+            ("设备数", devices),
         ],
         sentence,
         gaps,
@@ -254,6 +262,46 @@ mod tests {
         };
         let v = board_view(&snap, "全部");
         assert!(v.gaps.unwrap_or_default().contains("坏页"));
+    }
+
+    /// 看板「设备数」是登记表里一共认得几台，不是当前周期有活动的设备数。
+    ///
+    /// 今天只开了一台、而登记表里认得五台时，KPI 必须还是 5：答案写成 `snap.devices.len()`
+    /// 时它会随顶部周期变，而且今天没开机的设备直接归零（"我一共认得几台"被念成"今天几台有活动"）。
+    #[test]
+    fn the_device_count_kpi_reads_the_registry_total_not_the_period_rows() {
+        let mut snap = snapshot();
+        snap.devices = vec![crate::data::DevRow {
+            key: "HID#AAA#1".to_string(),
+            name: "键盘".to_string(),
+            auto_name: "键盘".to_string(),
+            has_alias: false,
+            kind: "keyboard".to_string(),
+            count: 42,
+        }];
+        snap.device_registry = 5;
+        let v = board_view(&snap, "今日");
+        assert_eq!(
+            v.kpis[3],
+            ("设备数", "5".to_string()),
+            "这一格跟着周期只数有活动的设备：登记五台、今天开一台也报 1"
+        );
+        // 窗口里一台活动都没有（devices 为空）时也不能念成 0 台。
+        snap.devices.clear();
+        let v = board_view(&snap, "今日");
+        assert_eq!(v.kpis[3], ("设备数", "5".to_string()));
+    }
+
+    /// 登记表读不出来时 KPI 不许把下界（0 或只读到几年的数）印成确定台数。
+    #[test]
+    fn an_unreadable_device_registry_is_not_printed_as_a_number() {
+        let mut snap = snapshot();
+        snap.device_registry = 2;
+        snap.device_registry_unreadable = true;
+        snap.gaps = vec!["2025 年库设备登记读不出来: 坏页".to_string()];
+        let v = board_view(&snap, "今日");
+        assert_eq!(v.kpis[3], ("设备数", "读不出".to_string()));
+        assert!(v.gaps.unwrap_or_default().contains("设备登记"));
     }
 
     #[test]
