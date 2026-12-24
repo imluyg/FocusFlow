@@ -360,8 +360,10 @@ pub(crate) fn reconcile_archive_source(
                 "UPDATE daily_counts SET count=MAX(0, count-?1), seconds=MAX(0, seconds-?2) WHERE date_key=?3",
                 rusqlite::params![count, seconds, dk],
             )?;
+            // count 归零不等于这一行没用了：快照之后可能只新增了活跃时长（没有新按键），
+            // seconds 是当天时长的唯一来源。与 `delete_key_today` 同一判据：两格都归零才删。
             conn.execute(
-                "DELETE FROM daily_counts WHERE date_key=?1 AND count<=0",
+                "DELETE FROM daily_counts WHERE date_key=?1 AND count<=0 AND seconds<=0",
                 [dk],
             )?;
         }

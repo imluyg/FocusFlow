@@ -582,6 +582,56 @@ fn finishing_a_pending_batch_subtracts_the_archived_seconds_and_marks_the_shrink
     .is_none());
 }
 
+/// 对账不能把「归档快照之后只新增了活跃时长」的当天行整行删掉。
+///
+/// 源库原本是 `(count=7, seconds=700)`，这 700 秒已经归档进目标库；快照提交之后
+/// 只新增了 300 秒活跃时长、没有新增按键。旧实现的 DELETE 只看 `count<=0`，
+/// UPDATE 扣成 `(0, 300)` 后立刻把整行删掉 —— 新写入的 300 秒活跃时长永久丢失。
+/// 同族 `delete_key_today` 早已按「count 归零但 seconds 还在时保留该行」处理。
+#[test]
+fn finishing_a_pending_batch_keeps_seconds_added_after_the_snapshot() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("archive_sweep_seconds_only");
+    let source_year = Local::now().year();
+    let target_year = source_year - 1;
+    let from = queries::day_key_of_date(NaiveDate::from_ymd_opt(target_year, 1, 1).unwrap());
+    let to = queries::day_key_of_date(NaiveDate::from_ymd_opt(source_year, 1, 1).unwrap());
+    let batch = stage_committed_archive(source_year, target_year, from, to, (7, 700));
+    connection::open_rw(&paths::year_db_path(source_year))
+        .unwrap()
+        .execute(
+            "UPDATE daily_counts SET seconds=seconds+300 WHERE date_key=?1",
+            [from],
+        )
+        .unwrap();
+
+    check_yearly_archive(false);
+
+    let row = connection::open_ro(&paths::year_db_path(source_year))
+        .unwrap()
+        .query_row(
+            "SELECT count, seconds FROM daily_counts WHERE date_key=?1",
+            [from],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        );
+    let (count, seconds) =
+        row.expect("归档后只剩纯活跃时长的当天行被整行删掉了，新增的 300 秒活跃时长丢失");
+    assert_eq!(
+        (count, seconds),
+        (0, 300),
+        "只该扣掉已归档的 700 秒，快照之后新增的 300 秒必须留下"
+    );
+    assert!(
+        read_archive_batch(
+            &connection::open_rw(&paths::year_db_path(target_year)).unwrap(),
+            &batch.key()
+        )
+        .unwrap()
+        .is_none(),
+        "批次已成功收尾，标记要清掉"
+    );
+}
+
 #[test]
 fn archive_merges_into_existing_target_rows() {
     let _lock = crate::paths::test_app_dir_lock();
