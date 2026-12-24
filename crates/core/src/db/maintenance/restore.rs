@@ -537,7 +537,7 @@ const PENDING_CONSUMED_BODY: &str = "consumed=1\n";
 /// 启动早期执行待恢复标记。`None` = 没有标记（或只有一份已消费的终态标记）。
 ///
 /// 成功 ⇒ 把标记改名成 `restore.pending.done-…` 归档（不再匹配待恢复文件），交回报告；
-/// 改名失败则退化为原位改写为 [`PENDING_CONSUMED_BODY`]，绝不留着原样让下次启动
+/// 改名失败则退化为原位改写为 `PENDING_CONSUMED_BODY`，绝不留着原样让下次启动
 /// 再恢复同一份旧备份、覆盖首次恢复之后新写入的数据。连终态都写不进去 ⇒ 报告仍带
 /// 已恢复列表，但 `error` 明说标记没消费、重启会重放，请手动删除。
 /// 失败 ⇒ 标记改名 `restore.pending.failed-<时刻>`（**不无限重试**），`error` 带原因。
