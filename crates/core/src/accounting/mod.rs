@@ -1057,12 +1057,20 @@ pub fn update_subcategory(category: &str, old_sub: &str, new_sub: &str) -> (bool
     // 「分类管理」右侧那张表把**记录里出现过**的子分类也并进来了（见
     // `subcategories_readout`），而声明清单里没有它。只认声明那一栏的话，这类行
     // 看得见、改名/删除却永远答"不存在"（删过分类再加回来、或导入的老数据就是这样）。
-    if idx.is_none() {
-        match subs_in_records(&conn, category) {
-            Ok(seen) if seen.iter().any(|s| s == old_sub) => {}
-            Ok(_) => return (false, format!("子分类 [{old_sub}] 不存在")),
-            Err(e) => return (false, format!("读记录里的子分类失败: {e}")),
-        }
+    // 记录侧既是合法的旧名来源，也可能是目标名的持有者：只查声明清单就放行的话，
+    // 把旧名改成记录里已经有的名字会把两组账静默并成一组，细分再也拆不开。
+    let seen = match subs_in_records(&conn, category) {
+        Ok(v) => v,
+        Err(e) => return (false, format!("读记录里的子分类失败: {e}")),
+    };
+    if seen.iter().any(|s| s == new_sub) {
+        return (
+            false,
+            format!("子分类 [{new_sub}] 在 [{category}] 下已存在"),
+        );
+    }
+    if idx.is_none() && !seen.iter().any(|s| s == old_sub) {
+        return (false, format!("子分类 [{old_sub}] 不存在"));
     }
     let declared_has = idx.is_some();
     if let Some(i) = idx {

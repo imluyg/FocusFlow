@@ -406,6 +406,63 @@ fn record_only_subcategories_can_be_renamed_and_deleted() {
     );
 }
 
+/// 改名撞上「只在记录里存在」的同名子分类时必须拒绝，不能把两组账静默并成一组。
+///
+/// 复现路径：删掉分类（记录保留）再用空 subs 加回同名分类，原记录里的子分类会回到
+/// 管理表但不在声明清单里。旧实现查重只查声明清单，于是把「梦幻西游」改成记录里
+/// 已经有的「充值」会返回成功，并把前者的账也改成「充值」，两组细分从此分不开。
+#[test]
+fn renaming_subcategory_onto_an_existing_record_only_name_is_rejected() {
+    let _g = guard();
+    let _dir = setup();
+    assert!(
+        accounting::delete_category("游戏").0,
+        "夹具：先删掉默认的游戏分类"
+    );
+    assert!(
+        accounting::add_category("游戏", "expense", &[]) > 0,
+        "夹具：用空 subs 加回同名分类，子分类只留在记录里"
+    );
+    let old_id = add("2026-08-01", "支出", "点卡", 100.0, "游戏", "梦幻西游");
+    let existing_id = add("2026-08-02", "支出", "旧充值", 50.0, "游戏", "充值");
+    assert!(old_id > 0 && existing_id > 0, "夹具：两条记录分别带子分类");
+    let (before, gap) = accounting::subcategories_readout("游戏");
+    assert!(gap.is_empty(), "夹具前提：清单读得出来，实得 {gap}");
+    assert!(
+        before.iter().any(|s| s == "梦幻西游") && before.iter().any(|s| s == "充值"),
+        "夹具前提：两个记录独有子分类都在管理表里: {before:?}"
+    );
+
+    let (ok, why) = accounting::update_subcategory("游戏", "梦幻西游", "充值");
+    assert!(!ok, "目标名在记录里已经存在，改名必须被拒，实际却返回成功");
+    assert!(
+        why.contains("充值") && why.contains("已存在"),
+        "拒绝原因要点名撞上的子分类，实际: {why}"
+    );
+    assert_eq!(
+        accounting::get_expense_by_id(old_id)
+            .unwrap()
+            .subcategory
+            .as_deref(),
+        Some("梦幻西游"),
+        "被拒后原记录的子分类不能变"
+    );
+    assert_eq!(
+        accounting::get_expense_by_id(existing_id)
+            .unwrap()
+            .subcategory
+            .as_deref(),
+        Some("充值"),
+        "原本叫「充值」的记录不能被并进来改名"
+    );
+    let (after, gap) = accounting::subcategories_readout("游戏");
+    assert!(gap.is_empty(), "改后被拒也不该破坏清单读取: {gap}");
+    assert!(
+        after.iter().any(|s| s == "梦幻西游") && after.iter().any(|s| s == "充值"),
+        "两个子分类都应保留在管理表里: {after:?}"
+    );
+}
+
 #[test]
 fn profit_and_days_ago() {
     let _g = guard(); // 全程持有：app_dir 是进程级全局
