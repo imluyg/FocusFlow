@@ -21,10 +21,6 @@ use focusflow_core::format::{cmp_rank_desc, csv_field, fmt_duration, fmt_thousan
 
 fn main() -> ExitCode {
     logger::init_logging();
-    // 有待搬运的数据目录就先把家搬了。CLI 与 GUI 读同一套库：只写配置不搬的话，
-    // 命令行会对着一个空的新目录统计出 0（就是"列出了这一年、查它却是 0"那一族），
-    // 所以这个入口也得自愈，不能只靠 GUI 启动时搬。
-    focusflow_core::data_location::run_pending_migration();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run(&args);
     // 返回前把非阻塞日志缓冲里的内容写完：main 一返回进程就终止，static 里的
@@ -78,6 +74,57 @@ fn max_args(cmd: &str) -> Option<usize> {
     }
 }
 
+/// 这次调用是否是一个**会真正使用数据且参数有效**的命令。
+///
+/// 待搬迁标记只能在它们真正要读库之前处理：`--help`、空参数、拼错的命令、缺参数、
+/// 参数过多，以及一眼就能看出的非法参数值都不会使用数据，却曾和无害的只读帮助一样
+/// 先触发 `run_pending_migration` —— 复制、核对后把旧数据目录删掉。参数判据与分派臂
+/// 共用同一批解析函数，避免这里放行的"合法值"在实际命令那里又被拒绝。
+fn command_will_use_data(args: &[String]) -> bool {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return false;
+    };
+    let Some(max) = max_args(cmd) else {
+        return false;
+    };
+    let supplied = args.len().saturating_sub(1);
+    if supplied > max {
+        return false;
+    }
+    // 刻意不用「命令字面量 =>」的分派臂：仓里有几条源码守卫按这个锚点切出真正的分派臂，
+    // 若这里也写成同样的形状，它们会切到这段预检而不是分派本体。
+    if matches!(cmd, "--stats" | "--devices" | "--apps" | "--hours") {
+        return supplied == 1 && parse_period(&args[1]).is_ok();
+    }
+    if cmd == "--stats-year" {
+        return supplied == 1 && parse_stats_year(&args[1]).is_ok();
+    }
+    if cmd == "--cleanup" {
+        return supplied == 1 && db::maintenance::parse_keep_days(&args[1]).is_ok();
+    }
+    if cmd == "--export" {
+        return (1..=2).contains(&supplied)
+            && export_target(&args[1]).is_ok()
+            && args.get(2).is_none_or(|p| parse_period(p).is_ok());
+    }
+    if cmd == "--device-keys" {
+        return args.get(1).is_none_or(|p| parse_period(p).is_ok());
+    }
+    if cmd == "--import-legacy" {
+        return supplied == 1 && std::path::Path::new(&args[1]).is_dir();
+    }
+    if cmd == "--rename-device" {
+        return supplied == 2 && !args[1].trim().is_empty();
+    }
+    if cmd == "--restore" {
+        return supplied == 1 && !args[1].trim().is_empty();
+    }
+    matches!(
+        cmd,
+        "--list-years" | "--list-backups" | "--reset" | "--vacuum" | "--backup"
+    )
+}
+
 fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         eprint!("{USAGE}");
@@ -105,6 +152,14 @@ fn run(args: &[String]) -> i32 {
             eprintln!("  本程序一次只执行一条命令；要连做几件事请分几次调用");
             return 1;
         }
+    }
+
+    // 有待搬运的数据目录就先把家搬了。CLI 与 GUI 读同一套库：只写配置不搬的话，
+    // 命令行会对着一个空的新目录统计出 0（就是"列出了这一年、查它却是 0"那一族），
+    // 所以这个入口也得自愈。但只放在有效的数据命令真正执行前：只读帮助和被拒参数
+    // 不产生任何副作用，不能让查用法或打错一条命令先删掉旧数据目录。
+    if command_will_use_data(args) {
+        focusflow_core::data_location::run_pending_migration();
     }
 
     // 读取配置（读当前目录 config.ini，不存在则生成默认）
