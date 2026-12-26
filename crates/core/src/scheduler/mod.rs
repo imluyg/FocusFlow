@@ -761,10 +761,9 @@ fn run_check(t: &ScheduledTask, now: &chrono::DateTime<Local>) -> RunDecision {
                 None => RunDecision::Run,
                 Some(lr) => {
                     if let Ok(lr_dt) = NaiveDateTime::parse_from_str(lr, "%Y-%m-%d %H:%M:%S") {
-                        if lr_dt.date() < now.date_naive() {
-                            return RunDecision::Run;
-                        }
-                        // 同一天：检查间隔
+                        // 跨日也要按同一个间隔算。原先"日期比今天小"直接放行，于是
+                        // 23:30 刚跑过的 60 分钟任务到 00:00 只隔 30 分钟就再次启动；
+                        // 现在用完整日期时间求差，跨零点与同一日内是同一条判据。
                         let elapsed = now.naive_local().signed_duration_since(lr_dt).num_minutes();
                         if elapsed >= interval {
                             RunDecision::Run

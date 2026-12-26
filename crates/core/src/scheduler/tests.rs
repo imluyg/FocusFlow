@@ -948,6 +948,49 @@ fn a_backward_clock_jump_does_not_refire_todays_task() {
     );
 }
 
+/// interval 跨过午夜后仍要看配置的间隔，不能因为日期变了就立刻再跑。
+///
+/// 复现：全天窗口 `00:00-23:59|60`，上一次 10-01 23:30 运行；到 10-02 00:00 实际只过了
+/// 30 分钟。旧实现见日期变小就直接 Run，程序在零点被提前启动，后续节拍也整体前移。
+#[test]
+fn interval_across_midnight_still_waits_for_the_configured_gap() {
+    let mut t = sched_task(91, "interval", "00:00-23:59|60");
+    t.last_run = Some("2026-10-01 23:30:00".into());
+
+    assert!(
+        matches!(run_check(&t, &at(2026, 10, 2, 0, 0)), RunDecision::Wait),
+        "跨过零点只过了 30 分钟，还没到 60 分钟间隔"
+    );
+    assert!(
+        matches!(run_check(&t, &at(2026, 10, 2, 0, 29)), RunDecision::Wait),
+        "过了 59 分钟仍需等待"
+    );
+    assert!(
+        matches!(run_check(&t, &at(2026, 10, 2, 0, 30)), RunDecision::Run),
+        "跨日到 00:30 满 60 分钟应正常执行"
+    );
+
+    // 别把正常的长间隔一起挡掉：前一晚 22:00 跑过，到 00:00 早已满 60 分钟。
+    let long_ago = ScheduledTask {
+        last_run: Some("2026-10-01 22:00:00".into()),
+        ..sched_task(92, "interval", "00:00-23:59|60")
+    };
+    assert!(matches!(
+        run_check(&long_ago, &at(2026, 10, 2, 0, 0)),
+        RunDecision::Run
+    ));
+
+    // 时钟回拨后，"上次执行"在当前时间之后：负间隔照旧应等待。
+    let from_the_future = ScheduledTask {
+        last_run: Some("2026-10-02 09:00:00".into()),
+        ..sched_task(93, "interval", "00:00-23:59|60")
+    };
+    assert!(matches!(
+        run_check(&from_the_future, &at(2026, 10, 1, 23, 30)),
+        RunDecision::Wait
+    ));
+}
+
 /// 带符号的时钟字段必须拒掉，而**间隔的分钟数**不能被同一层"最多两位"误伤。
 ///
 /// `"-0".parse::<i64>()` 是 `Ok(0)`、`"+9"` 是 `Ok(9)`，于是 `"-0:00"` 一路通过
