@@ -1137,6 +1137,130 @@ fn renaming_a_category_moves_its_records() {
     assert_eq!(rows[0].category.as_deref(), Some("伙食"));
 }
 
+/// 分类预算按分类名字存：分类改名后预算键必须跟着迁过去，否则预算还挂在旧名下失效，
+/// 新名字的分类显示没设预算，统计里“已用”永远不扣、剩余金额也不再真实。
+#[test]
+fn renaming_a_category_moves_its_budget_and_it_keeps_counting_new_records() {
+    let (_lock, _tmp) = setup("acc_manage_rename_budget");
+    let mut prefs = Prefs::default();
+    prefs.budget.cats.insert("食品饮料".to_string(), 300.0);
+    prefs.save().expect("写分类预算");
+
+    let mut p = AccountingPanel::new();
+    p.view(); // 第一帧才从磁盘读偏好（预算在其中）
+    p.action("open_manage");
+    p.action("m_edit_cat_sel食品饮料");
+    p.set_field("m_name", "餐饮");
+    p.action("m_save_edit_cat");
+    assert_eq!(p.result_text, "分类已更新为 [餐饮]");
+
+    assert_eq!(
+        p.prefs.budget.cats.get("餐饮"),
+        Some(&300.0),
+        "预算键要跟着分类改名，否则新分类显示没设预算"
+    );
+    assert!(!p.prefs.budget.cats.contains_key("食品饮料"));
+    let saved = crate::accounting::prefs::load();
+    assert_eq!(saved.budget.cats.get("餐饮"), Some(&300.0));
+    assert!(
+        !saved.budget.cats.contains_key("食品饮料"),
+        "旧预算键也必须从磁盘偏好中移走，重启不能留下幽灵预算"
+    );
+
+    // 改完名之后继续用新分类记账：预算的已用/剩余必须继续扣这笔钱。
+    add_in("午饭", "支出", 30.0, "餐饮", "");
+    p.action("open_stats");
+    let v = p.view();
+    let budget_table = all_tables(&v)
+        .into_iter()
+        .find(|(h, _)| h == &vec!["分类", "预算", "已用", "剩余"])
+        .expect("该有分类预算表");
+    assert_eq!(
+        budget_table.1,
+        vec![vec!["餐饮", "300.00", "30.00", "270.00"]],
+        "改名前设置的预算要落到新分类名下并继续扣减"
+    );
+}
+
+/// 新名字已经挂着一条旧的幽灵预算：两笔不能相加也不能悄悄丢一笔，改名应先被拦下并说清。
+#[test]
+fn renaming_onto_a_category_with_an_existing_budget_is_refused_with_a_reason() {
+    let (_lock, _tmp) = setup("acc_manage_rename_budget_collision");
+    let mut prefs = Prefs::default();
+    prefs.budget.cats.insert("食品饮料".to_string(), 300.0);
+    prefs.budget.cats.insert("餐饮".to_string(), 500.0);
+    prefs.save().expect("写两条分类预算");
+
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.action("open_manage");
+    p.action("m_edit_cat_sel食品饮料");
+    p.set_field("m_name", "餐饮");
+    p.action("m_save_edit_cat");
+    assert!(p.m_edit_open, "被拦下的改名不能把编辑弹窗关掉");
+    assert!(
+        p.result_text.contains("预算") && p.result_text.contains("餐饮"),
+        "要说明是哪条预算挡住了改名: {}",
+        p.result_text
+    );
+    assert_eq!(
+        accounting::category_type("食品饮料"),
+        crate::accounting::CategoryType::Value("expense".to_string()),
+        "预算冲突要在改库之前拦下"
+    );
+    assert_eq!(
+        accounting::category_type("餐饮"),
+        crate::accounting::CategoryType::Absent
+    );
+    assert_eq!(p.prefs.budget.cats.get("食品饮料"), Some(&300.0));
+    assert_eq!(p.prefs.budget.cats.get("餐饮"), Some(&500.0));
+    let saved = crate::accounting::prefs::load();
+    assert_eq!(saved.budget.cats.get("食品饮料"), Some(&300.0));
+    assert_eq!(saved.budget.cats.get("餐饮"), Some(&500.0));
+}
+
+/// 数据库改名成功后，若预算迁移落盘失败，必须把数据库改名撤回并保留旧预算，让用户能重试；
+/// 不能出现分类已叫新名，而预算还只存在旧名下的半改状态。
+#[test]
+fn a_failed_budget_prefs_save_rolls_back_the_category_rename() {
+    let (_lock, _tmp) = setup("acc_manage_rename_budget_save_failed");
+    let mut prefs = Prefs::default();
+    prefs.budget.cats.insert("食品饮料".to_string(), 300.0);
+    prefs.save().expect("写分类预算");
+
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.action("open_manage");
+    p.action("m_edit_cat_sel食品饮料");
+    p.set_field("m_name", "餐饮");
+
+    // 写屏障让偏好落盘返回失败（同预算写失败测试的造法）：数据库改名后会走到补偿分支。
+    p.prefs.write_blocked = Some("测试：偏好只读".to_string());
+    p.action("m_save_edit_cat");
+
+    assert!(p.m_edit_open, "没改成时保留编辑弹窗并让用户能修好重试");
+    assert!(
+        p.result_text.contains("预算") && p.result_text.contains("没有改名"),
+        "要把为什么没改说清: {}",
+        p.result_text
+    );
+    assert_eq!(
+        accounting::category_type("食品饮料"),
+        crate::accounting::CategoryType::Value("expense".to_string()),
+        "预算落盘失败后数据库改名必须撤回"
+    );
+    assert_eq!(
+        accounting::category_type("餐饮"),
+        crate::accounting::CategoryType::Absent
+    );
+    assert_eq!(
+        p.prefs.budget.cats.get("食品饮料"),
+        Some(&300.0),
+        "预算留在原名下才能重试"
+    );
+    assert!(!p.prefs.budget.cats.contains_key("餐饮"));
+}
+
 #[test]
 fn deleting_an_empty_category_does_not_ask() {
     let (_lock, _tmp) = setup("acc_manage_del_empty");

@@ -7,7 +7,7 @@
 use crate::accounting::{self, CategoryDeleteMode, CategoryType};
 use crate::ui_model::{FormField, Widget};
 
-use super::{cats_readout, modal_btn, subs_readout, AccountingPanel};
+use super::{cats_readout, fmt2, modal_btn, subs_readout, AccountingPanel};
 
 pub(crate) fn handles(id: &str) -> bool {
     matches!(
@@ -475,33 +475,93 @@ fn m_save_edit_cat(p: &mut AccountingPanel) {
         p.result_text = "分类名不能是空的（也别只打空格）".to_string();
         return;
     }
+    let old_name = p.m_edit_old.clone();
+    let new_name = p.m_name.clone();
+    // 分类预算以分类名为键存在偏好里。改名必须把这条键一起迁走，否则旧预算挂成幽灵、
+    // 新名字的分类没预算，之后记在新分类下的支出一条都不扣。
+    let budget_to_move = if old_name != new_name {
+        p.prefs.budget.cats.get(&old_name).copied()
+    } else {
+        None
+    };
+    if let Some(amount) = budget_to_move {
+        if let Some(other) = p.prefs.budget.cats.get(&new_name).copied() {
+            p.result_text = format!(
+                "没改名：新名字 [{new_name}] 下已经挂着一条旧的分类预算（{} 元），而 [{old_name}] 还有 {} 元预算。请先到预算页清掉 [{new_name}] 那条旧预算再回来改名；两条不能相加，也不能悄悄丢掉一条",
+                fmt2(other),
+                fmt2(amount)
+            );
+            return;
+        }
+    }
+    // 撤回改名时用：尽量保留改名前原来的类型。
+    let original_type = match accounting::category_type(&old_name) {
+        CategoryType::Value(t) if !t.is_empty() => Some(t),
+        _ => None,
+    };
     // 类型这一轮没读出来 ⇒ 交 None（宿主那侧的解释是「保持原类型」）。
     let ctype = if p.m_type_unknown {
         None
     } else {
         Some(p.m_type.as_str())
     };
-    let (ok, msg) = accounting::update_category(&p.m_edit_old, &p.m_name, ctype);
-    p.result_text = if ok {
-        format!(
-            "分类已更新为 [{}]{}",
-            p.m_name,
-            if p.m_type_unknown {
-                "（类型没动：这一轮没读出来）"
-            } else {
-                ""
+    let (ok, msg) = accounting::update_category(&old_name, &new_name, ctype);
+    if !ok {
+        p.result_text = format!("更新失败：{msg}");
+        p.m_edit_open = false;
+        p.m_edit_old.clear();
+        p.m_type_unknown = false;
+        super::reset_stale_filters(p);
+        return;
+    }
+
+    if let Some(amount) = budget_to_move {
+        p.prefs.budget.cats.remove(&old_name);
+        p.prefs.budget.cats.insert(new_name.clone(), amount);
+        if let Err(e) = p.prefs.save() {
+            // 数据库已经改完名，但预算迁移没落盘：先把内存预算放回原名，再撤回数据库改名。
+            p.prefs.budget.cats.remove(&new_name);
+            p.prefs.budget.cats.insert(old_name.clone(), amount);
+            let (rolled, rollback_why) =
+                accounting::update_category(&new_name, &old_name, original_type.as_deref());
+            if rolled {
+                p.result_text = format!(
+                    "分类没有改名：分类预算没存下来（{e}）。已撤回数据库里的改名，分类与预算都留在 [{old_name}]；修好偏好存储后再试"
+                );
+                // 保留编辑弹窗与编辑态，预算与数据库都已回到改名前，用户可直接重试。
+                return;
             }
-        )
-    } else {
-        format!("更新失败：{msg}")
-    };
+            // 撤回也失败：数据库实际已是新名字。内存里保留迁移后的预算，保持本进程可继续用，
+            // 但必须把“偏好盘上可能还是旧键”这个后果明确说出来。
+            p.prefs.budget.cats.remove(&old_name);
+            p.prefs.budget.cats.insert(new_name.clone(), amount);
+            p.result_text = format!(
+                "分类已改名为 [{new_name}]，但分类预算没存下来（{e}），且撤回改名也失败（{rollback_why}）。本次运行按新分类与迁移后的预算显示；重启后请到预算页核对，必要时重设 [{new_name}] 的预算"
+            );
+            p.m_edit_open = false;
+            p.m_edit_old.clear();
+            p.m_type_unknown = false;
+            p.m_cat = new_name;
+            p.m_name.clear();
+            super::reset_stale_filters(p);
+            return;
+        }
+    }
+
+    p.result_text = format!(
+        "分类已更新为 [{}]{}",
+        p.m_name,
+        if p.m_type_unknown {
+            "（类型没动：这一轮没读出来）"
+        } else {
+            ""
+        }
+    );
     p.m_edit_open = false;
     p.m_edit_old.clear();
     p.m_type_unknown = false;
-    if ok {
-        p.m_cat = p.m_name.clone();
-        p.m_name.clear();
-    }
+    p.m_cat = p.m_name.clone();
+    p.m_name.clear();
     super::reset_stale_filters(p);
 }
 
