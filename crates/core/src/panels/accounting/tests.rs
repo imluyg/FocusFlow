@@ -522,6 +522,49 @@ fn the_date_range_dropdown_opens_a_picker_modal_for_custom_dates() {
     assert!(p.f_from.is_empty() && p.f_to.is_empty());
 }
 
+/// 已生效的自定义范围再次打开弹窗后取消：恢复的应当仍是「自定义」与原来的起止日期。
+///
+/// 旧实现只在 `f_range != 自定义` 时刷新 `range_prev`：第一次从「全部时间」打开再应用后，
+/// `range_prev` 永远停在「全部时间」。再次打开改草稿再取消，下拉被改回「全部时间」，
+/// 生效的 f_from/f_to 却仍是上一次自定义范围 —— 下拉写的档位与实际列表筛选不是一回事。
+#[test]
+fn cancelling_a_reopened_custom_range_keeps_custom_mode_and_the_applied_dates() {
+    let (_lock, _tmp) = setup("acc_panel_custom_range_cancel_twice");
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.set_field("f_range", super::RANGE_CUSTOM);
+    p.set_field("r_from", "2026-09-01");
+    p.set_field("r_to", "2026-09-30");
+    p.action("apply_range");
+    assert_eq!(p.f_range, super::RANGE_CUSTOM);
+    assert_eq!(
+        (p.f_from.as_str(), p.f_to.as_str()),
+        ("2026-09-01", "2026-09-30")
+    );
+
+    p.set_field("f_range", super::RANGE_CUSTOM);
+    assert!(p.range_custom_open, "再次选择自定义仍要打开日期选择器");
+    p.set_field("r_from", "2026-10-01");
+    p.set_field("r_to", "2026-10-31");
+    p.action("cancel_range");
+
+    assert!(!p.range_custom_open);
+    assert!(
+        p.r_from.is_empty() && p.r_to.is_empty(),
+        "取消应丢掉弹窗草稿"
+    );
+    assert_eq!(
+        p.f_range,
+        super::RANGE_CUSTOM,
+        "取消后下拉档位必须仍是原来的自定义档"
+    );
+    assert_eq!(
+        (p.f_from.as_str(), p.f_to.as_str()),
+        ("2026-09-01", "2026-09-30"),
+        "取消不能改动已经生效的起止日期"
+    );
+}
+
 /// 「距今多久」：今天的账就是「距今 0 天」，结果进弹窗。
 #[test]
 fn days_since_writes_the_result_modal() {

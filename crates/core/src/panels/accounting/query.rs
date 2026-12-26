@@ -616,9 +616,10 @@ fn apply_range_key(p: &mut AccountingPanel, key: &str) {
             p.page = 1;
         }
         RANGE_CUSTOM => {
-            if p.f_range != RANGE_CUSTOM {
-                p.range_prev = p.f_range.clone();
-            }
+            // 每次都记下“打开前”的档位。已经生效的自定义档再次打开弹窗时，若沿用更早
+            // 的预设档（旧实现只在当前不是自定义时刷新），取消会把下拉改回“全部时间”/
+            // “本月”，而 f_from / f_to 仍是上一次的自定义日期 —— 档位与筛选对不上。
+            p.range_prev = p.f_range.clone();
             p.f_range = RANGE_CUSTOM.to_string();
             p.r_from = p.f_from.clone();
             p.r_to = p.f_to.clone();
