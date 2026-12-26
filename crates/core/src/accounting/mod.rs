@@ -1001,6 +1001,19 @@ pub fn add_subcategory(category: &str, sub_name: &str) -> (bool, String) {
             format!("子分类 [{sub_name}] 在 [{category}] 下已存在"),
         );
     }
+    // 管理表展示的是「声明清单 ∪ 记录里出现过的」。记录里早已有这个名字时，界面上
+    // 它已经存在；只查声明清单会回一句「添加成功」，还把它顺手写进声明清单，
+    // 从此删光记录也留着。与 update/delete 一样，把记录侧也当成已有名字。
+    let seen = match subs_in_records(&conn, category) {
+        Ok(v) => v,
+        Err(e) => return (false, format!("读记录里的子分类失败: {e}")),
+    };
+    if seen.iter().any(|s| s == sub_name) {
+        return (
+            false,
+            format!("子分类 [{sub_name}] 在 [{category}] 下已存在"),
+        );
+    }
     subs.push(sub_name.to_string());
     match conn.execute(
         "UPDATE categories SET subs=?1 WHERE name=?2",

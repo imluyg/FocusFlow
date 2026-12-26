@@ -463,6 +463,59 @@ fn renaming_subcategory_onto_an_existing_record_only_name_is_rejected() {
     );
 }
 
+/// 添加子分类也要看见记录里独有的已有名字。
+///
+/// 复现：删掉分类（保留记录）→ 用空 subs 加回同名分类后，旧记录里的子分类已经出现在
+/// 管理表里。旧实现查重只查 `categories.subs`，再点一次「添加子分类」会报成功，并把这个
+/// 名字偷偷写进声明清单；同一个名字在清单里实际已存在，正确答复应是拒绝。
+#[test]
+fn adding_a_record_only_subcategory_that_already_exists_is_rejected() {
+    let _g = guard();
+    let _dir = setup();
+    assert!(
+        accounting::delete_category("游戏").0,
+        "夹具：先删掉默认的游戏分类"
+    );
+    assert!(
+        accounting::add_category("游戏", "expense", &[]) > 0,
+        "夹具：用空 subs 加回同名分类，子分类只留在记录里"
+    );
+    let id = add("2026-08-01", "支出", "点卡", 100.0, "游戏", "梦幻西游");
+    assert!(id > 0, "夹具：记一笔带子分类的账");
+    let (before, gap) = accounting::subcategories_readout("游戏");
+    assert!(gap.is_empty(), "夹具前提：清单读得出来，实得 {gap}");
+    assert!(
+        before.iter().any(|s| s == "梦幻西游"),
+        "夹具前提：记录独有的子分类已在管理表里: {before:?}"
+    );
+
+    let (ok, why) = accounting::add_subcategory("游戏", "梦幻西游");
+    assert!(!ok, "这个名字已经由记录列在管理表里，再添加不能返回成功");
+    assert!(
+        why.contains("梦幻西游") && why.contains("已存在"),
+        "拒绝原因要点名已有子分类，实际: {why}"
+    );
+
+    let game = accounting::get_all_categories()
+        .0
+        .into_iter()
+        .find(|c| c.name == "游戏")
+        .expect("分类行还在");
+    assert!(
+        game.subs.is_empty(),
+        "被拒后不该偷偷写进声明清单: {:?}",
+        game.subs
+    );
+    assert_eq!(
+        accounting::get_expense_by_id(id)
+            .unwrap()
+            .subcategory
+            .as_deref(),
+        Some("梦幻西游"),
+        "被拒后原记录的子分类不能变"
+    );
+}
+
 #[test]
 fn profit_and_days_ago() {
     let _g = guard(); // 全程持有：app_dir 是进程级全局
