@@ -665,6 +665,16 @@ fn launch_memo_only_adds_what_the_db_lost() {
         Some("2026-09-23 11:00:00"),
         "库里更全时不能被旧记忆盖掉"
     );
+    // 带时区偏移的新记录按绝对时刻比新旧：墙上 02:15 的 +01:00 比 02:30 的 +02:00 晚 45 分钟。
+    assert_eq!(
+        effective_last_run(
+            Some("2026-10-25T02:30:00+02:00"),
+            Some("2026-10-25T02:15:00+01:00")
+        )
+        .as_deref(),
+        Some("2026-10-25T02:15:00+01:00"),
+        "回拨后墙上更早的时间若实际更晚，不能被旧的墙上大字面量压住"
+    );
     assert_eq!(effective_last_run(None, None), None);
 }
 
@@ -989,6 +999,78 @@ fn interval_across_midnight_still_waits_for_the_configured_gap() {
         run_check(&from_the_future, &at(2026, 10, 1, 23, 30)),
         RunDecision::Wait
     ));
+}
+
+/// 间隔必须按绝对时刻算，不能拿两个本地墙上时间相减：夏令时切换日墙钟会跳一小时，
+/// 墙上差 105 分钟可能实际只过了 45 分钟；回拨时墙钟倒走 15 分钟，实际却过了 45 分钟。
+/// 新记录带偏移的 RFC3339 时间，跨时区/夏令时换算成真实经过时间。
+#[test]
+fn interval_uses_absolute_elapsed_time_not_wall_clock_difference() {
+    let wall_clock_spring_forward = ScheduledTask {
+        last_run: Some("2026-03-29T01:30:00+07:00".into()),
+        ..sched_task(94, "interval", "00:00-23:59|60")
+    };
+    assert!(
+        matches!(
+            run_check(&wall_clock_spring_forward, &at(2026, 3, 29, 3, 15)),
+            RunDecision::Wait
+        ),
+        "墙上差 105 分钟但绝对时刻只过了 45 分钟，60 分钟间隔还没到"
+    );
+    let boundary = ScheduledTask {
+        last_run: Some("2026-03-29T01:15:00+07:00".into()),
+        ..sched_task(95, "interval", "00:00-23:59|60")
+    };
+    assert!(
+        matches!(
+            run_check(&boundary, &at(2026, 3, 29, 3, 15)),
+            RunDecision::Run
+        ),
+        "绝对时刻正好满 60 分钟应执行"
+    );
+
+    let wall_clock_falls_back = ScheduledTask {
+        last_run: Some("2026-03-29T02:30:00+09:00".into()),
+        ..sched_task(96, "interval", "00:00-23:59|30")
+    };
+    assert!(
+        matches!(
+            run_check(&wall_clock_falls_back, &at(2026, 3, 29, 2, 15)),
+            RunDecision::Run
+        ),
+        "墙钟从 02:30 倒回 02:15，但绝对时刻已过 45 分钟，30 分钟间隔应该执行"
+    );
+}
+
+/// 接线回归：以后新启动写进去的必须是带偏移的 RFC3339（不是又退回只有墙上时间的旧串），
+/// 且这个新格式要能被 daily / once 两项的日期与“已经跑过”判据同时读懂。
+#[test]
+fn a_new_execution_records_an_offset_qualified_timestamp() {
+    let fired_at = at(2026, 11, 1, 1, 30);
+    let stamp = fired_stamp(&fired_at);
+    let parsed = chrono::DateTime::parse_from_rfc3339(&stamp)
+        .unwrap_or_else(|e| panic!("新记录必须是带偏移的 RFC3339，实际 {stamp:?}: {e}"));
+    assert_eq!(parsed.timestamp(), fired_at.timestamp());
+    assert_eq!(parsed.offset(), fired_at.offset());
+    assert_eq!(last_run_epoch(&stamp), Some(fired_at.timestamp()));
+    assert_eq!(last_run_wall_time(&stamp), Some(fired_at.naive_local()));
+
+    let daily = ScheduledTask {
+        last_run: Some(stamp.clone()),
+        ..daily_task("01:00")
+    };
+    assert!(
+        matches!(run_check(&daily, &at(2026, 11, 1, 2, 0)), RunDecision::Wait),
+        "daily 读到带偏移的新记录仍要知道今天已经跑过"
+    );
+    let once = ScheduledTask {
+        last_run: Some(stamp),
+        ..sched_task(97, "once", "2026-11-01 01:00")
+    };
+    assert!(
+        matches!(run_check(&once, &at(2026, 11, 1, 2, 0)), RunDecision::Wait),
+        "once 读到带偏移的新记录仍要知道已经跑过"
+    );
 }
 
 /// 带符号的时钟字段必须拒掉，而**间隔的分钟数**不能被同一层"最多两位"误伤。

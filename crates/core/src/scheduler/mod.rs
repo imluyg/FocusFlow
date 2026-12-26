@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{Local, NaiveDateTime, Timelike};
+use chrono::{DateTime, Local, NaiveDateTime, SecondsFormat, TimeZone, Timelike};
 
 use crate::paths;
 
@@ -653,6 +653,39 @@ fn parse_clock_number(s: &str) -> Option<i64> {
     digits_only(s)
 }
 
+/// 一条 `last_run` 所记录的本地墙上时间。
+///
+/// 新写入是带本地偏移的 RFC3339（能回绝对时刻）；旧库里是定长 `%Y-%m-%d %H:%M:%S`。
+/// daily 只问日期、once 只问有没有跑过，两处都要能读新旧两种格式。
+fn last_run_wall_time(raw: &str) -> Option<NaiveDateTime> {
+    if let Ok(at) = DateTime::parse_from_rfc3339(raw) {
+        return Some(at.naive_local());
+    }
+    NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S").ok()
+}
+
+/// `last_run` 对应的绝对秒（Unix epoch），给 interval 算真实经过时间。
+///
+/// 旧记录只有本地墙上时间，没有存下当时的 UTC 偏移：用当前系统的时区规则还原。
+/// 回拨造成的重复小时里同一串墙上时间对应两个绝对时刻，旧记录分不清是哪一次 ——
+/// 取**较晚**的一次，宁可晚跑，也不能把上一个小时当成已过满间隔而提前触发。
+/// 本次升级后的第一次成功启动就写入带偏移的新格式，之后整条路径不再有歧义。
+fn last_run_epoch(raw: &str) -> Option<i64> {
+    if let Ok(at) = DateTime::parse_from_rfc3339(raw) {
+        return Some(at.timestamp());
+    }
+    let naive = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S").ok()?;
+    Local
+        .from_local_datetime(&naive)
+        .latest()
+        .map(|at| at.timestamp())
+}
+
+/// 本次成功启动要写进 `last_run` 的时间戳：带本地 UTC 偏移的 RFC3339（秒精度）。
+fn fired_stamp(at: &DateTime<Local>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, false)
+}
+
 /// 判断任务是否应执行（镜像 `_should_run`）。
 /// 一次判定的结论。`Wait` 与 `BadConfig` 的分别是给日志用的：前者是正常的"还没到点"，
 /// 后者是"这条任务永远不会到点"（配置根本解不开）。
@@ -701,7 +734,7 @@ fn run_check(t: &ScheduledTask, now: &chrono::DateTime<Local>) -> RunDecision {
                     // 与同文件 `interval` 那一支（用 `<` 放行、往回跳时算出负数于是闭嘴）
                     // 以及 `effective_last_run` 取两个戳里**较晚**的那个是同一个口径：
                     // 戳记只会来自过去，来自"未来"的那次一定已经跑过了。
-                    if let Ok(lr_dt) = NaiveDateTime::parse_from_str(lr, "%Y-%m-%d %H:%M:%S") {
+                    if let Some(lr_dt) = last_run_wall_time(lr) {
                         if lr_dt.date() >= now.date_naive() {
                             return RunDecision::Wait;
                         }
@@ -733,10 +766,11 @@ fn run_check(t: &ScheduledTask, now: &chrono::DateTime<Local>) -> RunDecision {
                     // 而同一个坏戳在 daily/interval 两支是按「没跑过」重新放行。
                     // 这里刻意不跟着重跑：once 的语义是一辈子只启一次，程序多弹一遍比不弹
                     // 更糟；要补的只是"为什么它永远不跑"这一句。
-                    match NaiveDateTime::parse_from_str(lr, "%Y-%m-%d %H:%M:%S") {
-                        Ok(_) => RunDecision::Wait,
-                        Err(e) => RunDecision::BadConfig(format!(
-                            "once 记录的上次执行时刻「{lr}」不是 YYYY-MM-DD HH:MM:SS（{e}）：\
+                    match last_run_wall_time(lr) {
+                        Some(_) => RunDecision::Wait,
+                        None => RunDecision::BadConfig(format!(
+                            "once 记录的上次执行时刻「{lr}」不是 YYYY-MM-DD HH:MM:SS\
+                             或带时区偏移的 RFC3339：\
                              按已经跑过处理，不再启动"
                         )),
                     }
@@ -760,11 +794,12 @@ fn run_check(t: &ScheduledTask, now: &chrono::DateTime<Local>) -> RunDecision {
             match last_run {
                 None => RunDecision::Run,
                 Some(lr) => {
-                    if let Ok(lr_dt) = NaiveDateTime::parse_from_str(lr, "%Y-%m-%d %H:%M:%S") {
+                    if let Some(last_epoch) = last_run_epoch(lr) {
                         // 跨日也要按同一个间隔算。原先"日期比今天小"直接放行，于是
                         // 23:30 刚跑过的 60 分钟任务到 00:00 只隔 30 分钟就再次启动；
-                        // 现在用完整日期时间求差，跨零点与同一日内是同一条判据。
-                        let elapsed = now.naive_local().signed_duration_since(lr_dt).num_minutes();
+                        // 现在用绝对时刻求差：跨零点、跨时区、夏令时跳变/回拨都不再拿墙钟
+                        // 直接相减（墙上差 105 分钟可能只过了 45 分钟，回拨还会倒走）。
+                        let elapsed = now.timestamp().saturating_sub(last_epoch) / 60;
                         if elapsed >= interval {
                             RunDecision::Run
                         } else {
@@ -892,7 +927,9 @@ fn execute_task(t: &ScheduledTask) -> LaunchOutcome {
     match cmd.spawn() {
         Ok(_) => {
             tracing::info!("定时任务已执行: {} -> {}", t.name, exe.display());
-            let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            // 新记录带本地 UTC 偏移：下一次 interval 判定能从两个绝对时刻求真实间隔。
+            // 仍是本地墙上日期/时刻，daily / once / 面板展示继续按同一口径读。
+            let now_str = fired_stamp(&Local::now());
             // 写库失败也必须把"这次已经启动过"带回去。原来这里 `let _ =` 吞掉错误：
             // 库里 last_run 还是空 → 30 秒后 `should_run` 又说该跑 → 程序一遍遍地开，
             // 表现是"我设的定时任务弹了一窗口"。（库 BUSY 超过 15 秒、表不可用时就会这样。）
@@ -998,11 +1035,21 @@ fn in_backoff(seen: Option<&Backoff>, window: &str, stamp: &str) -> bool {
     }
 }
 
-/// 库里那次与本轮兜底记忆里取更新的一个（时间串是 `%Y-%m-%d %H:%M:%S`，定长，
-/// 字典序即时间序）。
+/// 库里那次与本轮兜底记忆里取更新的一个。两边都可能混着旧式本地时间与新的带偏移时间：
+/// 能还原绝对时刻的按绝对时刻比，认不出的才退回原来的字典序比较。
 fn effective_last_run(db: Option<&str>, memo: Option<&str>) -> Option<String> {
     match (db, memo) {
-        (Some(a), Some(b)) => Some(if a >= b { a.to_string() } else { b.to_string() }),
+        (Some(a), Some(b)) => {
+            let a_is_newer = match (last_run_epoch(a), last_run_epoch(b)) {
+                (Some(ae), Some(be)) => ae >= be,
+                _ => a >= b,
+            };
+            Some(if a_is_newer {
+                a.to_string()
+            } else {
+                b.to_string()
+            })
+        }
         (Some(a), None) => Some(a.to_string()),
         (None, Some(b)) => Some(b.to_string()),
         (None, None) => None,
@@ -1016,7 +1063,7 @@ fn effective_last_run(db: Option<&str>, memo: Option<&str>) -> Option<String> {
 /// 库里那条的 `last_run` 已经按新时刻重置，这条兜底就不再属于当前配置。
 #[derive(Debug, Clone)]
 struct Memo {
-    /// 启动成功的时刻（`%Y-%m-%d %H:%M:%S`，与库里那格同格式）
+    /// 启动成功的时刻（带本地偏移的 RFC3339，与库里那格同格式）
     at: String,
     /// 记下它时的 [`task_stamp`]
     stamp: String,

@@ -175,7 +175,13 @@ fn select_field(name: &str, label: &str, value: &str, options: &[(&str, &str)]) 
 /// 「上次执行」这一列：没跑过是「从未」，不是空串。
 fn last_run_text(t: &ScheduledTask) -> String {
     match t.last_run.as_deref() {
-        Some(s) if !s.is_empty() => s.to_string(),
+        Some(s) if !s.is_empty() => match chrono::DateTime::parse_from_rfc3339(s) {
+            // 库里新记录带时区偏移（给 interval 算绝对间隔）；给人看的仍是原来的
+            // “YYYY-MM-DD HH:MM:SS”本地时刻，不把机器味的 +08:00/T 暴露到面板上。
+            Ok(at) => at.format("%Y-%m-%d %H:%M:%S").to_string(),
+            // 旧库里的定长本地时间原样显示。
+            Err(_) => s.to_string(),
+        },
         _ => "从未".to_string(),
     }
 }

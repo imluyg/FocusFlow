@@ -802,7 +802,7 @@ fn the_scheduler_skeleton_matches_the_lua_baseline() {
 #[test]
 fn the_task_rows_map_fields_and_actions() {
     let mut t = task(7, "备份", true);
-    t.last_run = Some("2026-12-13 09:00".to_string());
+    t.last_run = Some("2026-12-13T09:00:00+08:00".to_string());
     let mut idle = task(8, "打印", false);
     idle.last_error = None;
     let view = sched_view(&snap_of(vec![t, idle]), &ui_default());
@@ -818,7 +818,10 @@ fn the_task_rows_map_fields_and_actions() {
         .expect("任务表不见了");
     assert_eq!(rows[0][0], "7");
     assert_eq!(rows[0][1], "备份");
-    assert_eq!(rows[0][3], "2026-12-13 09:00");
+    assert_eq!(
+        rows[0][3], "2026-12-13 09:00:00",
+        "带偏移的新记录在面板上仍显示本地日期时刻，不能露出 T / +08:00"
+    );
     assert_eq!(rows[0][4], "启用");
     assert_eq!(rows[1][3], "从未", "没跑过要写「从未」，不是空串");
     assert_eq!(rows[1][4], "禁用");
