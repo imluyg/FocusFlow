@@ -382,9 +382,10 @@ fn m_edit_cat_sel(p: &mut AccountingPanel, name: &str) {
         }
         CategoryType::Value(t) => {
             p.m_type_unknown = false;
-            if !t.is_empty() {
-                p.m_type = t;
-            }
+            // 空串是旧库合法值「没设类型」，表格里按「双向」显示。下拉也必须明确落到
+            // both：不能跳过赋值，把上一个编辑对象留在 m_type 里的支出/收入带进来
+            // —— 那样只改个名字保存，就会把这个旧分类的类型悄悄改掉。
+            p.m_type = if t.is_empty() { "both".to_string() } else { t };
         }
         CategoryType::Absent => p.m_type_unknown = false,
     }

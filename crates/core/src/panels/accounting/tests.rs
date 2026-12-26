@@ -1354,6 +1354,47 @@ fn an_unreadable_category_type_is_not_printed_as_both() {
     assert!(p.m_edit_open);
 }
 
+/// 旧库里 `type` 是空串仍是读全了的合法旧数据（表格把空类型显示为「双向」）。
+/// 编辑它时必须固定落到「双向」，不能沿用上一个编辑对象留在 `m_type` 里的支出/收入，
+/// 否则只改个名字点保存，就会把旧分类的类型悄悄改成上一个分类的那一种。
+#[test]
+fn editing_an_empty_legacy_type_does_not_inherit_the_previous_category_type() {
+    let (_lock, _tmp) = setup("acc_manage_empty_type_edit");
+    {
+        let conn = rusqlite::Connection::open(accounting::db_path()).expect("连上隔离记账库");
+        conn.execute(
+            "INSERT INTO categories(name, type) VALUES('旧空类型', '')",
+            [],
+        )
+        .expect("造一条旧库空类型分类");
+    }
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.action("m_edit_cat_sel食品饮料");
+    assert_eq!(p.m_type, "expense", "先让弹窗带上一个非空类型");
+    p.action("m_cancel_edit_cat");
+    p.action("m_edit_cat_sel旧空类型");
+    assert_eq!(
+        p.m_type, "both",
+        "旧库空类型显示为双向，编辑下拉也必须回到双向，不能残留上一个分类的支出"
+    );
+
+    p.set_field("m_name", "旧空类型改名");
+    p.action("m_save_edit_cat");
+    let conn = rusqlite::Connection::open(accounting::db_path()).expect("重开隔离记账库");
+    let saved: String = conn
+        .query_row(
+            "SELECT type FROM categories WHERE name='旧空类型改名'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("改名后的分类应存在");
+    assert_eq!(
+        saved, "both",
+        "只改名保存不能把旧库空类型写成上一个分类的支出"
+    );
+}
+
 #[test]
 fn closing_the_manage_section_returns_to_the_main_list() {
     let (_lock, _tmp) = setup("acc_manage_close");
