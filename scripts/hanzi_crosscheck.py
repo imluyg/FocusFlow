@@ -166,6 +166,7 @@ class Crosscheck:
         self.latest: Sample | None = None
         self.previous: Sample | None = None
         self.day: str | None = None
+        self.day_rollovers = 0
         self.pending: dict[str, Any] | None = None
         self.persistent = False
         self.episodes: list[dict[str, Any]] = []
@@ -194,6 +195,7 @@ class Crosscheck:
 
         if self.baseline is None or self.day != sample.day:
             if self.day is not None:
+                self.day_rollovers += 1
                 ev("day_rollover", old_day=self.day, new_day=sample.day)
             self.day = sample.day
             self.baseline = sample
@@ -403,6 +405,7 @@ class Crosscheck:
             "ended_at": ended_at,
             "duration_sec": round(duration_sec, 1),
             "stop_reason": stop_reason,
+            "day_rollovers": self.day_rollovers,
             "poll_ms": poll_ms,
             "settle_ms": settle_ms,
             "verdict": verdict,
@@ -467,7 +470,9 @@ def render_report(summary: dict[str, Any], out_dir: str) -> str:
         f"| 水杉非汉字（字母/数字/标点/其他） | {base.get('sh_non_cjk', '—')} | {fin.get('sh_non_cjk', '—')} | {delta.get('sh_non_cjk_delta', '—')} |",
         f"| 差值（FocusFlow − 水杉 cjk） | {summary.get('baseline_gap')} | {summary.get('final_gap')} | 漂移 {summary.get('final_gap_drift'):+d} |",
         "",
-        f"- 基线差值：{summary.get('baseline_gap')} 字。它发生在本次启动之前，本脚本不把它算作观测期间的漂移；若不为 0，仅凭本次会话无法判断这 {abs(summary.get('baseline_gap', 0))} 字历史差额归谁。",
+        f"- 基线差值：{summary.get('baseline_gap')} 字。它发生在本次启动或跨日重建基线之前，本脚本不把它算作观测期间的漂移；若不为 0，仅凭本次会话无法判断这 {abs(summary.get('baseline_gap', 0))} 字历史差额归谁。",
+        f"- 跨本地零点次数：{summary.get('day_rollovers', 0)}（跨日后自动以新一天的首个样本重建基线；上表的基线/结束属于最后一个本地日期，之前的数值保留在 events.jsonl）。",
+        f"- 检测到的长采样间隔（可能由睡眠/挂起/系统卡顿造成）：{len(summary.get('long_gaps') or [])} 次，共 {round(sum((g.get('seconds') or 0) for g in (summary.get('long_gaps') or [])), 1)} 秒；恢复后自动继续。",
         f"- 观测期间最大绝对漂移：{summary.get('peak_abs_gap_drift')} 字。",
         f"- 短暂差值次数：{summary.get('raw_gap_episodes')}；持续告警次数：{summary.get('persistent_alerts')}；结束未恢复：{summary.get('unresolved_episodes')}；累计减少告警：{summary.get('decreased_alerts')}。",
         "",
@@ -510,7 +515,7 @@ def cmd_once(args: argparse.Namespace) -> int:
 
 
 def _print_event(event: dict[str, Any]) -> None:
-    if event["event"] in {"baseline", "gap_pending", "gap_recovered", "alert", "day_rollover", "read_error", "start", "stop"}:
+    if event["event"] in {"baseline", "gap_pending", "gap_recovered", "alert", "day_rollover", "long_gap", "read_error", "start", "stop"}:
         print("[HANZI-CROSSCHECK] " + json.dumps(event, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 
@@ -536,7 +541,9 @@ def run_monitor(args: argparse.Namespace) -> int:
         _print_event(event)
 
     sink({"ts": started_at, "event": "start", "label": args.label, "poll_ms": poll_ms, "settle_ms": settle_ms, "duration_min": args.duration_min, "focusflow_db": str(ff_db), "shuishan_db": str(sh_db)})
-    deadline = started_mono + float(args.duration_min) * 60.0
+    deadline = None if float(args.duration_min) <= 0 else started_mono + float(args.duration_min) * 60.0
+    long_gaps: list[dict[str, Any]] = []
+    last_loop_mono = started_mono
     last_status = -1e9
     last_heartbeat = started_mono
     last_day = local_day()
@@ -546,13 +553,19 @@ def run_monitor(args: argparse.Namespace) -> int:
     while True:
         now_mono = time.monotonic()
         now_iso = iso_now()
+        gap_sec = now_mono - last_loop_mono
+        last_loop_mono = now_mono
+        if gap_sec > max(10.0, poll_sec * 5):
+            gap_event = {"ts": now_iso, "event": "long_gap", "seconds": round(gap_sec, 1), "note": "采样间隔显著变长（可能睡眠/挂起/卡顿）；恢复后继续，用恢复后的累计快照比较"}
+            long_gaps.append(gap_event)
+            sink(gap_event)
         day = local_day()
         if day != last_day:
             last_day = day
         if stop_file.exists():
             stop_reason = "stop_file"
             break
-        if now_mono >= deadline:
+        if deadline is not None and now_mono >= deadline:
             stop_reason = "duration"
             break
         try:
@@ -591,6 +604,7 @@ def run_monitor(args: argparse.Namespace) -> int:
     status["stop_reason"] = stop_reason
     write_json_atomic(out_dir / "status.json", status)
     summary = state.summary_payload(stop_reason, started_at, ended_at, ended_mono - started_mono, poll_ms, settle_ms)
+    summary["long_gaps"] = long_gaps
     write_json_atomic(out_dir / "summary.json", summary)
     (out_dir / "report.md").write_text(render_report(summary, str(out_dir)), encoding="utf-8")
     print(f"[HANZI-CROSSCHECK] 已结束：{stop_reason} verdict={summary['verdict']} changes={summary['changes']} baseline_gap={summary['baseline_gap']} final_gap={summary['final_gap']} drift={summary['final_gap_drift']:+d} report={out_dir / 'report.md'}", flush=True)
@@ -700,7 +714,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--label", default="汉字计数对照", help="本次监测标签")
     p.add_argument("--poll-ms", type=int, default=DEFAULT_POLL_MS, help="采样间隔毫秒（默认 1000，最小 100）")
     p.add_argument("--settle-ms", type=int, default=DEFAULT_SETTLE_MS, help="差值持续多久才告警（默认 5000）")
-    p.add_argument("--duration-min", type=float, default=DEFAULT_DURATION_MIN, help="最长监测分钟数（默认 480）")
+    p.add_argument("--duration-min", type=float, default=DEFAULT_DURATION_MIN, help="最长监测分钟数（默认 480；0=不限直到写入 stop.flag）")
     p.add_argument("--status-every-sec", type=float, default=DEFAULT_STATUS_EVERY_SEC, help="status.json 刷新秒数（默认 2）")
     p.add_argument("--heartbeat-sec", type=float, default=DEFAULT_HEARTBEAT_SEC, help="控制台心跳秒数（默认 30）")
     p.add_argument("--stop-file", default=None, help="停止标记路径（默认 <out-dir>/stop.flag）")
