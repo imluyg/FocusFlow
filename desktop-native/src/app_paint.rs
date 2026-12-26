@@ -812,7 +812,8 @@ pub(crate) struct P<'a> {
     pub(crate) rt: &'a ID2D1RenderTarget,
     pub(crate) br: &'a Brushes,
     pub(crate) fmt: &'a Formats,
-    /// 当前主题的原始颜色：图表柱/热力块要按强度现调 alpha，画笔里没有这一档。
+    /// 当前主题的原始颜色：图表柱/键盘热力板要按强度现调 alpha，日历热力图取 `heat` 的
+    /// 五档实色 —— 画笔里都没有这些现成的。
     pub(crate) pal: &'a Theme,
     /// 量文字宽度用（页签下划线跟着文字走，见 `measure_text`）。
     pub(crate) dw: &'a IDWriteFactory,
@@ -825,7 +826,8 @@ impl P<'_> {
         }
     }
 
-    /// 现调一支笔（图表柱、热力块要按强度改 alpha）。建失败就当这一块不画，不 panic。
+    /// 现调一支笔（图表柱、键盘热力板按强度改 alpha；日历热力图取五档实色）。
+    /// 建失败就当这一块不画，不 panic。
     ///
     /// 同一个颜色只建一次：热力板一帧要 96 支、小时图 24 支，而它们跨帧是同一批颜色 ——
     /// 缓存放在 `Brushes` 里（跟着渲染目标与主题一起生灭），这里只查表。

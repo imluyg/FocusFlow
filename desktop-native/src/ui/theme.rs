@@ -42,6 +42,10 @@ pub struct Theme {
     pub muted: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
     pub accent_soft: D2D1_COLOR_F,
+    /// 日历热力图的五档实色：下标 0 = 无记录，1..=4 越往后越「热」（浅色逐档更深、
+    /// 深色逐档更亮）。两档玻璃共用、全部不透明：以前拿主色叠 alpha，浅色卡上第一档
+    /// 与空格子只差 1.05:1，玻璃档还会被半透明卡片透得更淡。
+    pub heat: [D2D1_COLOR_F; 5],
     pub grid: D2D1_COLOR_F,
     pub white: D2D1_COLOR_F,
     /// 达标/周末用的绿色。
@@ -126,6 +130,13 @@ pub(crate) fn light_theme(glass: bool) -> Theme {
         muted: color(0x59, 0x60, 0x74),
         accent: color(0x4D, 0x8C, 0xF7),
         accent_soft: color(0xE8, 0xF0, 0xFE),
+        heat: [
+            color(0xE3, 0xEA, 0xF6),
+            color(0xB3, 0xCF, 0xFC),
+            color(0x86, 0xB1, 0xFA),
+            color(0x4D, 0x8C, 0xF7),
+            color(0x23, 0x58, 0xC9),
+        ],
         grid: color(0xE3, 0xEA, 0xF6),
         white: color(0xFF, 0xFF, 0xFF),
         success: color(0x10, 0xB9, 0x81),
@@ -174,6 +185,13 @@ pub(crate) fn dark_theme(glass: bool) -> Theme {
         muted: color(0x98, 0xA1, 0xB5),
         accent: color(0x5B, 0x9C, 0xF7),
         accent_soft: color_a(0x22, 0x30, 0x4A, 0.95),
+        heat: [
+            color(0x2E, 0x35, 0x48),
+            color(0x36, 0x4F, 0x88),
+            color(0x3F, 0x6F, 0xC9),
+            color(0x5B, 0x9C, 0xF7),
+            color(0x9F, 0xC4, 0xFF),
+        ],
         grid: color(0x2E, 0x35, 0x48),
         white: color(0xFF, 0xFF, 0xFF),
         success: color(0x34, 0xD3, 0x99),
@@ -207,7 +225,15 @@ pub fn theme_name() -> String {
     focusflow_core::config::instance().get("gui", "theme")
 }
 
-/// 同色换一个 alpha（图表柱/热力块按强度叠色要用）。
+/// 同色换一个 alpha（图表柱/键盘热力板按强度叠色要用；日历热力图改取 [`Theme::heat`] 实色）。
 pub(crate) fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { a, ..c }
+}
+
+impl Theme {
+    /// 日历热力图某一档的实色：0 = 无记录，1..=4 逐档更热；越界的未知档按最深档画，
+    /// 渲染器不该因为数据多了一档就消失一块。
+    pub(crate) fn heat_color(&self, level: u8) -> D2D1_COLOR_F {
+        self.heat[usize::from(level).min(self.heat.len() - 1)]
+    }
 }

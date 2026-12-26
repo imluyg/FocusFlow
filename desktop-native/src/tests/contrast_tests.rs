@@ -75,3 +75,67 @@ fn zebra_is_visible_and_hover_is_stronger() {
         }
     }
 }
+
+/// 日历热力图：五档都是不透明实色；空格子与第一档、相邻两档之间都要一眼分得开。
+///
+/// 以前是拿主色 #4D8CF7 按 alpha 0.22 / 0.42 / 0.68 / 1.0 叠在卡片上：浅色下 0 档
+/// #E3EAF6 与 1 档 #D7E5FD 的亮度只差 1.05:1，整张图看着一片淡；玻璃档还会被半透明
+/// 卡片透得更淡。现在改成主题里调好的五档实色，这条把「每档都看得清」量成数字。
+#[test]
+fn heat_levels_are_opaque_and_each_step_is_clearly_visible() {
+    for (name, t_solid, t_glass) in [
+        ("light", light_theme(false), light_theme(true)),
+        ("dark", dark_theme(false), dark_theme(true)),
+    ] {
+        let n = t_solid.heat.len();
+        assert_eq!(n, 5, "{name} 热力色应为 0..=4 五档");
+        for (tier, t) in [("solid", t_solid), ("glass", t_glass)] {
+            for level in 0..n {
+                let c = t.heat[level];
+                let base = t_solid.heat[level];
+                assert!(
+                    c.a >= 0.999,
+                    "{name}/{tier} 第 {level} 档不是不透明实色（alpha={}）",
+                    c.a
+                );
+                assert_eq!(
+                    (c.r, c.g, c.b, c.a),
+                    (base.r, base.g, base.b, base.a),
+                    "{name}/{tier} 第 {level} 档跟着玻璃档变了色（会被卡片底透淡）"
+                );
+            }
+            // 0 档 = 无记录，沿用网格底色；之后每一档都要与前一档拉开对比度。
+            assert_eq!(
+                (t.heat[0].r, t.heat[0].g, t.heat[0].b),
+                (t.grid.r, t.grid.g, t.grid.b),
+                "{name}/{tier} 无记录的格子应保持网格底色"
+            );
+            let dir = if name == "light" { -1.0 } else { 1.0 };
+            for level in 1..n {
+                let prev = lum(t.heat[level - 1]);
+                let cur = lum(t.heat[level]);
+                let step = ratio(t.heat[level - 1], t.heat[level]);
+                assert!(
+                    step >= 1.30,
+                    "{name}/{tier} 第 {}→{} 档对比度只有 {step:.2}:1，难分清",
+                    level - 1,
+                    level
+                );
+                assert!(
+                    (cur - prev) * dir > 0.0,
+                    "{name}/{tier} 第 {level} 档亮度方向不对：{prev:.3} → {cur:.3}"
+                );
+            }
+            // 越界的未知档按最深档画，不消失。
+            let deepest = t.heat[n - 1];
+            for level in [n as u8, 9, 255] {
+                let c = t.heat_color(level);
+                assert_eq!(
+                    (c.r, c.g, c.b, c.a),
+                    (deepest.r, deepest.g, deepest.b, deepest.a),
+                    "{name}/{tier} 未知档 {level} 没按最深档画"
+                );
+            }
+        }
+    }
+}

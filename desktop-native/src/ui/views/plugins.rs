@@ -3,9 +3,9 @@
 //! 两档：内置页清单（每页一行）与某一页的视图（`ui_model::View` 的渲染）。
 use crate::ui::theme::with_alpha;
 use crate::ui::widgets::{
-    chart_label_at, chart_label_index, chart_label_rect, heat_level_alpha, heatmap_cell_at,
-    heatmap_cell_rect, heatmap_geom, line_grid_y, line_point_x, line_point_y, line_tick_value,
-    plot_width, plugin_bar_plot, rect, stat_card_rects, thousands, PV_HEAT_PAD_X, PV_HEAT_SWATCH,
+    chart_label_at, chart_label_index, chart_label_rect, heatmap_cell_at, heatmap_cell_rect,
+    heatmap_geom, line_grid_y, line_point_x, line_point_y, line_tick_value, plot_width,
+    plugin_bar_plot, rect, stat_card_rects, thousands, PV_HEAT_PAD_X, PV_HEAT_SWATCH,
     PV_HEAT_SWATCH_GAP, PV_HEAT_WEEKDAY_W,
 };
 use crate::{
@@ -835,15 +835,14 @@ pub(crate) fn draw_heatmap(
             &p.br.muted,
         );
     }
-    // 格子：0 = 无记录，用网格底色；1..=4 用主色按档叠 alpha。未来日期是 None，留白不画。
+    // 格子：五档都直接取主题里调好的不透明实色（0 = 无记录的网格底色，1..=4 逐档更热）。
+    // 不再用主色叠 alpha：那样第一档和空格子几乎一个色，玻璃档还会被半透明卡片透得更淡。
+    // 未来日期是 None，留白不画。
     for (col, week) in grid.columns.iter().enumerate() {
         for (row, cell) in week.iter().enumerate() {
             let Some(cell) = cell else { continue };
             let cr = heatmap_cell_rect(&g, col, row);
-            if cell.level == 0 {
-                p.round(cr, R_MICRO, &p.br.grid, None);
-            } else if let Some(b) = p.brush(with_alpha(p.pal.accent, heat_level_alpha(cell.level)))
-            {
+            if let Some(b) = p.brush(p.pal.heat_color(cell.level)) {
                 p.round(cr, R_MICRO, &b, None);
             }
         }
@@ -875,9 +874,7 @@ pub(crate) fn draw_heatmap(
     lx += 20.0;
     for level in 0..=4u8 {
         let sw = rect(lx, legend_y, PV_HEAT_SWATCH, PV_HEAT_SWATCH);
-        if level == 0 {
-            p.round(sw, R_MICRO, &p.br.grid, None);
-        } else if let Some(b) = p.brush(with_alpha(p.pal.accent, heat_level_alpha(level))) {
+        if let Some(b) = p.brush(p.pal.heat_color(level)) {
             p.round(sw, R_MICRO, &b, None);
         }
         lx += PV_HEAT_SWATCH + PV_HEAT_SWATCH_GAP;

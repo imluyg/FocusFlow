@@ -280,15 +280,20 @@ fn heatmap_geometry_covers_every_week_and_the_gaps_between_cells_do_not_hit() {
 }
 
 #[test]
-fn heatmap_levels_are_ordered_and_zero_is_the_only_blank_level() {
-    assert_eq!(heat_level_alpha(0), 0.0, "0 档用网格底色，不叠主色");
-    let a: Vec<f32> = (1..=4).map(heat_level_alpha).collect();
-    assert!(a[0] > 0.0, "有记录的第一档必须看得出颜色");
+fn heatmap_colours_come_from_the_theme_as_opaque_levels_not_blended_accent() {
+    let flat: String = crate::src_scan_util::prod_src()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     assert!(
-        a.windows(2).all(|w| w[0] < w[1]),
-        "颜色必须一档比一档深: {a:?}"
+        !flat.contains("heat_level_alpha"),
+        "热力图叠 alpha 的旧档位必须退场，否则第一档又和空格子分不清"
     );
-    assert_eq!(heat_level_alpha(9), 1.0, "未知档按最深档画，不消失");
+    assert_eq!(
+        flat.matches("p.brush(p.pal.heat_color(").count(),
+        6,
+        "三张网格（日历热力图 / 活跃日历 / 活跃节奏）的日格与图例都只取主题实色"
+    );
 }
 
 #[test]

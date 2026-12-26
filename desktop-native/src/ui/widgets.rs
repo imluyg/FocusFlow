@@ -861,15 +861,3 @@ pub(crate) fn heatmap_cell_at(g: &HeatGeom, cols: usize, x: f32, y: f32) -> Opti
     }
     None
 }
-
-/// 强度档 → 主色叠在卡片上的 alpha：0 档不在这里（画空格子的底色），1..=4 越来越深。
-/// 越界值按最深一档画：渲染器不该因为数据多了一档就消失一块。
-pub(crate) fn heat_level_alpha(level: u8) -> f32 {
-    match level {
-        0 => 0.0,
-        1 => 0.22,
-        2 => 0.42,
-        3 => 0.68,
-        _ => 1.0,
-    }
-}

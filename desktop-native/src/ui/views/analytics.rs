@@ -369,15 +369,13 @@ pub(crate) fn draw_rhythm(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Opti
         .unwrap_or(0)
         .max(1);
 
-    // 与日历共用同一张四档 alpha 表：同一份「深一格代表什么」不许在两张图上说两遍。
-    const LEVEL_ALPHA: [f32; 5] = [0.0, 0.28, 0.50, 0.72, 1.0];
+    // 与活跃日历、日历热力图共用主题里那张五档实色表：同一份「深一格代表什么」
+    // 不在三张图上各说一遍；实色也不会被半透明卡片透淡（叠 alpha 的第一档太浅）。
     for idx in 0..168usize {
         let cell = rhythm_cell(&g, idx);
         let count = snap.rhythm[idx / 24][idx % 24];
-        let lvl = calendar_level(count, max) as usize;
-        if lvl == 0 {
-            p.round(cell, R_MICRO, &p.br.grid, None);
-        } else if let Some(b) = p.brush(with_alpha(p.pal.accent, LEVEL_ALPHA[lvl])) {
+        let lvl = calendar_level(count, max);
+        if let Some(b) = p.brush(p.pal.heat_color(lvl)) {
             p.round(cell, R_MICRO, &b, None);
         }
     }
@@ -444,9 +442,9 @@ pub(crate) fn draw_rhythm(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Opti
     let lx = r.right - 16.0 - legend_w;
     if fy + 14.0 <= r.bottom - 4.0 {
         p.text("少", rect(lx, fy, 14.0, 14.0), &p.fmt.caption, &p.br.muted);
-        for (lvl, alpha) in LEVEL_ALPHA.iter().enumerate().skip(1) {
+        for lvl in 1..=4u8 {
             let sw = rect(lx + 16.0 + (lvl - 1) as f32 * 14.0, fy + 2.0, 10.0, 10.0);
-            if let Some(b) = p.brush(with_alpha(p.pal.accent, *alpha)) {
+            if let Some(b) = p.brush(p.pal.heat_color(lvl)) {
                 p.round(sw, R_MICRO, &b, None);
             }
         }
@@ -884,15 +882,12 @@ pub(crate) fn draw_calendar(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Op
         .unwrap_or(0)
         .max(1);
 
-    // 0 档画网格底色（「这天没记录」），1..4 档按强度叠主色。四档的 alpha 与图例那一排
-    // 共用下面这张表 —— 图例里深一格、格子里浅一格就是两把尺子。
-    const LEVEL_ALPHA: [f32; 5] = [0.0, 0.28, 0.50, 0.72, 1.0];
+    // 0 档是网格底色（「这天没记录」），1..4 档取主题里调好的五档实色。格子与图例
+    // 读同一张表（`Theme::heat`），图例里深一格、格子里浅一格就是两把尺子。
     for (i, (_, count)) in snap.calendar.iter().enumerate() {
         let cell = calendar_cell(&g, i);
-        let lvl = calendar_level(*count, max) as usize;
-        if lvl == 0 {
-            p.round(cell, R_MICRO, &p.br.grid, None);
-        } else if let Some(b) = p.brush(with_alpha(p.pal.accent, LEVEL_ALPHA[lvl])) {
+        let lvl = calendar_level(*count, max);
+        if let Some(b) = p.brush(p.pal.heat_color(lvl)) {
             p.round(cell, R_MICRO, &b, None);
         }
     }
@@ -967,14 +962,14 @@ pub(crate) fn draw_calendar(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Op
             &p.fmt.caption,
             &p.br.muted,
         );
-        for (lvl, alpha) in LEVEL_ALPHA.iter().enumerate().skip(1) {
+        for lvl in 1..=4u8 {
             let sw = rect(
                 g.plot.left + (lvl - 1) as f32 * 14.0,
                 legend_y + 1.0,
                 10.0,
                 10.0,
             );
-            if let Some(b) = p.brush(with_alpha(p.pal.accent, *alpha)) {
+            if let Some(b) = p.brush(p.pal.heat_color(lvl)) {
                 p.round(sw, R_MICRO, &b, None);
             }
         }

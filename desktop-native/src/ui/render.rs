@@ -320,7 +320,8 @@ pub(crate) struct Brushes {
     pub(crate) zebra: ID2D1SolidColorBrush,
     pub(crate) row_hover: ID2D1SolidColorBrush,
     pub(crate) hover: ID2D1SolidColorBrush,
-    /// 现调笔（图表柱 / 热力块按强度叠 alpha）的缓存，键是颜色四个分量的位模式。
+    /// 现调笔（图表柱 / 键盘热力板按强度叠 alpha，日历热力图取实色档位）的缓存，
+    /// 键是颜色四个分量的位模式。
     ///
     /// 画刷是绑在渲染目标上的设备资源，所以这份缓存跟着 `Brushes` 一起生灭 ——
     /// 目标重建、主题换了它自然就没了，不会拿旧设备的刷子去画新目标。
