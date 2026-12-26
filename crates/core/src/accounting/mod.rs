@@ -692,17 +692,35 @@ pub fn update_category(old_name: &str, new_name: &str, ctype: Option<&str>) -> (
     if let Some(why) = reserved_category_name_error(new_name) {
         return (false, why.to_string());
     }
-    // 重名检查
-    let dup: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM categories WHERE name=?1 AND name!=?2",
-            rusqlite::params![new_name, old_name],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
-        > 0;
-    if dup {
+    // 重名检查。两边都要查：删分类时选「保留旧分类名」会在 categories 里删掉它、
+    // 却把名字留在 expenses 里。只查声明表的话，把另一个分类改成这个名字会返回
+    // 「更新成功」，并把两组账并成一个，分类盈亏与筛选从此再也拆不开。
+    let dup: i64 = match conn.query_row(
+        "SELECT COUNT(*) FROM categories WHERE name=?1 AND name!=?2",
+        rusqlite::params![new_name, old_name],
+        |r| r.get(0),
+    ) {
+        Ok(n) => n,
+        Err(e) => return (false, format!("查分类重名失败: {e}")),
+    };
+    if dup > 0 {
         return (false, format!("分类 [{new_name}] 已存在"));
+    }
+    let kept_in_records: i64 = match conn.query_row(
+        "SELECT COUNT(*) FROM expenses WHERE category=?1 AND category<>?2",
+        rusqlite::params![new_name, old_name],
+        |r| r.get(0),
+    ) {
+        Ok(n) => n,
+        Err(e) => return (false, format!("查记录里的分类重名失败: {e}")),
+    };
+    if kept_in_records > 0 {
+        return (
+            false,
+            format!(
+                "分类 [{new_name}] 已存在（记录里仍在使用这个分类名）；要合并请逐条改记录的分类"
+            ),
+        );
     }
     // 类型传了就校验（同 `add_category`）：原先打错的值会照样落库，而它的症状只是
     // 界面上那个分类永远显示「双向」。

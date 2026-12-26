@@ -516,6 +516,72 @@ fn adding_a_record_only_subcategory_that_already_exists_is_rejected() {
     );
 }
 
+/// 分类改名也要看见「声明表已删、记录里还留着」的分类名。
+///
+/// 复现：删「食品饮料」时选保留旧分类名，记录仍在而 categories 里已没有它；再把
+/// 「日用百货」改名成「食品饮料」。旧实现查重只查 categories，会把两组记录静默并到
+/// 同一个名字下，分类盈亏与筛选从此分不开。
+#[test]
+fn renaming_category_onto_a_name_kept_only_by_records_is_rejected() {
+    let _g = guard();
+    let _dir = setup();
+    let old_id = add("2026-08-01", "支出", "午饭", 12.5, "食品饮料", "午餐");
+    assert!(old_id > 0, "夹具：先记一笔食品饮料");
+    assert!(
+        accounting::delete_category("食品饮料").0,
+        "夹具：删掉分类行但让记录保留旧分类名"
+    );
+    assert!(
+        !accounting::get_all_categories()
+            .0
+            .iter()
+            .any(|c| c.name == "食品饮料"),
+        "夹具前提：食品饮料已不在声明表里"
+    );
+    let other_id = add("2026-08-02", "支出", "纸巾", 8.0, "日用百货", "纸品");
+    assert!(other_id > 0, "夹具：另一个仍在声明表里的分类也有一笔");
+
+    let (ok, why) = accounting::update_category("日用百货", "食品饮料", None);
+    assert!(!ok, "目标名仍被记录使用，改名必须被拒，否则两组账会被合并");
+    assert!(
+        why.contains("食品饮料") && why.contains("已存在"),
+        "拒绝原因要点名撞上的分类，实际: {why}"
+    );
+
+    let names: Vec<String> = accounting::get_all_categories()
+        .0
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "日用百货") && !names.iter().any(|n| n == "食品饮料"),
+        "被拒后声明表应保持原样: {names:?}"
+    );
+    assert_eq!(
+        accounting::get_expense_by_id(old_id)
+            .unwrap()
+            .category
+            .as_deref(),
+        Some("食品饮料"),
+        "原食品饮料记录不能因改名被并走"
+    );
+    assert_eq!(
+        accounting::get_expense_by_id(other_id)
+            .unwrap()
+            .category
+            .as_deref(),
+        Some("日用百货"),
+        "日用百货的记录在拒绝后应保持原分类"
+    );
+    let q = accounting::PageQuery {
+        category: Some("食品饮料".to_string()),
+        ..Default::default()
+    };
+    let (expense, income, count, gap) = accounting::filter_totals(&q);
+    assert!(gap.is_empty(), "夹具/修复后筛选应读得出来: {gap}");
+    assert_eq!((expense, income, count), (12.5, 0.0, 1));
+}
+
 #[test]
 fn profit_and_days_ago() {
     let _g = guard(); // 全程持有：app_dir 是进程级全局
