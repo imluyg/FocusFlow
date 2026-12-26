@@ -277,6 +277,13 @@ const DEPRECATED_CONFIG: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// 这一键是否在明确的废弃清单里。
+fn is_deprecated(section: &str, key: &str) -> bool {
+    DEPRECATED_CONFIG
+        .iter()
+        .any(|(s, ks)| *s == section && ks.contains(&key))
+}
+
 /// 解析 INI：兼容 Python configparser 的 `#`/`;` 注释与 `key = value` 语法。
 ///
 /// 对 crate 内开放：`paths::data_home` 要在配置单例就绪之前从 config.ini 里抠出
@@ -626,6 +633,13 @@ pub struct FocusFlowConfig {
     /// 不在 ⇒ 文件在运行期被外部改过（记事本/`notepad config.ini`/同步盘），
     /// 那种改动必须被采纳，绝不能被下一次 save 悄悄盖掉。
     pending_writes: Mutex<HashSet<(String, String)>>,
+    /// 上一次确认在盘上的键（成功 load/save 后的那一份，不含废弃键）。
+    ///
+    /// 外部编辑器删掉一行时，仅看"盘上现在有什么"无法区分两种缺键：
+    /// 一种是用户刚删掉的（要采纳：内置键恢复默认、运行期键移除），另一种是程序新版本
+    /// 新增、盘上从来还没有的默认键（要照常补写）。把上一次落盘的键集合记下来，
+    /// 只有曾确认存在、现在消失、且本进程没有待写的键，才按外部删除处理。
+    known_disk_keys: Mutex<HashSet<(String, String)>>,
     /// 最近一次落盘失败的原因；`None` = 上一次落盘成功。
     ///
     /// 为什么要记在实例上：`set_config` 那条命令**永远返回 Ok** —— 真正写盘的是 300ms
@@ -707,6 +721,7 @@ impl FocusFlowConfig {
                 true
             }
         };
+        let mut known_disk_keys: HashSet<(String, String)> = HashSet::new();
         let mut read_ok = false;
         let mut corrupt_note: Option<String> = None;
         if file_exists {
@@ -714,6 +729,11 @@ impl FocusFlowConfig {
                 Ok(text) => {
                     read_ok = true;
                     for (section, keys) in parse_ini(&text) {
+                        for key in keys.keys() {
+                            if !is_deprecated(&section, key) {
+                                known_disk_keys.insert((section.clone(), key.clone()));
+                            }
+                        }
                         values.entry(section).or_default().extend(keys);
                     }
                 }
@@ -810,6 +830,7 @@ impl FocusFlowConfig {
             values: Mutex::new(values),
             path,
             pending_writes: Mutex::new(HashSet::new()),
+            known_disk_keys: Mutex::new(known_disk_keys),
             last_save_error: Mutex::new(None),
             corrupt_note: Mutex::new(corrupt_note),
         };
@@ -973,6 +994,7 @@ impl FocusFlowConfig {
         // 写失败时 `?` 先返回，摘除整步不执行，待写的值继续保住。
         atomic_write(&self.path, &out)?;
         self.settle_pending_after_write(&snapshot);
+        self.remember_written_keys(&snapshot);
         Ok(())
     }
 
@@ -988,6 +1010,22 @@ impl FocusFlowConfig {
             let written = written.get(section).and_then(|m| m.get(key));
             current != written
         });
+    }
+
+    /// 落盘成功后记下这一份真正写出去的键集合，供下一次外部编辑做删除判据。
+    fn remember_written_keys(&self, written: &HashMap<String, HashMap<String, String>>) {
+        let mut known = self
+            .known_disk_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        known.clear();
+        for (section, keys) in written {
+            for key in keys.keys() {
+                if !is_deprecated(section, key) {
+                    known.insert((section.clone(), key.clone()));
+                }
+            }
+        }
     }
 
     /// 把文件里「不是本进程改的、却与内存不同」的值采纳进内存与快照，返回项名清单。
@@ -1007,7 +1045,8 @@ impl FocusFlowConfig {
     ///
     /// 只认"本进程没写过"的键：UI 改键走 `set()`，它进 `pending_writes` 直到成功落盘，
     /// 那期间文件上的旧值必须让位给内存里的新值（否则就是上一场修掉的"设置静默丢失"）。
-    /// 废弃键不采纳（`load()` 刻意清掉它们，采纳等于复活），未知键照旧原样保留。
+    /// 废弃键不采纳（`load()` 刻意清掉它们，采纳等于复活）。
+    /// 外部删掉一个曾落盘的键也按外部改动采纳：内置键恢复默认值，运行期自定义键移除。
     fn adopt_external_edits(
         &self,
         snapshot: &mut HashMap<String, HashMap<String, String>>,
@@ -1019,13 +1058,17 @@ impl FocusFlowConfig {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut changes: Vec<((String, String), String)> = Vec::new();
+        let known = self
+            .known_disk_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let defaults = default_config();
+        // Some(value) = 外部写入/改值；None = 外部删掉的运行期自定义键。
+        let mut changes: Vec<((String, String), Option<String>)> = Vec::new();
         for (section, keys) in &disk {
             for (key, value) in keys {
-                if DEPRECATED_CONFIG
-                    .iter()
-                    .any(|(s, ks)| *s == section.as_str() && ks.contains(&key.as_str()))
-                {
+                if is_deprecated(section, key) {
                     continue;
                 }
                 if pending.contains(&(section.clone(), key.clone())) {
@@ -1038,11 +1081,36 @@ impl FocusFlowConfig {
                 if same {
                     continue;
                 }
-                snapshot
-                    .entry(section.clone())
-                    .or_default()
-                    .insert(key.clone(), value.clone());
-                changes.push(((section.clone(), key.clone()), value.clone()));
+                changes.push(((section.clone(), key.clone()), Some(value.clone())));
+            }
+        }
+        // 上一次确认在盘上、这一次盘上没有了、本进程也没在等写它的键 = 用户删了它。
+        // 不能把"新版本新增、盘上从未有过"的默认键也算进来，所以必须拿 known 当基线。
+        let mut vanished: Vec<(String, String)> = known
+            .into_iter()
+            .filter(|(section, key)| {
+                !is_deprecated(section, key)
+                    && !pending.contains(&(section.clone(), key.clone()))
+                    && !disk.get(section).is_some_and(|keys| keys.contains_key(key))
+            })
+            .collect();
+        vanished.sort();
+        for (section, key) in vanished {
+            let Some(current) = snapshot
+                .get(&section)
+                .and_then(|keys| keys.get(&key))
+                .cloned()
+            else {
+                continue;
+            };
+            if let Some(default) = defaults.get(&section).and_then(|keys| keys.get(&key)) {
+                // 默认值本来就还在原值上时不用改值，但它仍留在 snapshot 里，
+                // 序列化时会按"缺失的内置键"补回默认行。
+                if &current != default {
+                    changes.push(((section, key), Some(default.clone())));
+                }
+            } else {
+                changes.push(((section, key), None));
             }
         }
         // 内存也要跟上：热路径读的是 `values`，只改快照会让"每次判定现读"的那批键
@@ -1059,7 +1127,7 @@ impl FocusFlowConfig {
     fn apply_adopted_changes(
         &self,
         snapshot: &mut HashMap<String, HashMap<String, String>>,
-        mut changes: Vec<((String, String), String)>,
+        mut changes: Vec<((String, String), Option<String>)>,
     ) -> Vec<String> {
         let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
         let pending_now = self
@@ -1074,14 +1142,39 @@ impl FocusFlowConfig {
                         .entry(section.clone())
                         .or_default()
                         .insert(key.clone(), current.clone());
+                } else if let Some(keys) = snapshot.get_mut(section) {
+                    keys.remove(key);
                 }
                 return false;
             }
-            values
-                .entry(section.clone())
-                .or_default()
-                .insert(key.clone(), value.clone());
-            true
+            match value {
+                Some(value) => {
+                    values
+                        .entry(section.clone())
+                        .or_default()
+                        .insert(key.clone(), value.clone());
+                    snapshot
+                        .entry(section.clone())
+                        .or_default()
+                        .insert(key.clone(), value.clone());
+                    true
+                }
+                None => {
+                    if let Some(keys) = values.get_mut(section) {
+                        keys.remove(key);
+                    }
+                    if values.get(section).is_some_and(|keys| keys.is_empty()) {
+                        values.remove(section);
+                    }
+                    if let Some(keys) = snapshot.get_mut(section) {
+                        keys.remove(key);
+                    }
+                    if snapshot.get(section).is_some_and(|keys| keys.is_empty()) {
+                        snapshot.remove(section);
+                    }
+                    true
+                }
+            }
         });
         let mut adopted: Vec<String> = changes
             .iter()
@@ -1102,6 +1195,7 @@ impl FocusFlowConfig {
             values: Mutex::new(default_config()),
             path,
             pending_writes: Mutex::new(HashSet::new()),
+            known_disk_keys: Mutex::new(HashSet::new()),
             last_save_error: Mutex::new(None),
             // 这条兜底没有读过那份文件，所以它不能声称"原文件保留在哪里"。
             corrupt_note: Mutex::new(None),

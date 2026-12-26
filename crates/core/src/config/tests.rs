@@ -272,6 +272,96 @@ fn an_external_edit_survives_the_next_save() {
     );
 }
 
+/// 运行中从 config.ini 删掉一行也是一次外部修改：内置键回默认值，运行期自定义键消失。
+///
+/// 旧实现只遍历盘上仍存在的键，被删的键从内存快照里原样追加回去 —— 用户既不能靠删行
+/// 恢复默认，也无法撤销自己手加的自定义项。
+#[test]
+fn an_external_delete_restores_defaults_and_drops_deleted_custom_keys() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let app = crate::paths::test_app_dir("cfg_ext_delete");
+    let path = app.path().join("config.ini");
+    std::fs::write(
+        &path,
+        "[gui]\ntheme = dark\n[floating]\npos_x = 12\nwidth = 90\n[scheduler]\nallow_extra = foo.exe\n",
+    )
+    .unwrap();
+    let cfg = FocusFlowConfig::load(&path).unwrap();
+    assert_eq!(cfg.get("gui", "theme"), "dark");
+    assert_eq!(cfg.get("floating", "pos_x"), "12");
+    assert_eq!(cfg.get("scheduler", "allow_extra"), "foo.exe");
+
+    // 外部编辑器删掉 theme、pos_x、allow_extra；width 仍留在盘上，必须原样保留。
+    std::fs::write(
+        &path,
+        "[database]\nflush_interval = 15\n[floating]\nwidth = 90\n",
+    )
+    .unwrap();
+    cfg.save().unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        cfg.get("gui", "theme"),
+        "light",
+        "删掉改过的主题行应恢复内置默认值"
+    );
+    assert!(
+        text.contains("theme = light"),
+        "文件里应落回默认主题: {text}"
+    );
+    assert!(!text.contains("theme = dark"), "旧值不许被追加回来: {text}");
+    assert!(!text.contains("pos_x"), "删掉的运行期键不许写回: {text}");
+    assert!(!cfg.has_key("floating", "pos_x"), "内存里也要删掉 pos_x");
+    assert_eq!(cfg.get("floating", "width"), "90");
+    assert!(
+        text.contains("width = 90"),
+        "盘上仍有的自定义键要保留: {text}"
+    );
+    assert!(
+        !cfg.has_key("scheduler", "allow_extra"),
+        "内存里也要撤销 allow_extra"
+    );
+    assert!(
+        !text.contains("allow_extra"),
+        "删掉的自定义键不许写回: {text}"
+    );
+    assert_eq!(cfg.get("database", "flush_interval"), "15");
+}
+
+/// 外部删除同一项时，本进程还没落盘的设置必须继续赢，不能被"恢复默认"盖掉。
+#[test]
+fn an_external_delete_cannot_overwrite_a_pending_write_while_other_deletions_apply() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let app = crate::paths::test_app_dir("cfg_ext_delete_pending");
+    let path = app.path().join("config.ini");
+    std::fs::write(
+        &path,
+        "[gui]\ntheme = dark\n[scheduler]\nallow_extra = foo.exe\n",
+    )
+    .unwrap();
+    let cfg = FocusFlowConfig::load(&path).unwrap();
+    cfg.set_local("gui", "theme", "solarized");
+
+    // 外部把两行都删了（只剩 database 一节）。待写的 theme 仍应落成 solarized；
+    // 没有待写的 allow_extra 则按删除采纳。
+    std::fs::write(&path, "[database]\nflush_interval = 17\n").unwrap();
+    cfg.save().unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(cfg.get("gui", "theme"), "solarized");
+    assert!(text.contains("theme = solarized"), "待写的值必须赢: {text}");
+    assert!(
+        !text.contains("theme = light"),
+        "不能用默认值盖掉待写值: {text}"
+    );
+    assert!(
+        !text.contains("allow_extra"),
+        "没有待写的自定义键应随删除消失: {text}"
+    );
+    assert!(!cfg.has_key("scheduler", "allow_extra"));
+    assert_eq!(cfg.get("database", "flush_interval"), "17");
+}
+
 /// 反面对照（这一半才是这条修改真正的风险）：UI 刚改、还没落盘的键必须继续赢。
 ///
 /// 上一场修过"两个并发 save 让设置静默丢失"，如果这里让文件上的旧值赢，
@@ -543,7 +633,7 @@ fn an_adoption_cannot_overwrite_a_value_set_after_its_first_look() {
         &mut snapshot,
         vec![(
             ("gui".to_string(), "theme".to_string()),
-            "solarized".to_string(),
+            Some("solarized".to_string()),
         )],
     );
     assert_eq!(
@@ -563,6 +653,58 @@ fn an_adoption_cannot_overwrite_a_value_set_after_its_first_look() {
         adopted.is_empty(),
         "这一项没有采纳，日志里不许列它: {adopted:?}"
     );
+}
+
+/// 采纳“外部删除”时也要在落地前重看待写集合：待写的键不能被删掉，其余删除照常生效。
+#[test]
+fn an_adoption_delete_cannot_remove_a_pending_write() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let app = crate::paths::test_app_dir("cfg_adopt_delete_pending");
+    let path = app.path().join("config.ini");
+    std::fs::write(
+        &path,
+        "[gui]\ntheme = dark\n[scheduler]\nallow_extra = foo.exe\n",
+    )
+    .unwrap();
+    let cfg = FocusFlowConfig::load(&path).unwrap();
+    cfg.set_local("gui", "theme", "solarized");
+    let mut snapshot: HashMap<String, HashMap<String, String>> = HashMap::new();
+    snapshot.insert(
+        "gui".to_string(),
+        HashMap::from([("theme".to_string(), "solarized".to_string())]),
+    );
+    snapshot.insert(
+        "scheduler".to_string(),
+        HashMap::from([("allow_extra".to_string(), "foo.exe".to_string())]),
+    );
+
+    let adopted = cfg.apply_adopted_changes(
+        &mut snapshot,
+        vec![
+            (("gui".to_string(), "theme".to_string()), None),
+            (("scheduler".to_string(), "allow_extra".to_string()), None),
+        ],
+    );
+
+    assert_eq!(
+        cfg.get("gui", "theme"),
+        "solarized",
+        "待写的值不能被外部删除动作抹掉"
+    );
+    assert_eq!(
+        snapshot
+            .get("gui")
+            .and_then(|m| m.get("theme"))
+            .map(String::as_str),
+        Some("solarized"),
+        "这次要写出的快照也必须是待写值"
+    );
+    assert!(!cfg.has_key("scheduler", "allow_extra"));
+    assert!(
+        snapshot.get("scheduler").is_none_or(|m| m.is_empty()),
+        "没有待写的自定义键应真正从写盘快照里删掉: {snapshot:?}"
+    );
+    assert_eq!(adopted, vec!["scheduler.allow_extra".to_string()]);
 }
 
 /// 竞态本身没法在用例里确定性复现（要 `set()` 正好落进 save 快照与写盘之间），
