@@ -577,6 +577,23 @@ pub(crate) fn reset_stale_filters(p: &mut AccountingPanel) {
         p.prefs.last_cat.clear();
         p.prefs.last_sub.clear();
     }
+    // 分类本身还在，不代表它下面的那个子分类还在：刚在分类管理里把「午餐」改名或删掉，
+    // 草稿与上次记住的那一套仍拿着旧名。下一笔新账会把它原样写回 expenses，于是已删/
+    // 已改名的子分类又以「记录里独有」的身份回到清单里。与 ensure_defaults 同一把尺子：
+    // 分类为空或旧名已不在该分类的合并清单里，就清掉这个子分类。
+    let sub_exists = |cat: &str, sub: &str| {
+        sub.is_empty()
+            || (!cat.is_empty()
+                && sub_of
+                    .get(cat)
+                    .is_some_and(|list| list.iter().any(|s| s == sub)))
+    };
+    if !sub_exists(&p.draft.category, &p.draft.subcategory) {
+        p.draft.subcategory.clear();
+    }
+    if !sub_exists(&p.prefs.last_cat, &p.prefs.last_sub) {
+        p.prefs.last_sub.clear();
+    }
 }
 
 /// 把「上次那一套」写回偏好文件（Lua 的 `save_defaults`）。

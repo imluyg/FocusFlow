@@ -1207,6 +1207,84 @@ fn subcategories_can_be_added_renamed_and_deleted() {
     assert!(!accounting::get_subcategories("食品饮料").contains(&"夜宵2".to_string()));
 }
 
+/// 子分类改名后，主表单草稿与「上次用的子分类」不能还留着旧名。
+///
+/// 复现：用「食品饮料 / 午餐」记一笔，再去分类管理把「午餐」改名「午餐2」。旧实现只清
+/// 失效的分类名、不清子分类名，下一笔新账会把已不存在的「午餐」重新写进库，变成一条
+/// 只存在于记录里的幽灵子分类。
+#[test]
+fn renaming_a_subcategory_clears_it_from_draft_and_last_used() {
+    let (_lock, _tmp) = setup("acc_sub_stale_rename");
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.set_field("d_category", "食品饮料");
+    p.set_field("d_subcategory", "午餐");
+    p.set_field("d_item", "午饭");
+    p.set_field("d_amount", "12.5");
+    p.action("add_record");
+    assert_eq!(p.prefs.last_sub, "午餐", "夹具：上一笔记住了子分类");
+
+    p.action("open_manage");
+    p.set_field("m_cat", "食品饮料");
+    p.action("m_edit_sub_sel午餐");
+    p.set_field("m_sub_name", "午餐2");
+    p.action("m_save_edit_sub");
+    assert_eq!(p.result_text, "子分类已更新为 [午餐2]");
+    assert_eq!(p.draft.subcategory, "", "改名后草稿不能还拿着旧子分类");
+    assert_eq!(p.prefs.last_sub, "", "改名后记住的上次子分类也要清掉");
+
+    p.set_field("d_item", "晚饭");
+    p.set_field("d_amount", "20");
+    p.action("add_record");
+    let rows = accounting::get_all_expenses(10);
+    let dinner = rows
+        .iter()
+        .find(|r| r.item_name == "晚饭")
+        .expect("新账应写进去");
+    assert_eq!(dinner.subcategory, None, "新账不能把旧子分类名写活");
+    let subs = accounting::get_subcategories("食品饮料");
+    assert!(
+        !subs.contains(&"午餐".to_string()),
+        "已改名的旧子分类不能再出现在清单里: {subs:?}"
+    );
+}
+
+/// 删除子分类后同样要清掉草稿与「上次用的子分类」，否则下一笔会把它复活。
+#[test]
+fn deleting_a_subcategory_clears_it_from_draft_and_last_used() {
+    let (_lock, _tmp) = setup("acc_sub_stale_delete");
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.set_field("d_category", "食品饮料");
+    p.set_field("d_subcategory", "午餐");
+    p.set_field("d_item", "午饭");
+    p.set_field("d_amount", "12.5");
+    p.action("add_record");
+    assert_eq!(p.prefs.last_sub, "午餐", "夹具：上一笔记住了子分类");
+
+    p.action("open_manage");
+    p.set_field("m_cat", "食品饮料");
+    p.action("m_del_sub_sel午餐");
+    assert_eq!(p.result_text, "子分类 [午餐] 已删除");
+    assert_eq!(p.draft.subcategory, "", "删除后草稿不能还拿着旧子分类");
+    assert_eq!(p.prefs.last_sub, "", "删除后记住的上次子分类也要清掉");
+
+    p.set_field("d_item", "晚饭");
+    p.set_field("d_amount", "20");
+    p.action("add_record");
+    let rows = accounting::get_all_expenses(10);
+    let dinner = rows
+        .iter()
+        .find(|r| r.item_name == "晚饭")
+        .expect("新账应写进去");
+    assert_eq!(dinner.subcategory, None, "新账不能把删掉的子分类写活");
+    let subs = accounting::get_subcategories("食品饮料");
+    assert!(
+        !subs.contains(&"午餐".to_string()),
+        "已删掉的子分类不能因新账回到清单里: {subs:?}"
+    );
+}
+
 #[test]
 fn deleting_a_subcategory_without_a_category_says_pick_one() {
     let (_lock, _tmp) = setup("acc_manage_sub_no_cat");
