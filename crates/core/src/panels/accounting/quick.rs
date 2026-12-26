@@ -278,30 +278,7 @@ fn q_save(p: &mut AccountingPanel) {
             if !store.is_empty() {
                 p.list_msg = format!("{} · 渠道沿用：{store}", p.list_msg);
             }
-            // 与表单保存（`save_last`）同一套「上次」口径：类型无条件更新，
-            // 分类只在这次真填了才换；内存里的偏好与当前草稿一起改，
-            // 否则重开面板/下一次新增会把旧类型配上新分类（如 支出 + 工资收入）。
-            let type_changed = p.prefs.last_type != rec.rtype;
-            p.prefs.last_type = rec.rtype.clone();
-            p.draft.rtype = rec.rtype.clone();
-            if !rec.category.is_empty() {
-                p.prefs.last_cat = rec.category.clone();
-                p.prefs.last_sub = rec.subcategory.clone();
-                p.draft.category = rec.category.clone();
-                p.draft.subcategory = rec.subcategory.clone();
-            } else if type_changed {
-                // 切换收支类型又没写分类：旧分类属于上一个类型（如 工资收入 是收入分类），
-                // 不能把「支出 + 工资收入」这组错配预填到下一次新增/重开面板。
-                p.prefs.last_cat.clear();
-                p.prefs.last_sub.clear();
-                p.draft.category.clear();
-                p.draft.subcategory.clear();
-            }
-            if type_changed || !rec.category.is_empty() {
-                if let Err(e) = p.prefs.save() {
-                    tracing::warn!("记账：上次分类/类型没存下来（不影响记账）：{e}");
-                }
-            }
+            remember_type_and_category(p, &rec.rtype, &rec.category, &rec.subcategory);
             p.q_input.clear();
             // 补记的（日期早于今天）不跳回第 1 页：它本来就排在后面的页里。
             if rec.date.as_str() >= today().as_str() {
@@ -328,6 +305,38 @@ fn save_templates(p: &mut AccountingPanel) -> bool {
             p.tpl_msg = format!("模板没存下来：{e}");
             tracing::warn!("记账：模板没存下来：{e}");
             false
+        }
+    }
+}
+
+/// 一笔账成功落库后，更新“上次类型/分类”与当前草稿，并落盘。
+///
+/// 快速记账与一键模板都走这里（表单/编辑保存走 `mod::save_last` 的同口径规则）。
+/// 类型无条件更新；分类只在这次真填了才换，否则类型切换时要把上一个类型的旧分类清掉
+/// —— 不然下一次新增/重开面板会预填“支出 + 工资收入”这种错配。
+fn remember_type_and_category(
+    p: &mut AccountingPanel,
+    rtype: &str,
+    category: &str,
+    subcategory: &str,
+) {
+    let type_changed = p.prefs.last_type != rtype;
+    p.prefs.last_type = rtype.to_string();
+    p.draft.rtype = rtype.to_string();
+    if !category.is_empty() {
+        p.prefs.last_cat = category.to_string();
+        p.prefs.last_sub = subcategory.to_string();
+        p.draft.category = category.to_string();
+        p.draft.subcategory = subcategory.to_string();
+    } else if type_changed {
+        p.prefs.last_cat.clear();
+        p.prefs.last_sub.clear();
+        p.draft.category.clear();
+        p.draft.subcategory.clear();
+    }
+    if type_changed || !category.is_empty() {
+        if let Err(e) = p.prefs.save() {
+            tracing::warn!("记账：上次分类/类型没存下来（不影响记账）：{e}");
         }
     }
 }
@@ -458,6 +467,8 @@ fn tpl_use(p: &mut AccountingPanel) {
             if !store.is_empty() {
                 p.list_msg = format!("{} · 渠道沿用：{store}", p.list_msg);
             }
+            // 与快速记账同一口径：模板也是最近一笔，下一次新增会沿用这次的类型与分类。
+            remember_type_and_category(p, &t.rtype, &t.cat, &t.sub);
             p.tpl_open = false;
             p.page = 1;
         }

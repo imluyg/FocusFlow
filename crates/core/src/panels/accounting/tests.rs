@@ -1985,6 +1985,66 @@ fn the_templates_page_skeleton_matches_the_lua_baseline() {
     );
 }
 
+/// 一键用模板记账也是最近一笔：必须像快速记账/表单保存那样更新“上次类型/分类”和
+/// 当前草稿，并落盘。旧实现只写库并关模板页，下一笔新增还会预填更早的手工账组合。
+#[test]
+fn using_a_template_remembers_its_type_and_category_for_the_next_form() {
+    let (_lock, _tmp) = setup("acc_tpl_use_remembers_last");
+    let mut p = AccountingPanel::new();
+    p.view();
+    // 先手工快速记一笔支出，把“上次”设成 支出 + 食品饮料/午餐。
+    p.set_field("q_input", "25 午饭 食品饮料/午餐");
+    p.action("q_save");
+    assert_eq!(p.prefs.last_type, "支出");
+    assert_eq!(p.prefs.last_cat, "食品饮料");
+
+    // 模板记的是收入：使用后，“上次”和草稿都要切到收入 + 工资收入。
+    p.action("open_tpl");
+    p.set_field("tpl_name", "工资");
+    p.set_field("tpl_syntax", "+100 工资 工资收入");
+    p.action("tpl_add");
+    p.set_field("tpl_row", "1");
+    p.action("tpl_use");
+    assert!(
+        p.list_msg.starts_with("已按模板「工资」记一笔 #2："),
+        "{}",
+        p.list_msg
+    );
+    assert_eq!(p.prefs.last_type, "收入");
+    assert_eq!(p.prefs.last_cat, "工资收入");
+    assert_eq!(p.prefs.last_sub, "");
+    assert_eq!(p.draft.rtype, "收入", "当前草稿要立即跟上模板记的类型");
+    assert_eq!(p.draft.category, "工资收入");
+    assert_eq!(p.draft.subcategory, "");
+    let saved = crate::accounting::prefs::load();
+    assert_eq!(saved.last_type, "收入");
+    assert_eq!(saved.last_cat, "工资收入");
+    assert_eq!(saved.last_sub, "");
+
+    p.action(PANEL_CLOSED);
+    p.view();
+    assert_eq!(p.draft.rtype, "收入", "重开面板不能退回旧的支出预填");
+    assert_eq!(p.draft.category, "工资收入");
+
+    // 反例：上次是收入，这次用“支出且没写分类”的模板 → 旧收入分类必须清掉。
+    p.action("open_tpl");
+    p.set_field("tpl_name", "小零食");
+    p.set_field("tpl_syntax", "5 小零食");
+    p.action("tpl_add");
+    p.set_field("tpl_row", "2");
+    p.action("tpl_use");
+    assert_eq!(p.prefs.last_type, "支出");
+    assert_eq!(p.prefs.last_cat, "", "切到支出又没写分类，不能留着收入分类");
+    assert_eq!(p.prefs.last_sub, "");
+    assert_eq!(p.draft.rtype, "支出");
+    assert_eq!(p.draft.category, "");
+    assert_eq!(p.draft.subcategory, "");
+    let saved = crate::accounting::prefs::load();
+    assert_eq!(saved.last_type, "支出");
+    assert_eq!(saved.last_cat, "", "清掉的旧分类也必须落盘");
+    assert_eq!(saved.last_sub, "");
+}
+
 #[test]
 fn saving_a_template_validates_then_persists() {
     let (_lock, _tmp) = setup("acc_tpl_add");
