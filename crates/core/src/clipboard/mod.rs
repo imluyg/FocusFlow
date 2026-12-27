@@ -1347,10 +1347,43 @@ pub fn parse_hdrop(bytes: &[u8]) -> Vec<String> {
             if part.is_empty() {
                 break;
             }
-            out.push(String::from_utf8_lossy(part).to_string());
+            out.push(ansi_bytes_to_string(part));
         }
     }
     out
+}
+
+/// `CF_HDROP` 的 ANSI 路径按系统 ANSI 代码页（`CP_ACP`）解码。
+///
+/// 原先用 `from_utf8_lossy`：中文 Windows（CP936）下 GBK 路径会被解成一串 U+FFFD，
+/// 入库存的是乱码，复制回剪贴板时又按乱码路径找不到原文件。非 Windows 平台或
+/// 转换失败才退回有损 UTF-8（不让坏字节变成 panic）。
+#[cfg(windows)]
+fn ansi_bytes_to_string(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{
+        MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+    };
+    if bytes.is_empty() {
+        return String::new();
+    }
+    unsafe {
+        let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+        let need = MultiByteToWideChar(CP_ACP, flags, bytes, None);
+        if need > 0 {
+            let mut buf = vec![0u16; need as usize];
+            let got = MultiByteToWideChar(CP_ACP, flags, bytes, Some(&mut buf));
+            if got > 0 {
+                buf.truncate(got as usize);
+                return String::from_utf16_lossy(&buf);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+#[cfg(not(windows))]
+fn ansi_bytes_to_string(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
 }
 
 /// 一个路径「在不在」的三态。

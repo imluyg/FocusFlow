@@ -691,6 +691,79 @@ fn closing_keeps_a_custom_date_range_in_step_with_its_dates() {
     );
 }
 
+/// 自定义日期弹窗还开着（尚未点确定/取消）就关面板：下拉档位必须回到打开弹窗前的
+/// 那一档，不能停在「自定义」上却继续沿用上一档的起止日期。
+#[test]
+fn closing_with_the_custom_date_picker_still_open_restores_the_previous_range() {
+    let (_lock, _tmp) = setup("acc_panel_close_open_custom_picker");
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.set_field("f_range", "本月");
+    let this = chrono::Local::now().format("%Y-%m").to_string();
+    let (from, to) = super::month_bounds(&this);
+    assert_eq!(
+        (p.f_from.as_str(), p.f_to.as_str()),
+        (from.as_str(), to.as_str())
+    );
+
+    p.set_field("f_range", super::RANGE_CUSTOM);
+    p.set_field("r_from", "2026-09-01");
+    p.set_field("r_to", "2026-09-30");
+    assert!(p.range_custom_open);
+
+    p.action(PANEL_CLOSED);
+    assert!(!p.range_custom_open, "关面板要收起未确认的日期弹窗");
+    assert!(
+        p.r_from.is_empty() && p.r_to.is_empty(),
+        "未确认的草稿要清掉"
+    );
+    assert_eq!(
+        p.f_range, "本月",
+        "未应用自定义就关面板，下拉档位要回到打开弹窗前的本月"
+    );
+    assert_eq!(
+        (p.f_from.as_str(), p.f_to.as_str()),
+        (from.as_str(), to.as_str()),
+        "起止日期仍应是本月的实际范围，不能留下错配"
+    );
+    let v = p.view();
+    assert!(!modal_open(&v, "range_modal"));
+}
+
+/// 分类清单读不出来时，预算页必须说「没读全」，不能把空表画成「没有分类」。
+#[test]
+fn budget_page_reports_an_unreadable_category_list() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_budget_categories_unreadable");
+    std::fs::create_dir_all(accounting::db_path()).expect("把库的落点占成目录");
+    let mut p = AccountingPanel::new();
+    p.action("open_budget");
+    let v = p.view();
+    let all = labels(&v);
+    assert!(
+        all.iter().any(|t| t.contains("分类清单这次没读全")),
+        "分类清单没读出来必须上屏：{all:?}"
+    );
+}
+
+/// 分类管理弹窗同样不能把分类清单读取失败显示成空分类表。
+#[test]
+fn manage_modal_reports_an_unreadable_category_list() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_manage_categories_unreadable");
+    std::fs::create_dir_all(accounting::db_path()).expect("把库的落点占成目录");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    let v = p.view();
+    let Widget::ModalForm { widgets, .. } = modal(&v, "manage_modal") else {
+        panic!("不是弹窗");
+    };
+    let shown = widgets
+        .iter()
+        .any(|w| matches!(w, Widget::Label(t) if t.contains("分类清单这次没读全")));
+    assert!(shown, "分类管理也要说明分类清单这次没读全：{widgets:?}");
+}
+
 // ===== R-06 子页返回链（清态集合照 697834a 的 Lua） =====
 
 /// 统计 → 盈亏表 → ← 返回统计：要落回统计子页，不是主列表。

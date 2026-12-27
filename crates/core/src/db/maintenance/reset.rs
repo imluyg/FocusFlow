@@ -113,6 +113,12 @@ pub fn reset_all_data() -> MaintenanceReport {
             tracing::error!("{year} 年清空未完成，本年度改动已回滚");
             report.failed_years.push(year);
         } else {
+            if year == chrono::Local::now().year() && year_deleted > 0 {
+                // 清空当前年度库是用户明确要求的主动缩减：不写这个标记，下一次
+                // 备份会拿清空前的快照当基线，把清空后正常变小的数据报成「疑似丢数据」
+                // 并冻结轮转（与 cleanup / archive 同一口径）。
+                mark_expected_year_shrink();
+            }
             report.deleted += year_deleted;
         }
     }

@@ -191,6 +191,66 @@ fn a_deliberate_cleanup_is_not_reported_as_losing_data() {
     );
 }
 
+/// 主动「清空全部数据」之后继续使用一段时间，下一次备份不能把清空前的快照当基线
+/// 报「数据骤降」。清空和清理/归档一样是用户明确要求的缩减，必须留下缩减标记；
+/// 但标记只能挡掉清空前的旧基线，清空后的新基线再真丢数据仍要报警。
+#[test]
+fn a_deliberate_full_reset_is_not_reported_as_losing_data() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("reset_not_loss");
+
+    let year = Local::now().year();
+    let today = Local::now().date_naive();
+    let seed = |days: i64, per_day: i64| {
+        let conn = connection::open_rw(&paths::year_db_path(year)).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        for days_ago in 0..days {
+            let dk = queries::day_key_of_date(today - chrono::Days::new(days_ago as u64));
+            conn.execute(
+                "INSERT OR REPLACE INTO daily_counts (date_key, count) VALUES (?1, ?2)",
+                rusqlite::params![dk, per_day],
+            )
+            .unwrap();
+        }
+    };
+    seed(60, 2000);
+    queries::invalidate_years_cache();
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+
+    // 第一份备份当基线：120,000 次 / 60 天
+    assert!(matches!(backup_database(5), BackupOutcome::Done { .. }));
+    // 清空全部数据：执行前快照（仍是 120,000）成为当前组最新备份，随后数据清零
+    let report = reset_all_data();
+    assert!(!report.incomplete(), "清空应当完整完成: {report:?}");
+    assert!(report.deleted > 0, "夹具前提：真的删掉了数据");
+
+    // 清空后继续使用，攒出比快照小得多的新数据（40,000 / 20 天 < 120,000 / 60 天）
+    seed(20, 2000);
+    queries::invalidate_years_cache();
+    assert!(matches!(backup_database(5), BackupOutcome::Done { .. }));
+    assert!(
+        suspect_notes().is_empty(),
+        "把自己刚清空的数据报成异常：{:?}",
+        suspect_notes()
+    );
+
+    // 反向腿：清空后的新基线已经是最新的，再真丢一大截必须照常报警
+    {
+        let conn = connection::open_rw(&paths::year_db_path(year)).unwrap();
+        conn.execute(
+            "DELETE FROM daily_counts WHERE date_key < ?1",
+            [queries::day_key_of_date(today - chrono::Days::new(4))],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    assert!(matches!(backup_database(5), BackupOutcome::Done { .. }));
+    assert!(
+        !suspect_notes().is_empty(),
+        "清空之后的真实骤降必须仍然报警（标记不能永久关掉体检）"
+    );
+}
+
 /// 库动不了的时候必须报"哪一年没做成"，而不是报"没有可删的"。
 ///
 /// 旧实现里这两者是同一个回报：`open_rw` / `BEGIN IMMEDIATE` 拿不到就 `continue`，

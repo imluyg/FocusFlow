@@ -41,9 +41,12 @@ fn startup_dir() -> PathBuf {
 /// 且没有任何一处说谎话（这比失败更难查）。
 fn startup_dir_from(appdata: Option<String>, userprofile: Option<String>) -> PathBuf {
     const REL: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
-    match appdata {
+    // 环境变量存在但值为空/纯空白时不能当路径用：`PathBuf::from("").join(REL)` 是相对路径，
+    // 快捷方式会建在当前工作目录下，状态又读同一个错目录，界面报「已启用」而开机不会启动。
+    let non_blank = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    match non_blank(appdata) {
         Some(appdata) => PathBuf::from(appdata).join(REL),
-        None => PathBuf::from(userprofile.unwrap_or_else(|| ".".to_string()))
+        None => PathBuf::from(non_blank(userprofile).unwrap_or_else(|| ".".to_string()))
             .join(r"AppData\Roaming")
             .join(REL),
     }
@@ -210,11 +213,48 @@ fn shortcut_points_to_exe() -> bool {
 }
 
 /// 清理旧版注册表方案（Run 键 + StartupApproved 标记）。
-fn remove_legacy_registry() {
+///
+/// 只有确认不存在（NotFound）才算成功；打不开键/删不掉值都交回原因，
+/// 让 enable/disable 不能一边留下旧自启项一边报「已取消/已启用」。
+fn remove_legacy_registry() -> Result<(), String> {
+    let mut errs: Vec<String> = Vec::new();
     for path in [RUN_REG_PATH, STARTUP_APPROVED_PATH] {
-        let _ = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        let key = match winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
             .open_subkey_with_flags(path, winreg::enums::KEY_SET_VALUE)
-            .and_then(|key| key.delete_value("FocusFlow"));
+        {
+            Ok(key) => key,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                errs.push(format!("打开旧版注册表项 {path} 失败：{e}"));
+                continue;
+            }
+        };
+        match key.delete_value("FocusFlow") {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errs.push(format!("删除旧版注册表值 {path}\\FocusFlow 失败：{e}")),
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
+    }
+}
+
+/// 把旧版注册表清理与任务管理器禁用标记清理并成一条结果：两件都成功才算清干净。
+fn combine_cleanup(legacy: Result<(), String>, clear: Result<(), String>) -> Result<(), String> {
+    let mut errs: Vec<String> = Vec::new();
+    if let Err(e) = legacy {
+        errs.push(e);
+    }
+    if let Err(e) = clear {
+        errs.push(format!("清除任务管理器禁用标记失败：{e}"));
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
     }
 }
 
@@ -276,7 +316,7 @@ fn enable_outcome(clear: Result<(), String>) -> (bool, String) {
         Ok(()) => (true, "已启用开机自启，开机后将自动后台运行".to_string()),
         Err(e) => {
             let msg = format!(
-                "没有完全启用开机自启：快捷方式已创建，但清除任务管理器禁用标记失败（{e}）；\
+                "没有完全启用开机自启：快捷方式已创建，但清理旧版自启项/任务管理器禁用标记失败（{e}）；\
                  Windows 可能仍不会开机启动 FocusFlow，请重试"
             );
             tracing::error!("{msg}");
@@ -312,12 +352,11 @@ pub fn is_autostart_enabled() -> bool {
 pub fn enable_autostart() -> (bool, String) {
     match create_shortcut() {
         Ok(lnk) => {
-            remove_legacy_registry();
             // 任务管理器里被关过的那一条要一起删掉：只重建 .lnk 的话 Windows 照旧不
             // 启动它，而这一头会报「已启用」。
-            let outcome = enable_outcome(clear_approved(
-                STARTUP_FOLDER_APPROVED_PATH,
-                APPROVED_VALUE_NAME,
+            let outcome = enable_outcome(combine_cleanup(
+                remove_legacy_registry(),
+                clear_approved(STARTUP_FOLDER_APPROVED_PATH, APPROVED_VALUE_NAME),
             ));
             if outcome.0 {
                 tracing::info!("已启用开机自启: {}", lnk.display());
@@ -341,17 +380,19 @@ pub fn disable_autostart() -> (bool, String) {
         tracing::error!("{msg}");
         return (false, msg);
     }
-    remove_legacy_registry();
     // 快捷方式没了，这一格就只剩一条陈旧标记：一并收掉，别留给下一次「打开」。
-    match clear_approved(STARTUP_FOLDER_APPROVED_PATH, APPROVED_VALUE_NAME) {
+    match combine_cleanup(
+        remove_legacy_registry(),
+        clear_approved(STARTUP_FOLDER_APPROVED_PATH, APPROVED_VALUE_NAME),
+    ) {
         Ok(()) => {
             tracing::info!("已取消开机自启");
             (true, "已取消开机自启".to_string())
         }
         Err(e) => {
             let msg = format!(
-                "启动快捷方式已删除，但清理任务管理器的残留禁用标记失败（{e}）；\
-                 请重试或在任务管理器里确认"
+                "启动快捷方式已删除，但旧版自启项/任务管理器禁用标记没清干净（{e}）；\
+                 旧项仍可能开机启动 FocusFlow，请重试或在任务管理器里确认"
             );
             tracing::error!("{msg}");
             (false, msg)
@@ -494,6 +535,42 @@ mod tests {
         );
         // 两个都没有时不能 panic（拿到 "." 也比崩好）
         assert!(startup_dir_from(None, None).is_relative());
+    }
+
+    /// APPDATA 存在但值为空/纯空白时，与「缺失」一样回退到 USERPROFILE 下的真实启动文件夹；
+    /// 不能拼出一个相对路径目录，否则快捷方式建在 cwd、开机根本不启动。
+    #[test]
+    fn blank_appdata_falls_back_to_the_profile_startup_folder() {
+        let profile = Some(r"C:\Users\t".to_string());
+        let expected = startup_dir_from(None, profile.clone());
+        assert!(expected.is_absolute());
+        assert_eq!(
+            startup_dir_from(Some(String::new()), profile.clone()),
+            expected,
+            "空 APPDATA 要按缺失处理，不能变成相对路径"
+        );
+        assert_eq!(
+            startup_dir_from(Some("   ".to_string()), profile),
+            expected,
+            "纯空白 APPDATA 同理"
+        );
+    }
+
+    /// 旧版注册表与禁用标记两边的清理结果都要保留，不能一起成功才报成功。
+    #[test]
+    fn cleanup_combines_legacy_and_approved_failures() {
+        assert!(combine_cleanup(Ok(()), Ok(())).is_ok());
+        let both = combine_cleanup(Err("旧项删不掉".to_string()), Err("拒绝访问".to_string()))
+            .expect_err("两处都有失败不能报成功");
+        assert!(
+            both.contains("旧项删不掉")
+                && both.contains("清除任务管理器禁用标记失败")
+                && both.contains("拒绝访问"),
+            "两边的失败原因都要带出来: {both}"
+        );
+        let legacy_only = combine_cleanup(Err("旧项删不掉".to_string()), Ok(()))
+            .expect_err("旧版 Run 项还在也会开机启动");
+        assert!(legacy_only.contains("旧项删不掉"), "{legacy_only}");
     }
 
     /// 端到端跑一遍**真的** PowerShell 建链接流程（此前从没执行过：测试只碰启动
@@ -664,8 +741,10 @@ mod tests {
         };
         let on = body("pub fn enable_autostart(");
         assert!(
-            on.contains("enable_outcome(clear_approved("),
-            "enable 没把 clear_approved 的结果交给成败判定（或又写回忽略返回值）"
+            on.contains("enable_outcome(combine_cleanup(")
+                && on.contains("remove_legacy_registry()")
+                && on.contains("clear_approved("),
+            "enable 没把旧版注册表与 clear_approved 的结果交给成败判定（或又写回忽略返回值）"
         );
         let off = body("pub fn disable_autostart(");
         assert!(
@@ -673,13 +752,23 @@ mod tests {
             "disable 又用 exists() 决定删不删快捷方式：读不到时跳过删除还报成功"
         );
         assert!(
-            off.contains("return (false, msg)") && off.contains("match clear_approved("),
-            "disable 删快捷方式失败必须立刻失败返回，且要检查 clear_approved 的失败"
+            off.contains("return (false, msg)")
+                && off.contains("combine_cleanup(")
+                && off.contains("remove_legacy_registry()")
+                && off.contains("clear_approved("),
+            "disable 删快捷方式失败必须立刻失败返回，且要检查旧版注册表与 clear_approved 的失败"
         );
         let clear = body("fn clear_approved(");
         assert!(
             clear.contains("NotFound") && !clear.contains("let _ ="),
             "clear_approved 又吞掉了注册表失败（除 NotFound 外必须 Err）"
+        );
+        let legacy = body("fn remove_legacy_registry(");
+        assert!(
+            legacy.contains("delete_value")
+                && legacy.contains("NotFound")
+                && !legacy.contains("let _ ="),
+            "remove_legacy_registry 不能再把打不开键/删不掉值的失败吞掉"
         );
     }
 }

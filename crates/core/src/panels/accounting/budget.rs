@@ -67,6 +67,12 @@ pub(crate) fn budget_view(p: &AccountingPanel) -> PluginView {
     widgets.push(Widget::Heading(
         "分类预算（点一行选中，再填金额）".to_string(),
     ));
+    let (cat_names, cat_gap) = budget_cat_names_with_gap(p);
+    if !cat_gap.is_empty() {
+        widgets.push(Widget::Label(format!(
+            "分类清单这次没读全：{cat_gap}。表里只剩已设过预算的那几项，不代表分类已被删除"
+        )));
+    }
     if !ov_gap.is_empty() {
         widgets.push(Widget::Label(format!(
             "本月已用这一列这次没读全：{ov_gap}。下面写「读不出来」的那一格不是 0"
@@ -75,7 +81,7 @@ pub(crate) fn budget_view(p: &AccountingPanel) -> PluginView {
 
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
-    for name in budget_cat_names(p) {
+    for name in cat_names {
         let limit = p.prefs.budget.cats.get(&name).copied();
         // 概览里的分类只收「支出 > 0」的那一批，所以「不在表里」与 0 是同一件事 —— 这与 Lua 的
         // `cat_spent` 同一口径：不许把「这个月这一类没花钱」画成「—」（那是读不到的意思）。
@@ -157,7 +163,12 @@ pub(crate) fn budget_view(p: &AccountingPanel) -> PluginView {
 
 /// 要摆的名字：先按分类清单的顺序，再补上「预算还挂着但分类已被删」的（不摆出来就永远清不掉）。
 pub(crate) fn budget_cat_names(p: &AccountingPanel) -> Vec<String> {
-    let (all, _) = cats_readout();
+    budget_cat_names_with_gap(p).0
+}
+
+/// 与 [`budget_cat_names`] 同一份名单，同时把分类清单没读全的原因带出来。
+fn budget_cat_names_with_gap(p: &AccountingPanel) -> (Vec<String>, String) {
+    let (all, gap) = cats_readout();
     let mut names: Vec<String> = Vec::new();
     for c in all {
         if !names.contains(&c) {
@@ -169,7 +180,7 @@ pub(crate) fn budget_cat_names(p: &AccountingPanel) -> Vec<String> {
             names.push(name.clone());
         }
     }
-    names
+    (names, gap)
 }
 
 pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {

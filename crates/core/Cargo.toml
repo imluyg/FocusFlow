@@ -70,6 +70,8 @@ windows = { version = "0.61", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_Storage_FileSystem",
+    # 剪贴板 CF_HDROP 的 ANSI 路径按系统代码页（CP_ACP）解码，不把 GBK 字节当 UTF-8。
+    "Win32_Globalization",
 ] }
 
 [lints]

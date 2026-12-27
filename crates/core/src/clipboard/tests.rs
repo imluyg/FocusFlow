@@ -921,6 +921,57 @@ fn hdrop(paths: &[&str], wide: bool) -> Vec<u8> {
     out
 }
 
+/// 手工给 ANSI（`fWide=0`）路径的原始字节：测试按系统代码页解码，不假定本机是哪个 ACP。
+fn hdrop_raw_ansi(paths: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    for p in paths {
+        out.extend_from_slice(p);
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// ANSI `CF_HDROP` 的非 ASCII 路径必须按系统 ANSI 代码页解码；
+/// 旧实现按 UTF-8 解，中文 Windows（CP936）下 GBK 字节全变成 U+FFFD。
+#[cfg(windows)]
+#[test]
+fn parse_hdrop_decodes_ansi_paths_with_the_system_code_page() {
+    use windows::Win32::Globalization::{
+        MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+    };
+    // GBK 的「报表」：在 CP936 上是合法 ANSI 路径，但不是合法 UTF-8。
+    let raw: &[u8] = b"C:\\\xB1\xA8\xB1\xED.xlsx";
+    let expected = unsafe {
+        let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+        let need = MultiByteToWideChar(CP_ACP, flags, raw, None);
+        assert!(need > 0, "系统代码页应能解这段 ANSI 字节");
+        let mut buf = vec![0u16; need as usize];
+        let got = MultiByteToWideChar(CP_ACP, flags, raw, Some(&mut buf));
+        buf.truncate(got as usize);
+        String::from_utf16_lossy(&buf)
+    };
+    let parsed = parse_hdrop(&hdrop_raw_ansi(&[raw]));
+    assert_eq!(parsed, vec![expected.clone()]);
+    if !expected.contains('\u{FFFD}') {
+        assert!(
+            !parsed[0].contains('\u{FFFD}'),
+            "ANSI 路径被当成 UTF-8 解出替换符：{:?}",
+            parsed
+        );
+        assert_ne!(
+            parsed[0],
+            String::from_utf8_lossy(raw).to_string(),
+            "ANSI 分支仍走 UTF-8 有损解码"
+        );
+    }
+}
+
 #[test]
 fn parse_hdrop_reads_wide_and_ansi_lists() {
     assert_eq!(

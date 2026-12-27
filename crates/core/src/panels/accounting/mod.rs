@@ -524,6 +524,12 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.tpl_msg.clear();
     p.tpl_name.clear();
     p.tpl_syntax.clear();
+    // 自定义日期弹窗还开着（尚未确认/取消）就关面板：下拉已经切到「自定义」，但
+    // f_from/f_to 还是打开前那一档的日期。这里必须像 cancel_range 一样把档位还原，
+    // 否则重开面板看到的是「自定义」配着本月/近 7 天的实际筛选。
+    if p.range_custom_open && p.f_range == RANGE_CUSTOM {
+        p.f_range = p.range_prev.clone();
+    }
     p.range_custom_open = false;
     p.r_from.clear();
     p.r_to.clear();

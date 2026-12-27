@@ -79,7 +79,7 @@ fn first_category() -> String {
 
 /// 分类管理弹窗的正文控件：提示 + 操作按钮 + 分类表 + 子分类表。
 pub(crate) fn body(p: &AccountingPanel) -> Vec<Widget> {
-    let (cats, _) = cats_readout();
+    let (cats, cat_gap) = cats_readout();
     let (subs, sub_gap) = subs_readout(&p.m_cat);
 
     let mut widgets: Vec<Widget> = Vec::new();
@@ -111,6 +111,11 @@ pub(crate) fn body(p: &AccountingPanel) -> Vec<Widget> {
         ],
     });
     widgets.push(Widget::Heading("分类列表".to_string()));
+    if !cat_gap.is_empty() {
+        widgets.push(Widget::Label(format!(
+            "（分类清单这次没读全：{cat_gap}。表里缺的分类不代表已被删除）"
+        )));
+    }
     widgets.push(Widget::Table {
         headers: vec!["分类".to_string(), "类型".to_string()],
         rows: cat_rows,
