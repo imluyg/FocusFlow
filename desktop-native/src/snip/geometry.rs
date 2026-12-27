@@ -574,12 +574,23 @@ pub fn mark_bbox(m: &Mark) -> Option<(i32, i32, i32, i32)> {
         Shape::Rect(x, y, w, h) | Shape::Block(x, y, w, h) | Shape::Mosaic(x, y, w, h) => {
             Some((*x, *y, *x + *w, *y + *h))
         }
-        Shape::Arrow(x0, y0, x1, y1) => Some((
-            (*x0).min(*x1),
-            (*y0).min(*y1),
-            (*x0).max(*x1),
-            (*y0).max(*y1),
-        )),
+        Shape::Arrow(x0, y0, x1, y1) => {
+            let (mut l, mut t, mut r, mut b) = (
+                (*x0).min(*x1),
+                (*y0).min(*y1),
+                (*x0).max(*x1),
+                (*y0).max(*y1),
+            );
+            // 两翼也画在选区里：bbox 只取端点会让 move_mark 算成零高度，
+            // 把箭头顶到边缘、翼尖被裁掉。
+            for (hx, hy) in arrow_head_points(*x0, *y0, *x1, *y1) {
+                l = l.min(hx);
+                t = t.min(hy);
+                r = r.max(hx);
+                b = b.max(hy);
+            }
+            Some((l, t, r, b))
+        }
         Shape::Pen(pts) => {
             let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
             for (x, y) in pts {

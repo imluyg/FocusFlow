@@ -629,6 +629,37 @@ fn migration_keeps_the_first_alias_and_warns_about_the_dropped_one() {
     });
 }
 
+/// 完整实例路径带 `\\?\` 前缀时在 BTreeMap 里会排到身份键 `VID_…` 后面，
+/// 旧逻辑因此把“完整路径优先”翻成“身份键优先”。读侧归并与一次性迁移必须
+/// 和不带前缀时给出同一个胜者。
+#[test]
+fn a_prefixed_instance_path_is_not_pushed_behind_the_identity_key() {
+    let full = r"\\?\HID#VID_046D&PID_C52B&MI_00#7&1f126e19&0&0000";
+    let ident = "VID_046D&PID_C52B&MI_00";
+
+    let mut map = BTreeMap::new();
+    map.insert(full.to_string(), "办公鼠标".to_string());
+    map.insert(ident.to_string(), "家里那把".to_string());
+    let table = AliasTable::from_map(&map);
+    assert_eq!(
+        table.resolve(ident),
+        Some("办公鼠标"),
+        "读侧归并：带前缀的完整路径应和不带前缀时同样排在身份键之前"
+    );
+
+    with_temp_dir("migrate_prefixed_collide", || {
+        write_raw_alias_file(&[(full, "办公鼠标"), (ident, "家里那把")]);
+        migrate_exact_keys_to_identity();
+        let text = std::fs::read_to_string(alias_path()).unwrap();
+        let after: BTreeMap<String, String> = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            after.get(ident).map(|s| s.as_str()),
+            Some("办公鼠标"),
+            "迁移：带前缀的完整路径也必须保留为胜者: {text}"
+        );
+    });
+}
+
 /// A②（§十五 第 16 条）：长度闸不能只在 `set()` 里 —— 手改的文件读进来也要钳。
 #[test]
 fn hand_edited_overlong_alias_is_clamped_when_read() {

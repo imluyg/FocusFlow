@@ -16,7 +16,9 @@ use std::time::Instant;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, ExtCreatePen, GetClipBox,
@@ -167,6 +169,9 @@ fn pending_new_should_promote(sx: i32, sy: i32, x: i32, y: i32) -> bool {
 #[derive(Clone, Debug)]
 struct Candidate {
     visible: bool,
+    /// DWM 判定为 cloaked（挂在其他虚拟桌面、挂起 UWP 等）：窗口标志仍是可见，
+    /// 但屏幕上没有它，单击选窗必须跳过。
+    cloaked: bool,
     /// left, top, right, bottom（屏幕坐标）
     rect: (i32, i32, i32, i32),
     /// 窗口类名：`Progman`/`WorkerW` 是桌面本身，单击它们不算"选中一个窗口"。
@@ -1538,6 +1543,7 @@ mod render_probe {
             if let Ok(mut s) = SNIP.lock() {
                 s.hits = vec![Candidate {
                     visible: true,
+                    cloaked: false,
                     class: "Notepad".to_string(),
                     rect: (
                         origin.0 + hot.0,
@@ -2683,8 +2689,18 @@ mod tests {
     fn cand_class(visible: bool, rect: (i32, i32, i32, i32), class: &str) -> Candidate {
         Candidate {
             visible,
+            cloaked: false,
             rect,
             class: class.to_string(),
+        }
+    }
+
+    fn cand_cloaked(rect: (i32, i32, i32, i32)) -> Candidate {
+        Candidate {
+            visible: true,
+            cloaked: true,
+            rect,
+            class: "Notepad".to_string(),
         }
     }
 
@@ -3333,6 +3349,17 @@ mod tests {
     fn skips_invisible_candidates() {
         let list = [
             cand(false, (0, 0, 1920, 1080)),
+            cand(true, (10, 10, 20, 20)),
+        ];
+        assert_eq!(window_hit(&list, SCREEN, 15, 15), Some((10, 10, 20, 20)));
+    }
+
+    /// 其他虚拟桌面/挂起的 UWP 窗口 `IsWindowVisible` 仍是 true，但 DWM 把它 cloaked 了，
+    /// 屏幕上根本没有它；单击时必须跳过，否则会选中一张看不见的窗口（截图里是下层桌面）。
+    #[test]
+    fn skips_dwm_cloaked_candidates() {
+        let list = [
+            cand_cloaked((0, 0, 1920, 1080)),
             cand(true, (10, 10, 20, 20)),
         ];
         assert_eq!(window_hit(&list, SCREEN, 15, 15), Some((10, 10, 20, 20)));
@@ -4434,7 +4461,11 @@ mod tests {
         );
         resize_mark(&mut a, 0, 5, 6);
         resize_mark(&mut a, 2, 7, 8);
-        assert_eq!(mark_bbox(&a), Some((5, 6, 7, 8)));
+        assert_eq!(
+            endpoint_points(&a),
+            Some([(5, 6), (5, 6), (7, 8), (7, 8)]),
+            "改手柄仍要落在箭头的真实起终点上"
+        );
         // 画笔改首尾点（中间的点不动：拖角改折线本来就该是两头）
         let mut p = mk(Shape::Pen(vec![(1, 1), (5, 5), (9, 9)]), 3);
         resize_mark(&mut p, 0, 0, 3);
@@ -4445,6 +4476,42 @@ mod tests {
             endpoint_points(&mk(Shape::Text(1, 1, "字".to_string()), 3)),
             None
         );
+    }
+
+    /// 箭头的两翼也属于这一笔的可移动范围：`mark_bbox` 只取两个端点时，
+    /// `move_mark` 以为箭头没有高度，把它顶到选区上/下边缘，翼尖就被裁掉。
+    #[test]
+    fn moving_an_arrow_keeps_its_head_wings_inside_the_selection() {
+        let mut a = mk(Shape::Arrow(0, 40, 80, 40), 3);
+        let (_, t, _, b) = mark_bbox(&a).expect("箭头应有包围盒");
+        assert!(
+            t < 40 && b > 40,
+            "水平箭头的两翼伸出线段上下，包围盒只取端点会漏掉它们: t={t} b={b}"
+        );
+
+        move_mark(&mut a, 0, -100, 200, 200);
+        let (_, t2, _, b2) = mark_bbox(&a).expect("箭头应有包围盒");
+        assert_eq!(t2, 0, "应贴着选区上边缘，而不是让翼尖越界");
+        assert!(b2 <= 200);
+        match &a.shape {
+            Shape::Arrow(_, y0, _, y1) => assert!(
+                *y0 > 0 && *y1 > 0,
+                "端点被顶到 y=0 时翼尖会在选区外被裁掉: ({y0},{y1})"
+            ),
+            _ => unreachable!(),
+        }
+
+        move_mark(&mut a, 0, 1000, 200, 200);
+        let (_, t3, _, b3) = mark_bbox(&a).expect("箭头应有包围盒");
+        assert_eq!(b3, 200, "应贴着选区下边缘");
+        assert!(t3 >= 0);
+        match &a.shape {
+            Shape::Arrow(_, y0, _, y1) => assert!(
+                *y0 < 200 && *y1 < 200,
+                "端点被顶到 y=200 时翼尖会在选区外被裁掉: ({y0},{y1})"
+            ),
+            _ => unreachable!(),
+        }
     }
 
     /// 逆向箭头与斜画笔：手柄必须落在真实端点（起/终、首/尾）上，拖哪个端只改哪个端。

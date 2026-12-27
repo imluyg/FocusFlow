@@ -19,7 +19,9 @@ pub struct ScriptsPanel {
     entries: Vec<ScriptEntry>,
     problems: Vec<String>,
     has_manifest: bool,
-    pending_confirm: Option<String>,
+    /// 待确认的条目快照（不是只记 id）：清单里同 id 的内容若被改写，
+    /// 弹窗里的说明和确认后真正启动的命令必须是同一份。
+    pending_confirm: Option<ScriptEntry>,
     notice: Option<String>,
     launcher: ScriptLauncher,
 }
@@ -97,14 +99,19 @@ impl ScriptsPanel {
     }
 
     fn start_after_confirm(&mut self) {
-        let Some(script_id) = self.pending_confirm.take() else {
+        let Some(pending) = self.pending_confirm.take() else {
             return;
         };
         self.reload();
-        let Some(entry) = self.find(&script_id) else {
+        let Some(entry) = self.find(&pending.id) else {
             self.notice = Some("清单已经变化，这个脚本不在清单里了。".to_string());
             return;
         };
+        if entry != pending {
+            self.notice =
+                Some("清单已经变化，这个脚本的内容和刚才确认的不一样了，请重新确认。".to_string());
+            return;
+        }
         self.launcher.poll();
         match self.launcher.start(&entry) {
             Ok(()) => self.notice = None,
@@ -184,11 +191,7 @@ impl ScriptsPanel {
             widgets.push(Widget::Row { children: buttons });
         }
 
-        if let Some(entry) = self
-            .pending_confirm
-            .as_deref()
-            .and_then(|id| self.entries.iter().find(|e| e.id == id))
-        {
+        if let Some(entry) = self.pending_confirm.as_ref() {
             let effect = if entry.confirm.trim().is_empty() {
                 "将启动这个脚本。"
             } else {
@@ -238,10 +241,17 @@ impl Panel for ScriptsPanel {
     fn view(&mut self) -> PluginView {
         self.launcher.poll();
         self.reload();
-        // 清单被改/删时，已消失条目的确认框不能悬在屏上。
-        if let Some(id) = self.pending_confirm.as_deref() {
-            if !self.entries.iter().any(|e| e.id == id) {
+        // 清单被改/删时，与确认框绑定的那一份快照对不上了：收掉确认框并说明，
+        // 不能让旧确认框继续挂着、更不能在确认时启动被改写后的内容。
+        if let Some(pending) = self.pending_confirm.as_ref() {
+            if !self.entries.iter().any(|e| e == pending) {
+                let still_there = self.entries.iter().any(|e| e.id == pending.id);
                 self.pending_confirm = None;
+                self.notice = Some(if still_there {
+                    "清单已经变化，这个脚本的内容和刚才确认的不一样了，请重新确认。".to_string()
+                } else {
+                    "清单已经变化，这个脚本不在清单里了。".to_string()
+                });
             }
         }
         self.render()
@@ -272,7 +282,7 @@ impl Panel for ScriptsPanel {
                         self.pending_confirm = None;
                         return;
                     }
-                    self.pending_confirm = Some(entry.id);
+                    self.pending_confirm = Some(entry);
                     self.notice = None;
                 } else if let Some(script_id) = id.strip_prefix("open_log:") {
                     self.reload();

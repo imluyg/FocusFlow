@@ -40,7 +40,7 @@ impl AliasTable {
     fn from_map(map: &BTreeMap<String, String>) -> Self {
         let mut exact: HashMap<String, String> = HashMap::new();
         let mut model: HashMap<String, Option<String>> = HashMap::new();
-        for (key, alias) in map {
+        for (key, alias) in entries_in_order(map) {
             // 长度闸必须在读侧：文件按模块头注释「可直接手改」，只在 `set()` 里钳
             // 挡不住手写进来的超长值 —— 那样 MAX_ALIAS_CHARS 那条"撑破表格"的防线
             // 从下一次读起就失效。`clamp_alias` 顺带去首尾空白，与 `set()` 存的形态一致。
@@ -123,6 +123,25 @@ impl AliasTable {
             .get(&hardware_identity_key(device_key))
             .map(|s| s.as_str())
     }
+}
+
+/// 比较键序用的形态：去掉设备路径可能带的 `\\?\` 前缀。
+///
+/// 否则带前缀的完整路径以 `\\`(0x5C) 开头，会排到身份键 `VID_…`(0x56) 后面，
+/// 把「完整路径优先」的取舍整个翻过来，还随前缀有无给出相反结果。
+fn ordering_key(key: &str) -> &str {
+    key.strip_prefix(r"\\?\").unwrap_or(key)
+}
+
+/// 按比较键排序后的条目，原始键作平手裁决，保证确定性。
+fn entries_in_order(map: &BTreeMap<String, String>) -> Vec<(&String, &String)> {
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_by(|a, b| {
+        ordering_key(a.0)
+            .cmp(ordering_key(b.0))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    entries
 }
 
 /// 型号级回退的键：VID/PID，外加接口/集合段（如果路径里有）。
@@ -211,7 +230,7 @@ pub fn migrate_exact_keys_to_identity() {
     };
     let mut migrated: BTreeMap<String, String> = BTreeMap::new();
     let mut changed = false;
-    for (key, alias) in &map {
+    for (key, alias) in entries_in_order(&map) {
         // 迁移是「原样读 → 原样写回」，不过长度闸就等于把超长别名再落一次盘
         let alias = clamp_alias(alias);
         if alias.is_empty() {

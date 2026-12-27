@@ -36,8 +36,20 @@ pub(super) unsafe extern "system" fn collect_hit(hwnd: HWND, _l: LPARAM) -> BOOL
     let cn = unsafe { GetClassNameW(hwnd, &mut cbuf) }.max(0) as usize;
     let class = String::from_utf16_lossy(&cbuf[..cn]);
     if let Ok(mut v) = SNIP_HITS.lock() {
+        let cloaked = unsafe {
+            let mut value = 0u32;
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut value as *mut u32 as *mut core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && value != 0
+        };
         v.push(Candidate {
             visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
+            cloaked,
             rect: (rc.left, rc.top, rc.right, rc.bottom),
             class,
         });
@@ -59,7 +71,7 @@ pub(super) fn window_hit(
     y: i32,
 ) -> Option<(i32, i32, i32, i32)> {
     for c in candidates {
-        if c.class.eq_ignore_ascii_case(OVERLAY_CLASS) || !c.visible {
+        if c.class.eq_ignore_ascii_case(OVERLAY_CLASS) || !c.visible || c.cloaked {
             continue;
         }
         // 桌面本身不是"一个窗口"：单击壁纸在快速模式里会被当成整屏选区，

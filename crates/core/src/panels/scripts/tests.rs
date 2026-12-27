@@ -227,3 +227,45 @@ fn closing_the_panel_cancels_a_pending_confirmation_and_clears_notices() {
     assert!(open_modal(&view).is_none(), "关面板要清掉悬着的确认框");
     assert!(panel.launcher.record("demo").is_none());
 }
+
+/// 确认框弹出后，清单里**同一个 id** 被改成了另一条命令：确认动作必须认得出内容变了，
+/// 不能只按 id 重新找到条目就把用户没看过的新命令启动掉。
+#[test]
+fn editing_the_same_id_after_confirm_does_not_launch_the_new_command() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let app = crate::paths::test_app_dir("scripts_panel_changed_same_id");
+    let data = app.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let cwd = app.path().to_string_lossy().into_owned();
+    let path = data.join("scripts.json");
+    let write = |program: &str, args: &[&str]| {
+        let manifest = serde_json::json!({ "scripts": [{
+            "id": "demo",
+            "name": "演示条目",
+            "program": program,
+            "args": args,
+            "cwd": cwd,
+            "confirm": "只读检查"
+        }] });
+        std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    };
+    write("cmd.exe", &["/D", "/C", "exit 0"]);
+    let mut panel = ScriptsPanel::with_manifest(path.clone());
+    panel.action("run:demo");
+    assert!(open_modal(&panel.view()).is_some());
+
+    // 用户还看着旧确认框时，同 id 的 program/args 被改写了。
+    write("cmd.exe", &["/D", "/C", "exit 1"]);
+    // 不等下一次 500ms 刷新，直接点确认。
+    panel.action("confirm_run");
+    let view = panel.view();
+    assert!(
+        panel.launcher.record("demo").is_none(),
+        "同 id 的命令已被改写，不能未经确认就启动"
+    );
+    assert!(
+        view.widgets.iter().any(|w| matches!(w, Widget::Label(text)
+            if text.contains("清单已经变化"))),
+        "必须告诉用户清单改过了，并让用户重新确认"
+    );
+}
