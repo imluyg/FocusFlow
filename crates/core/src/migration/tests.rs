@@ -1249,6 +1249,118 @@ fn same_size_and_mtime_with_different_key_log_is_not_skipped() {
     assert_eq!(total, 2, "两条不同明细都要落进聚合");
 }
 
+/// 同一份 key_log、只有活跃时长变了：二次导入要把新时长按 MAX 并进来，
+/// 但绝不能把没变过的明细再聚合一遍（那会把当年按键数整体翻倍）。
+#[test]
+fn reimporting_only_new_active_seconds_does_not_double_the_key_counts() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("reimport_seconds_only");
+    let year = 2024i32;
+    let src_dir = _dir.path().join("old");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join(format!("focusflow_{year}.db"));
+    {
+        let c = Connection::open(&src).unwrap();
+        c.execute_batch(
+            "CREATE TABLE key_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key_name TEXT NOT NULL,
+                timestamp INTEGER NOT NULL
+            );
+            CREATE TABLE active_seconds (date_key INTEGER PRIMARY KEY, seconds INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for i in 0..5 {
+            c.execute(
+                "INSERT INTO key_log (key_name, timestamp) VALUES (?1, ?2)",
+                rusqlite::params![format!("k{i}"), 1_700_000_000i64 + i],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO active_seconds (date_key, seconds) VALUES (20000, 7)",
+            [],
+        )
+        .unwrap();
+    }
+    let dst = paths::year_db_path(year);
+    {
+        let c = connection::open_rw(&dst).unwrap();
+        connection::ensure_schema(&c, year).unwrap();
+    }
+    let totals = || -> (i64, i64) {
+        connection::open_ro(&dst)
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(SUM(count), 0), COALESCE(SUM(seconds), 0) FROM daily_counts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+
+    let first = import_legacy_data(&src_dir);
+    assert!(first.errors.is_empty(), "首次导入失败: {:?}", first);
+    assert_eq!(first.records_by_year, vec![(year, 5)]);
+    assert_eq!(totals(), (5, 7), "首次应导入 5 条明细并带上时长 7");
+
+    // 只改活跃时长，key_log 一行没动。
+    Connection::open(&src)
+        .unwrap()
+        .execute(
+            "UPDATE active_seconds SET seconds = 9 WHERE date_key = 20000",
+            [],
+        )
+        .unwrap();
+    let second = import_legacy_data(&src_dir);
+    assert!(second.errors.is_empty(), "二次导入失败: {:?}", second);
+    assert_eq!(
+        second.records_by_year,
+        vec![(year, 0)],
+        "明细没变，本次没有新按键记录可导"
+    );
+    assert_eq!(
+        totals(),
+        (5, 9),
+        "时长应更新为 9，但同一份明细不得再聚合一次（否则 count 变 10）"
+    );
+}
+
+/// 整库复制后旧明细聚合失败（例如时间戳换算不出本地日期）：不能报导入成功并
+/// 留下一个带标记的年度库 —— 那样后续每次重导都会被“内容完全相同”挡住，
+/// 用户既看到成功又永远拿不到那年的按键数。
+#[test]
+fn a_failed_aggregation_is_reported_and_the_new_year_db_is_rolled_back() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("import_aggregate_failure");
+    let year = 2024i32;
+    let src_dir = _dir.path().join("old");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join(format!("focusflow_{year}.db"));
+    {
+        let c = Connection::open(&src).unwrap();
+        c.execute_batch(
+            "CREATE TABLE key_log (key_name TEXT NOT NULL, timestamp INTEGER NOT NULL);",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO key_log (key_name, timestamp) VALUES ('A', 999999999999999)",
+            [],
+        )
+        .unwrap();
+    }
+    let summary = import_legacy_data(&src_dir);
+    assert!(
+        !summary.errors.is_empty(),
+        "聚合失败必须作为导入错误报告，实得: {:?}",
+        summary
+    );
+    assert!(
+        !paths::year_db_path(year).exists(),
+        "失败的新年度库不能留在目标位置（否则重试会改走合并分支且被标记挡住）"
+    );
+}
+
 /// 回滚那一步：留档的主库与它的 WAL 必须**一起**回位，且每一步的成败都要说实话。
 ///
 fn rollback_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {

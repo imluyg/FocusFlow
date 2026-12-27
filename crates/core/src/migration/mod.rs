@@ -291,6 +291,9 @@ fn retry_hint(leftover: &[String]) -> String {
     }
 }
 
+/// 整库复制分支在 `ensure_schema` 之前读到的三份指纹。
+type FreshCopyFingerprints = (Option<(i64, i64)>, Option<String>, String);
+
 /// 导入单个年度库：先写暂存表（按 timestamp 去重），再聚合落库。
 /// 返回导入的记录数。
 /// 导入某一份年度库，返回本次落进暂存表的明细行数。
@@ -384,16 +387,17 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
         // 开库 / 读指纹 / 建表：任一失败都说明这份副本**不可用**（旧盘带来的只读属性、
         // 源库本身损坏）。留在目标位置的话，下一次导入会因为它"已存在"改走合并分支
         // （读的正是这份），那一年就再也导不进来 —— 清掉，重试才仍走整体复制的快路。
-        let prepared = (|| -> anyhow::Result<(Option<(i64, i64)>, String)> {
+        let prepared = (|| -> anyhow::Result<FreshCopyFingerprints> {
             let conn = connection::open_rw(&dst_path)?;
             // 先从刚复制的原形状读指纹；ensure_schema 会补出空 daily_counts，
             // 那会让“源库没有时长表”与“源库有一张空时长表”算出不同哈希。
             let kl = key_log_fingerprint(&conn)?;
+            let kl_hash = logical_key_log_hash(&conn)?;
             let content_hash = logical_content_hash(&conn)?;
             connection::ensure_schema(&conn, year)?;
-            Ok((kl, content_hash))
+            Ok((kl, kl_hash, content_hash))
         })();
-        let (kl, content_hash) = match prepared {
+        let (kl, kl_hash, content_hash) = match prepared {
             Ok(v) => v,
             Err(e) => {
                 let leftover = rollback_fresh_copy(&dst_path);
@@ -408,7 +412,9 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
         // `meta` 的 `imported_src_*` 里。若标记没写成却把副本留在原位，用户重启后
         // `Database::init` 会把这些**无标记**明细聚合掉，再点导入时两道去重闸都失效 ⇒
         // 那一年整体翻倍。副本是源库的一份重复，删掉不丢任何数据，重试会重新整库复制。
-        if let Err(e) = record_import_marker(&dst_path, &src_path, kl, &content_hash) {
+        if let Err(e) =
+            record_import_marker(&dst_path, &src_path, kl, kl_hash.as_deref(), &content_hash)
+        {
             let leftover = rollback_fresh_copy(&dst_path);
             return Err(anyhow::anyhow!(
                 "{year} 年库已整库复制，但导入标记写不进去（{e}）：本次导入未完成，\
@@ -416,6 +422,16 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
                 retry_hint(&leftover)
             ));
         }
+        // 这一年的旧明细必须先真的聚合落库；失败就把刚复制的库回滚掉，
+        // 让重试仍走“整库复制”而不是改走已被标记挡住的合并分支。
+        if let Err(e) = crate::db::maintenance::migrate_v2_file_result(&dst_path, year) {
+            let leftover = rollback_fresh_copy(&dst_path);
+            return Err(anyhow::anyhow!(
+                "{year} 年库已整库复制，但旧明细聚合失败（{e}）：本次导入未完成。{}",
+                retry_hint(&leftover)
+            ));
+        }
+        // 其它已有年度库里排队的旧明细照旧顺手聚合一遍（目标库此时已无暂存表）。
         crate::db::maintenance::migrate_v2();
         // 统计导入条数（聚合表总量）
         let conn = connection::open_ro(&dst_path)?;
@@ -446,6 +462,7 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
     };
     let src_conn = Connection::open(&src_path)?;
     let content_hash = logical_content_hash(&src_conn)?;
+    let kl_hash = logical_key_log_hash(&src_conn)?;
     if let Some(previous) = marker.as_ref().and_then(|m| m.content_hash.as_deref()) {
         if previous == content_hash {
             let note = format!("{year} 年源库的逻辑内容与上次导入完全相同：跳过，本次没有新数据");
@@ -512,17 +529,24 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
     // 被**再聚合一遍**，而 migrate_v2 是累加式（`count = count + excluded`），
     // 那一年就整体翻倍，界面上没有任何提示。
     // 用开头读过的那一份标记（不再第三次开库：读不动的结局上面已经处理过了）
-    if marker.as_ref().is_some_and(|m| m.content_hash.is_none()) {
-        if let Some((c0, t0)) = marker.as_ref().and_then(|m| m.key_log) {
-            if (c0, t0) == kl_now {
-                let note = format!(
-                    "{year} 年源库的明细内容与旧标记逐行相同（只有文件时间戳被改动过）：跳过，不重复聚合"
-                );
-                tracing::info!("{note}");
-                summary.skipped.push(note);
-                return Ok(0);
-            }
-        }
+    // 明细与上次逐行相同（含“只有活跃时长变了”的情况）：时长已在上面按 MAX 并完，
+    // 明细绝不能再暂存一遍 —— migrate_v2 是累加式，会把这年的按键数翻倍。
+    // 新标记用明细自己的逐行哈希；旧标记没有这一键时，只能退回 (count, max_ts) 指纹。
+    let key_log_already_imported = match (
+        kl_hash.as_deref(),
+        marker.as_ref().and_then(|m| m.key_log_hash.as_deref()),
+    ) {
+        (Some(cur), Some(prev)) => cur == prev,
+        (Some(_), None) => marker.as_ref().and_then(|m| m.key_log) == Some(kl_now),
+        (None, _) => false,
+    };
+    if key_log_already_imported {
+        let note = format!(
+            "{year} 年源库的明细与上次导入逐行相同（活跃时长等聚合外内容已另行合并）：跳过明细，不重复聚合"
+        );
+        tracing::info!("{note}");
+        summary.skipped.push(note);
+        return Ok(0);
     }
     // 已知局限（判定不修，留档）：源库**真的追加过**新明细时，这里仍会整份重聚合，
     // 与上次导入的重叠段翻倍。要修就得按 `timestamp > 上次最大值` 过滤或保留暂存表
@@ -564,7 +588,13 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
         }
         // 标记与暂存明细放进**同一个事务**：任何一边失败都一起回滚，不留下
         // 「已暂存、未标记」这个重启后会被启动聚合吃掉、重试又翻倍的空档。
-        write_import_marker(&dst_conn, &marker_values, Some(kl_now), &content_hash)?;
+        write_import_marker(
+            &dst_conn,
+            &marker_values,
+            Some(kl_now),
+            kl_hash.as_deref(),
+            &content_hash,
+        )?;
         Ok(imported)
     })();
     let imported = match staged {
@@ -584,6 +614,23 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
     drop(dst_conn);
 
     // 标记已随暂存明细一起提交；这里只做聚合（幂等：key_log 迁移后清空）。
+    // 聚合失败必须报错并撤掉标记：留着标记会让下一次重导按“内容完全相同”跳过，
+    // 用户看到成功却永远拿不到这批明细。
+    let dst_path = paths::year_db_path(year);
+    if let Err(e) = crate::db::maintenance::migrate_v2_file_result(&dst_path, year) {
+        let clear = (|| -> anyhow::Result<()> {
+            let conn = connection::open_rw(&dst_path)?;
+            conn.execute("DELETE FROM meta WHERE key LIKE 'imported_src_%'", [])?;
+            Ok(())
+        })();
+        let clear_note = match clear {
+            Ok(_) => "导入标记已撤掉，明细仍在暂存表，修正后可直接重试".to_string(),
+            Err(ce) => format!("撤掉导入标记也失败了（{ce}），重试前请先核对目标库"),
+        };
+        return Err(anyhow::anyhow!(
+            "{year} 年明细已暂存，但聚合失败（{e}）：{clear_note}"
+        ));
+    }
     crate::db::maintenance::migrate_v2();
 
     Ok(imported)
@@ -790,6 +837,41 @@ fn logical_content_hash(conn: &Connection) -> anyhow::Result<String> {
     Ok(format!("sha256:{hex}"))
 }
 
+/// 只hash `key_log` 明细（不含活跃时长）：重复导入是否该再聚合明细，
+/// 只取决于明细本身有没有变；时长按 MAX 合并，幂等，不能拿它当重复聚合的理由。
+fn logical_key_log_hash(conn: &Connection) -> anyhow::Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    match connection::table_presence(conn, "key_log") {
+        connection::Presence::No => return Ok(None),
+        connection::Presence::Unreadable(reason) => {
+            anyhow::bail!("读不出源库有没有 key_log（{reason}）：本次不写导入标记");
+        }
+        connection::Presence::Yes => {}
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"focusflow-import-keylog-v1\0");
+    let mut stmt =
+        conn.prepare("SELECT key_name, timestamp FROM key_log ORDER BY key_name, timestamp")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    let mut count = 0u64;
+    for row in rows {
+        let (name, timestamp) = row?;
+        count += 1;
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(timestamp.to_le_bytes());
+    }
+    hash.update(b"key-log:rows\0");
+    hash.update(count.to_le_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(&mut hex, "{byte:02x}").expect("写字符串不会失败");
+    }
+    Ok(Some(format!("sha256:{hex}")))
+}
+
 /// 记录逻辑内容哈希与旧版文件指纹到目标库 meta，用于重复导入检测。
 ///
 /// `kl` 由调用方给：合并分支手上已经有 `kl_now`，整库复制那一支的目标库就是源文件的
@@ -824,6 +906,7 @@ fn write_import_marker(
     conn: &Connection,
     values: &ImportMarkerValues,
     kl: Option<(i64, i64)>,
+    kl_hash: Option<&str>,
     content_hash: &str,
 ) -> anyhow::Result<()> {
     conn.execute(
@@ -847,6 +930,12 @@ fn write_import_marker(
             [kl.1.to_string()],
         )?;
     }
+    if let Some(h) = kl_hash {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('imported_src_kl_hash', ?1)",
+            [h],
+        )?;
+    }
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('imported_src_content_hash', ?1)",
         [content_hash],
@@ -858,11 +947,12 @@ fn record_import_marker(
     dst_path: &Path,
     src_path: &Path,
     kl: Option<(i64, i64)>,
+    kl_hash: Option<&str>,
     content_hash: &str,
 ) -> anyhow::Result<()> {
     let values = import_marker_values(src_path)?;
     let conn = connection::open_rw(dst_path)?;
-    write_import_marker(&conn, &values, kl, content_hash)
+    write_import_marker(&conn, &values, kl, kl_hash, content_hash)
 }
 
 /// 在线覆盖失败后的回滚：用留档快照原位恢复目标；目标原本不存在时删掉半份新库。
@@ -914,6 +1004,8 @@ struct ImportMarker {
     key_log: Option<(i64, i64)>,
     /// 新版本保存的逻辑内容哈希；旧标记没有这一键。
     content_hash: Option<String>,
+    /// 新版本保存的“只含 key_log 明细”的逐行哈希；旧标记没有这一键。
+    key_log_hash: Option<String>,
 }
 
 /// 读取导入标记。
@@ -939,6 +1031,7 @@ fn read_import_marker(dst_path: &Path) -> anyhow::Result<Option<ImportMarker>> {
     let kl_count = read("imported_src_kl_count")?.and_then(|v| v.parse().ok());
     let kl_maxts = read("imported_src_kl_maxts")?.and_then(|v| v.parse().ok());
     let content_hash = read("imported_src_content_hash")?;
+    let key_log_hash = read("imported_src_kl_hash")?;
     let Some(sz) = size else {
         return Ok(None);
     };
@@ -949,6 +1042,7 @@ fn read_import_marker(dst_path: &Path) -> anyhow::Result<Option<ImportMarker>> {
             .map(|secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
         key_log: kl_count.zip(kl_maxts),
         content_hash,
+        key_log_hash,
     }))
 }
 

@@ -120,6 +120,45 @@ fn tick_advances_after_the_state_lock_is_poisoned() {
     );
 }
 
+/// 开始工作或从暂停继续后的第一拍，不能把开始前的空闲/暂停时间算进本段。
+///
+/// 计时线程每拍按“上一拍锚点 → 现在”求差；空闲时锚点虽已跟到当下，
+/// 但用户在两拍之间开始/继续时，上一拍锚点仍早于本段真正起点。
+/// 若不按 running_since 扣掉这段，开始后不到一秒就停止也会被记成 1 秒并算完成一个番茄。
+#[test]
+fn starting_or_resuming_does_not_count_the_idle_time_before_it() {
+    use chrono::TimeZone as _;
+    let base = Local
+        .with_ymd_and_hms(2026, 12, 28, 12, 0, 0)
+        .single()
+        .expect("固定测试时刻");
+
+    // 上一拍是空闲拍（t=0.00），用户在 t=0.95 点开始，下一拍 t=1.00 才到。
+    let started = base + chrono::Duration::milliseconds(950);
+    let now = base + chrono::Duration::milliseconds(1000);
+    let (delta, anchor) = tick_step(base, Some(started), now);
+    assert_eq!(delta, 0, "开始后只过了 50ms，这一拍不能计成 1 秒");
+
+    // 再等一整秒，才应开始按实际经过的整秒计。
+    let later = now + chrono::Duration::milliseconds(1000);
+    let (delta_next, _) = tick_step(anchor, Some(started), later);
+    assert_eq!(delta_next, 1, "从起点 0.95 到 2.00 已过一整秒");
+
+    // 暂停后继续同理：10.00 的暂停拍，10.90 继续，11.00 的这一拍应为 0。
+    let resumed = base + chrono::Duration::seconds(10) + chrono::Duration::milliseconds(900);
+    let pause_tick = base + chrono::Duration::seconds(10);
+    let next_after_resume = base + chrono::Duration::seconds(11);
+    let (delta, _) = tick_step(pause_tick, Some(resumed), next_after_resume);
+    assert_eq!(delta, 0, "暂停期间的时间不能补进恢复后的第一拍");
+
+    // 同拍内停止再重新开始：以重新开始的时刻为准，停着的空白段不能算。
+    let restart = base + chrono::Duration::seconds(20) + chrono::Duration::milliseconds(850);
+    let tick_before = base + chrono::Duration::seconds(20);
+    let next_tick = base + chrono::Duration::seconds(21);
+    let (delta, _) = tick_step(tick_before, Some(restart), next_tick);
+    assert_eq!(delta, 0, "重新开始前的空白段不能算进本段");
+}
+
 /// 落库失败的那一段不算「今日完成」。
 ///
 /// 原来 `take_current` 在锁内先 `work_finished += 1`，再由调用方写库，写库失败只留

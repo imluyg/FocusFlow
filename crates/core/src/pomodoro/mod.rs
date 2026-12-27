@@ -327,6 +327,9 @@ struct TimerState {
     work_finished: i64,
     /// 当前阶段开始时间（保存记录用）
     start_time: String,
+    /// 本段真正开始/继续的墙钟时刻（空闲或暂停时为 None）。
+    /// 计时线程用它扣掉开始前的空闲、暂停或停止空白段。
+    running_since: Option<chrono::DateTime<Local>>,
     /// 最近一次落库失败的原因（`None` = 没有未说的失败）。
     ///
     /// 阶段是计时线程**自动**走完的：那一刻没人点按钮，写库失败原先只留一句默认不落盘的
@@ -350,6 +353,7 @@ impl Default for TimerState {
             auto_break: true,
             work_finished: 0,
             start_time: String::new(),
+            running_since: None,
             save_error: None,
             pending_sessions: Vec::new(),
         }
@@ -510,6 +514,7 @@ impl PomodoroTimer {
             if s.state == STATE_WORK {
                 (None, false)
             } else {
+                let now = Local::now();
                 let p = take_current(&mut s);
                 s.state = STATE_WORK.to_string();
                 s.paused = false;
@@ -517,7 +522,8 @@ impl PomodoroTimer {
                 s.remaining = s.planned;
                 s.elapsed = 0;
                 s.key_count = 0;
-                s.start_time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                s.start_time = now.format("%Y-%m-%d %H:%M:%S").to_string();
+                s.running_since = Some(now);
                 (p, true)
             }
         };
@@ -540,6 +546,7 @@ impl PomodoroTimer {
             if s.state == STATE_BREAK {
                 (None, false)
             } else {
+                let now = Local::now();
                 let p = take_current(&mut s);
                 s.state = STATE_BREAK.to_string();
                 s.paused = false;
@@ -547,7 +554,8 @@ impl PomodoroTimer {
                 s.remaining = s.planned;
                 s.elapsed = 0;
                 s.key_count = 0;
-                s.start_time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                s.start_time = now.format("%Y-%m-%d %H:%M:%S").to_string();
+                s.running_since = Some(now);
                 (p, true)
             }
         };
@@ -569,6 +577,7 @@ impl PomodoroTimer {
             return false;
         }
         s.paused = !s.paused;
+        s.running_since = if s.paused { None } else { Some(Local::now()) };
         s.paused
     }
 
@@ -593,6 +602,7 @@ impl PomodoroTimer {
         s.remaining = 0;
         s.elapsed = 0;
         s.key_count = 0;
+        s.running_since = None;
     }
 
     /// 停止当前阶段：已经计到的时间照常落库，但**只有真的落成了才算这一段**。
@@ -610,6 +620,7 @@ impl PomodoroTimer {
             s.remaining = 0;
             s.elapsed = 0;
             s.key_count = 0;
+            s.running_since = None;
             p
         };
         match pending {
@@ -664,6 +675,7 @@ impl PomodoroTimer {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let p = take_current(&mut s);
             s.state = STATE_IDLE.to_string();
+            s.running_since = None;
             p
         };
         self.stop.store(true, Ordering::SeqCst);
@@ -923,6 +935,7 @@ fn tick_once(
         s.remaining = 0;
         s.elapsed = 0;
         s.key_count = 0;
+        s.running_since = None;
     }
     session
 }
@@ -954,18 +967,46 @@ fn next_tick_anchor(
     }
 }
 
+/// 一轮计时线程的推进结果：`(这拍计入的整秒, 下一拍的锚点)`。
+///
+/// `running_since` 是本段真正开始/继续的时刻（空闲或暂停时为 `None`）。
+/// `last_tick` 是上一拍留下的锚点（运行中保留未满一秒的零头）。
+fn tick_step(
+    last_tick: chrono::DateTime<Local>,
+    running_since: Option<chrono::DateTime<Local>>,
+    now_wall: chrono::DateTime<Local>,
+) -> (i64, chrono::DateTime<Local>) {
+    // 空闲/暂停：这一拍不计时，锚点跟到当下。
+    let Some(since) = running_since else {
+        return (0, now_wall);
+    };
+    // 计时段只能从“本段真正开始/继续”之后算起：开始前的空闲、暂停，
+    // 或同拍内停止再开始之间的空白段都不属于这段计时。运行中若零头
+    // 使锚点晚于起点，仍以锚点为准（保留未满一秒的零头，交给下一拍）。
+    let base = since.max(last_tick);
+    let delta = tick_delta_seconds(&base, &now_wall);
+    let anchor = next_tick_anchor(base, now_wall, delta, true);
+    (delta, anchor)
+}
+
 /// 后台计时循环（每秒 tick）。
 fn tick_loop(state: Arc<Mutex<TimerState>>, stop: Arc<AtomicBool>) {
     let mut last_tick = Local::now();
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(1000));
         let now_wall = Local::now();
-        let running = {
+        let running_since = {
             let s = state.lock().unwrap_or_else(|e| e.into_inner());
-            s.state != STATE_IDLE && !s.paused
+            if s.state != STATE_IDLE && !s.paused {
+                // 生产路径上每个起点都会写 running_since；极少数直接构造/旧状态
+                // 没有这一格时退回上一拍锚点，保持原先的连续计时行为。
+                Some(s.running_since.unwrap_or(last_tick))
+            } else {
+                None
+            }
         };
-        let delta = tick_delta_seconds(&last_tick, &now_wall);
-        last_tick = next_tick_anchor(last_tick, now_wall, delta, running);
+        let (delta, anchor) = tick_step(last_tick, running_since, now_wall);
+        last_tick = anchor;
         // 落盘排在出锁之后：原先是持锁 INSERT，而 SQLite 的 busy_timeout 是 15 秒，
         // 一旦库被占住，主线程每次按键的 record_key（抢同一把锁）都会跟着卡住整个界面。
         if let Some(session) = tick_once(&state, delta, now_wall) {

@@ -694,12 +694,13 @@ fn editing_the_schedule_time_clears_the_in_process_launch_memo() {
         Memo {
             at: "2026-10-21 09:00:03".into(),
             stamp: old_stamp.clone(),
+            reset_gen: 0,
         },
     );
 
     // 配置一个字没动：兜底照旧算数（库里那次 UPDATE 失败时靠它拦第二次启动）
     assert_eq!(
-        take_memo(&mut memo, 31, &old_stamp).as_deref(),
+        take_memo(&mut memo, 31, &old_stamp, 0).as_deref(),
         Some("2026-10-21 09:00:03"),
         "同一份配置里必须仍然拦得住重复启动"
     );
@@ -709,7 +710,7 @@ fn editing_the_schedule_time_clears_the_in_process_launch_memo() {
     let edited = sched_task(31, "daily", "14:00");
     let edited_stamp = task_stamp(&edited);
     let mut wrong: Vec<String> = Vec::new();
-    let got = take_memo(&mut memo, 31, &edited_stamp);
+    let got = take_memo(&mut memo, 31, &edited_stamp, 0);
     if got.is_some() {
         wrong.push(format!("改了时刻还带着旧戳：{got:?}"));
     }
@@ -717,13 +718,13 @@ fn editing_the_schedule_time_clears_the_in_process_launch_memo() {
         wrong.push(format!("作废的兜底没从表里删掉，还剩 {} 条", memo.len()));
     }
     // 观察量要能看见"重跑一次"：后面三次询问都得是同一个结论
-    if take_memo(&mut memo, 31, &edited_stamp).is_some() {
+    if take_memo(&mut memo, 31, &edited_stamp, 0).is_some() {
         wrong.push("第二次读又把作废的戳捞回来了".to_string());
     }
-    if take_memo(&mut memo, 31, &old_stamp).is_some() {
+    if take_memo(&mut memo, 31, &old_stamp, 0).is_some() {
         wrong.push("换回原来那份配置也不该让那条兜底复活".to_string());
     }
-    if take_memo(&mut memo, 41, &old_stamp).is_some() {
+    if take_memo(&mut memo, 41, &old_stamp, 0).is_some() {
         wrong.push("别的任务 id 不该看到这条兜底".to_string());
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -731,7 +732,7 @@ fn editing_the_schedule_time_clears_the_in_process_launch_memo() {
     // 用户看得见的那一半：兜底作废之后，库里那条 NULL 就是全部事实
     // ⇒ 新时刻一到，程序会起一次（与重启一次完全一致）
     let mut t = edited.clone();
-    t.last_run = effective_last_run(None, take_memo(&mut memo, 31, &edited_stamp).as_deref());
+    t.last_run = effective_last_run(None, take_memo(&mut memo, 31, &edited_stamp, 0).as_deref());
     assert!(
         matches!(run_check(&t, &at(2026, 10, 21, 14, 30)), RunDecision::Run),
         "改了时刻就该按新时刻重新计一次，实得 {:?}",
@@ -775,6 +776,52 @@ fn the_scheduler_thread_reads_its_memo_through_the_staleness_check() {
         wrong.push(format!("记兜底那一笔必须带上配置指纹，实得片段: {head}"));
     }
     assert!(wrong.is_empty(), "接线守卫红:\n{}", wrong.join("\n"));
+}
+
+/// 改调度时刻后、下一次调度轮询前又改回原时刻：库里 last_run 已被两次清空，
+/// 但进程内旧的启动兜底还带着原指纹。它属于上一代配置，不能让任务“改回原时刻
+/// 反而当今天已经跑过”而不执行。
+#[test]
+fn changing_the_schedule_away_and_back_invalidates_the_launch_memo() {
+    let _g = isolate_app_dir("memo_aba");
+    let notepad = r"C:\Windows\notepad.exe";
+    if !std::path::Path::new(notepad).is_file() {
+        return;
+    }
+    let id = add_task("来回改时刻", notepad, "", "daily", "09:00", true).unwrap();
+    let old = get_all_tasks()
+        .into_iter()
+        .find(|t| t.id == id)
+        .expect("刚加入的任务应读得回来");
+    let stamp = task_stamp(&old);
+    let old_gen = schedule_reset_gen(id);
+    let mut memo = std::collections::HashMap::new();
+    memo.insert(
+        id,
+        Memo {
+            at: "2026-10-21 09:00:03".into(),
+            stamp: stamp.clone(),
+            reset_gen: old_gen,
+        },
+    );
+    assert_eq!(
+        take_memo(&mut memo, id, &stamp, old_gen).as_deref(),
+        Some("2026-10-21 09:00:03"),
+        "同一代配置里兜底照常生效"
+    );
+
+    // 两次编辑都发生在下一次调度轮询之前：A -> B -> A。
+    update_task(id, None, None, None, None, Some("14:00"), None).unwrap();
+    update_task(id, None, None, None, None, Some("09:00"), None).unwrap();
+    let new_gen = schedule_reset_gen(id);
+    assert_ne!(new_gen, old_gen, "两次改时刻都必须推进复位代次");
+
+    // 库里 last_run 已被清空；改回原指纹也不能把上一代兜底捞回来。
+    let current = get_all_tasks().into_iter().find(|t| t.id == id).unwrap();
+    assert_eq!(current.last_run, None, "改时刻会清空库里的上次执行");
+    let revived = take_memo(&mut memo, id, &stamp, new_gen);
+    assert_eq!(revived, None, "旧兜底不能复活: {revived:?}");
+    assert!(memo.is_empty(), "作废的兜底要从表里删掉");
 }
 
 /// 「库里没有这一条」与「库读不出来」必须是两种回报。

@@ -740,6 +740,20 @@ pub fn migrate_v2() {
 
 /// 迁移单个年度库，返回迁移的明细条数（无旧数据时为 0）。
 pub(crate) fn migrate_v2_file(path: &Path, year: i32) -> i64 {
+    match migrate_v2_file_result(path, year) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("聚合迁移失败（{year} 年）: {e}");
+            0
+        }
+    }
+}
+
+/// 与 [`migrate_v2_file`] 同一次迁移，但把失败原因交回调用方。
+///
+/// 导入旧库的路径不能只看“返回 0 条”就报成功：坏时间戳会让整段聚合失败，
+/// 而调用方必须据 Err 回滚新库或清掉导入标记，否则重导会被标记挡住。
+pub(crate) fn migrate_v2_file_result(path: &Path, year: i32) -> anyhow::Result<i64> {
     let result = (|| -> anyhow::Result<i64> {
         // 廉价守卫放最前：绝大多数库没有旧版暂存表，连写连接都不该开。
         // 但"问不出"不等于"没有"：库正被别的进程握着、半截写入的那一轮，旧明细既不迁移
@@ -900,15 +914,13 @@ pub(crate) fn migrate_v2_file(path: &Path, year: i32) -> i64 {
         Ok(row_count)
     })();
 
-    match &result {
-        Ok(n) if *n > 0 => {
+    if let Ok(n) = &result {
+        if *n > 0 {
             tracing::info!("旧数据已聚合迁移: {year} 年 {n} 条");
             vacuum_path(path);
         }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("聚合迁移失败（{year} 年）: {e}"),
     }
-    result.unwrap_or(0)
+    result
 }
 
 /// 丢弃运行期不再使用的 `key_log` 暂存表。

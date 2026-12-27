@@ -49,6 +49,7 @@ pub use restore::{
     BackupSet, RestoreReport, PENDING_RESTORE_FILE,
 };
 // 这两项本来就是 `pub(crate)`，`queries/migration/manager/edge_history` 按全路径在用。
+pub(crate) use archive::migrate_v2_file_result;
 use archive::*;
 use backup::*;
 pub(crate) use backup_aux::*;

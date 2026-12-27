@@ -361,6 +361,11 @@ pub fn update_task(
         // 面板显示已启用，却要等到下一个窗口甚至进程重启才会再试。
         request_backoff_reset(id);
     }
+    if schedule_changed {
+        // 每次改调度时刻都推进一次进程内代次：即使下一次编辑把时刻改回原值，
+        // 上一份“已经在本次运行里起过”的兜底记录也不再属于当前配置。
+        bump_schedule_reset_gen(id);
+    }
     Ok(())
 }
 
@@ -969,6 +974,32 @@ const LAUNCH_FAILURE_BACKOFF_AFTER: u32 = 3;
 static BACKOFF_RESETS: std::sync::OnceLock<Mutex<std::collections::HashSet<i64>>> =
     std::sync::OnceLock::new();
 
+/// 每条任务调度配置被重置的次数（进程内）。`update_task` 改时刻时推进；
+/// `Memo` 记下启动时的那一代，改走再改回也能认出“这是上一代配置的兜底”。
+static SCHEDULE_RESET_GENS: std::sync::OnceLock<Mutex<std::collections::HashMap<i64, u64>>> =
+    std::sync::OnceLock::new();
+
+fn schedule_reset_gens() -> &'static Mutex<std::collections::HashMap<i64, u64>> {
+    SCHEDULE_RESET_GENS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn schedule_reset_gen(id: i64) -> u64 {
+    schedule_reset_gens()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&id).copied())
+        .unwrap_or(0)
+}
+
+fn bump_schedule_reset_gen(id: i64) -> u64 {
+    let mut m = schedule_reset_gens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let slot = m.entry(id).or_insert(0);
+    *slot = slot.wrapping_add(1);
+    *slot
+}
+
 fn backoff_resets() -> &'static Mutex<std::collections::HashSet<i64>> {
     BACKOFF_RESETS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
@@ -1067,6 +1098,8 @@ struct Memo {
     at: String,
     /// 记下它时的 [`task_stamp`]
     stamp: String,
+    /// 记下它时的调度重置代次（见 [`schedule_reset_gen`]）
+    reset_gen: u64,
 }
 
 /// 取这条任务的进程内兜底时刻；配置指纹与记录时不一致就**当场作废并从表里删掉**。
@@ -1081,9 +1114,10 @@ fn take_memo(
     memo: &mut std::collections::HashMap<i64, Memo>,
     id: i64,
     stamp: &str,
+    reset_gen: u64,
 ) -> Option<String> {
     match memo.get(&id) {
-        Some(m) if m.stamp == stamp => Some(m.at.clone()),
+        Some(m) if m.stamp == stamp && m.reset_gen == reset_gen => Some(m.at.clone()),
         Some(_) => {
             memo.remove(&id);
             None
@@ -1152,12 +1186,20 @@ fn check_loop(stop: Arc<AtomicBool>, schema_ready: Arc<AtomicBool>) {
                 continue;
             }
             // 条数就几条，克隆一份把兜底时刻套上去，比到处传参数好读
-            let memo = take_memo(&mut fired_memo, task.id, &stamp);
+            let reset_gen = schedule_reset_gen(task.id);
+            let memo = take_memo(&mut fired_memo, task.id, &stamp, reset_gen);
             let mut t = task.clone();
             t.last_run = effective_last_run(task.last_run.as_deref(), memo.as_deref());
             match run_check(&t, &now) {
                 RunDecision::Run => {
-                    record_launch(&t, &mut fired_memo, &mut backoffs, &window, &stamp);
+                    record_launch(
+                        &t,
+                        &mut fired_memo,
+                        &mut backoffs,
+                        &window,
+                        &stamp,
+                        reset_gen,
+                    );
                 }
                 RunDecision::BadConfig(why) => {
                     if bad_config_window
@@ -1204,6 +1246,7 @@ fn record_launch(
     backoffs: &mut std::collections::HashMap<i64, Backoff>,
     window: &str,
     stamp: &str,
+    reset_gen: u64,
 ) {
     // 快照之后、真正 spawn 之前再复核一次：删掉/停用/改过配置的任务不许按旧快照启动。
     if !still_launchable(t) {
@@ -1231,6 +1274,7 @@ fn record_launch(
             Memo {
                 at,
                 stamp: stamp.to_string(),
+                reset_gen,
             },
         );
     }
