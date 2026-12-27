@@ -119,7 +119,15 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
             let (am, extra) = if header_size >= 56 {
                 (rd_u32(alpha_off), 0)
             } else if dib.len() >= alpha_off + 4 + pixel_bytes {
-                (rd_u32(alpha_off), 4)
+                let candidate = rd_u32(alpha_off);
+                // 40 字节老头的第四掩码是非标准形态；GlobalSize 常把缓冲区补齐到分配
+                // 粒度，那段尾部余量会让「长度够」恒成立，像素前 4 字节于是被当成
+                // alpha 掩码、pixel_at 整体错位。只认真像掩码的值。
+                if plausible_alpha_mask(candidate, rm, gm, bm) {
+                    (candidate, 4)
+                } else {
+                    (0, 0)
+                }
             } else {
                 (0, 0)
             };
@@ -174,6 +182,17 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
         }
     }
     Ok((rgba, w, h))
+}
+
+/// 这一个 DWORD 像不像 alpha 掩码：非零、位连续（从最低位一直连到最高位），
+/// 且不与 RGB 任一掩码重叠。缓冲尾部的零填充或像素数据不会满足其中几条，
+/// 用它避免把 GlobalSize 的余量误当第四掩码。
+fn plausible_alpha_mask(mask: u32, rm: u32, gm: u32, bm: u32) -> bool {
+    if mask == 0 || (mask & (rm | gm | bm)) != 0 {
+        return false;
+    }
+    let shifted = mask >> mask.trailing_zeros();
+    shifted & shifted.wrapping_add(1) == 0
 }
 
 /// 按掩码取一个通道并缩到 0..255。

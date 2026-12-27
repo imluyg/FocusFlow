@@ -307,6 +307,9 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
     // 只有连续两拍都停在「同一个 UIA 不支持的应用」时才采用水杉增量：
     // 从可读应用切到不支持应用的第一拍可能还带着上一个应用迟到的统计，丢弃避免重复归属。
     let mut ime_unreadable_app: Option<String> = None;
+    // 空闲拍取到的水杉增量先攒着，到下一次真正的读拍再交给 NoPattern 分支定性；
+    // 直接丢会让「普通键入已超过 3 秒、之后用鼠标点候选上屏」的那批字永远计不上。
+    let mut ime_pending = super::ime::ImePending::default();
 
     loop {
         pump_messages();
@@ -332,6 +335,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             if let Some(ime) = ime_supplement.as_mut() {
                 let _ = ime.poll(); // 暂停期间的水杉增量只推进基线，不计数
             }
+            ime_pending.clear();
             ime_unreadable_app = None;
             wait_interruptible(PAUSED_TICK, &stop);
             continue;
@@ -359,12 +363,15 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
         let read_due =
             active || last_read_at.elapsed() >= Duration::from_millis(IDLE_TEXT_REFRESH_MS);
         // 水杉统计库每拍都轮询（含不需要读 UIA 的空闲拍），只有落在 NoPattern 分支的值才会被采用。
-        let ime_delta = ime_supplement.as_mut().map_or(0, |ime| ime.poll());
+        // 空闲拍没有读焦点，不能替增量改归属：归属状态与增量都留到下一次读拍再定性，
+        // 由「连续两个读取拍都停在同一个不支持应用」那条闸决定采不采用。
+        ime_pending.add(ime_supplement.as_mut().map_or(0, |ime| ime.poll()));
         if !read_due {
-            ime_unreadable_app = None;
             wait_interruptible(tick, &stop);
             continue;
         }
+        // 这一拍要读 UIA：把上次读拍之后积下的水杉增量一并取走（只有本拍 NoPattern 才使用）。
+        let ime_delta = ime_pending.take();
 
         // 当前焦点元素。失败（无焦点/锁屏/UIA 暂不可用）就这一拍不计数并丢基线。
         let focused = match unsafe { automation.GetFocusedElement() } {

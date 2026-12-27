@@ -107,6 +107,42 @@ fn malformed_json_or_an_unknown_field_is_reported_instead_of_silently_ignored() 
     );
 }
 
+/// 一条的**结构**写错（缺必填字段、类型写错、字段名写错）只该废它自己：
+/// 旧实现把整份 `scripts` 一次性按 `Vec<ScriptEntry>` 反序列化，一条坏的就让
+/// 同清单里合法的脚本一起消失。`valid_entries_are_kept...` 的坏条目都能过 serde，
+/// 照不出这一支。
+#[test]
+fn a_structurally_broken_entry_does_not_hide_the_valid_ones() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let app = crate::paths::test_app_dir("scripts_manifest_mixed_structure");
+    let cwd = app.path().to_string_lossy().into_owned();
+    let value = serde_json::json!({
+        "scripts": [
+            { "id": "good", "name": "好条目", "program": "cmd.exe", "cwd": cwd },
+            { "id": "missing-cwd", "name": "缺工作目录", "program": "cmd.exe" },
+            { "id": "bad-args", "name": "参数不是数组", "program": "cmd.exe", "args": "/C exit 0", "cwd": cwd },
+            { "id": "typo", "name": "字段写错", "programm": "cmd.exe", "cwd": cwd }
+        ]
+    });
+    let path = write_manifest(&app, MANIFEST_FILE, &value);
+    let loaded = load_manifest(&path);
+    assert_eq!(
+        loaded.entries.len(),
+        1,
+        "合法的同清单条目必须照常可用: {:?}",
+        loaded.problems
+    );
+    assert_eq!(loaded.entries[0].id, "good");
+    assert_eq!(loaded.problems.len(), 3, "{:?}", loaded.problems);
+    for problem in &loaded.problems {
+        assert!(problem.contains("JSON 解析失败"), "{problem}");
+        assert!(problem.contains("已忽略"), "{problem}");
+    }
+    assert!(loaded.problems[0].contains("missing-cwd"));
+    assert!(loaded.problems[1].contains("bad-args"));
+    assert!(loaded.problems[2].contains("typo"));
+}
+
 #[test]
 fn empty_scripts_array_is_a_valid_empty_manifest() {
     let _lock = crate::paths::test_app_dir_lock();

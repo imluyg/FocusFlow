@@ -603,14 +603,53 @@ pub fn mark_bbox(m: &Mark) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// 箭头尖端两翼的落点（与 `draw::draw_arrow` 同一公式、同一取整），供命中区使用。
+///
+/// 两翼从终点 (x1,y1) 朝起点方向退 25°、长 `ui(14)`：实际画出来的像素会落在
+/// 线段包围盒之外（例如水平箭头的翼尖在 y1±6），命中区不认这两翼，用户点在
+/// 箭头上就选不中。
+fn arrow_head_points(x0: i32, y0: i32, x1: i32, y1: i32) -> [(i32, i32); 2] {
+    let dx = (x1 - x0) as f32;
+    let dy = (y1 - y0) as f32;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let (ux, uy) = (-dx / len, -dy / len);
+    let a = 25f32.to_radians();
+    let mut out = [(x1, y1); 2];
+    for (i, s) in [1.0f32, -1.0].into_iter().enumerate() {
+        let (c, sn) = (a.cos(), a.sin() * s);
+        let rx = ux * c - uy * sn;
+        let ry = ux * sn + uy * c;
+        out[i] = (
+            (x1 as f32 + rx * ui(14) as f32) as i32,
+            (y1 as f32 + ry * ui(14) as f32) as i32,
+        );
+    }
+    out
+}
+
 /// 这一点压在这一笔上了吗。空心形状按"包围盒 + 容差"：粗笔本来就该宽松点得到。
 pub fn mark_hit(m: &Mark, x: i32, y: i32) -> bool {
     let tol = (m.style.w / 2).max(4);
     match &m.shape {
-        Shape::Rect(..) | Shape::Arrow(..) | Shape::Pen(..) => match mark_bbox(m) {
+        Shape::Rect(..) | Shape::Pen(..) => match mark_bbox(m) {
             Some((l, t, r, b)) => x >= l - tol && x <= r + tol && y >= t - tol && y <= b + tol,
             None => false,
         },
+        Shape::Arrow(x0, y0, x1, y1) => {
+            let (mut l, mut t, mut r, mut b) = (
+                (*x0).min(*x1),
+                (*y0).min(*y1),
+                (*x0).max(*x1),
+                (*y0).max(*y1),
+            );
+            for (hx, hy) in arrow_head_points(*x0, *y0, *x1, *y1) {
+                l = l.min(hx);
+                t = t.min(hy);
+                r = r.max(hx);
+                b = b.max(hy);
+            }
+            x >= l - tol && x <= r + tol && y >= t - tol && y <= b + tol
+        }
         Shape::Block(l, t, w, h) | Shape::Mosaic(l, t, w, h) => {
             x >= *l && x < *l + *w && y >= *t && y < *t + *h
         }
@@ -790,17 +829,16 @@ pub fn shape_from_drag(
             })
         }
         1 => {
-            if (cx - sx).abs() + (cy - sy).abs() < MIN_SEL {
+            // 先夹进选区再判退化：从边框线上起笔朝外拖时，夹取后的两端点会重合，
+            // 旧实现拿夹取前的距离判定，于是落下一笔零长度、看不见的箭头，还占一次撤销。
+            let (x0, y0) = (sx.clamp(0, w), sy.clamp(0, h));
+            let (x1, y1) = (cx.clamp(0, w), cy.clamp(0, h));
+            if (x1 - x0).abs() + (y1 - y0).abs() < MIN_SEL {
                 return None;
             }
             // 箭头也夹进选区：拖到选区外时 GDI 会把箭头部裁掉，落盘只剩无头线段，
             // mark_bbox 还会越界，把 move_mark 的可用位移算错。
-            Some(Shape::Arrow(
-                sx.clamp(0, w),
-                sy.clamp(0, h),
-                cx.clamp(0, w),
-                cy.clamp(0, h),
-            ))
+            Some(Shape::Arrow(x0, y0, x1, y1))
         }
         2 => {
             if pen_pts.is_empty() {

@@ -83,6 +83,17 @@ fn is_url_stop(c: char) -> bool {
             | '<'
             | '>'
             | ')'
+            | ']'
+            | '}'
+            | '\u{0060}'
+            | '（'
+            | '［'
+            | '【'
+            | '《'
+            | '「'
+            | '『'
+            | '“'
+            | '‘'
             | '，'
             | '。'
             | '；'
@@ -100,6 +111,55 @@ fn is_url_stop(c: char) -> bool {
     )
 }
 
+/// 追踪参数的值里，哪些字符算「URL 查询串的一部分」。
+///
+/// 按 RFC 3986 的 query 字符集（`pchar / "/" / "?"`）来认：浏览器复制出来的参数值
+/// 是 ASCII / 百分号编码形态，落在集合外的字符（中文正文、`]`、`}`、反引号……）
+/// 是紧贴 URL 后面的人话，拆掉追踪参数时必须留在原位，不能跟着被删。
+fn is_query_value_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '-' | '.'
+                | '_'
+                | '~'
+                | '!'
+                | '$'
+                | '&'
+                | '\''
+                | '('
+                | ')'
+                | '*'
+                | '+'
+                | ','
+                | ';'
+                | '='
+                | ':'
+                | '@'
+                | '/'
+                | '?'
+                | '%'
+        )
+}
+
+/// 追踪参数的值里，从哪儿开始不再是参数而是紧贴的正文（没有就是 `None`）。
+///
+/// 只认「以一个合法参数值字符开头、以非法字符结尾」这种尾巴：`utm_source=x看看`
+/// 的值是 `x看看`，正文是 `看看`。整段都是非 ASCII（`utm_source=看看`）时无法与
+/// 真正的非 ASCII 参数值区分，按参数值整段丢掉（保持旧口径）。
+fn trailing_prose_start(value: &str) -> Option<usize> {
+    let valid_len = value
+        .char_indices()
+        .take_while(|(_, c)| is_query_value_char(*c))
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    if valid_len == 0 || valid_len >= value.len() {
+        return None;
+    }
+    Some(valid_len)
+}
+
 /// 只改一个词里的 URL：没带追踪参数就原样返回 `None`。
 fn strip_tracking_in_word(word: &str) -> Option<String> {
     let q = word.find('?')?;
@@ -115,15 +175,31 @@ fn strip_tracking_in_word(word: &str) -> Option<String> {
     let query = &word[q + 1..hash];
     let frag = &word[hash..];
     let pairs: Vec<&str> = query.split('&').collect();
-    let kept: Vec<&str> = pairs
-        .iter()
-        .copied()
-        .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !is_tracking_key(&key)
-        })
-        .collect();
-    if kept.len() == pairs.len() {
+    let last_non_empty = pairs.iter().rposition(|p| !p.is_empty());
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = false;
+    let mut prose = "";
+    for (i, pair) in pairs.iter().copied().enumerate() {
+        // `?utm_source=x&` 这类尾随空项：丢掉追踪参数后不能留下一个孤零零的 `?`/`&`。
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+        if is_tracking_key(&key) {
+            removed = true;
+            // 被拆掉的参数若是最后一个，它值尾紧贴的正文（`x看看` 的 `看看`）要留下。
+            if Some(i) == last_non_empty {
+                if let Some((_, value)) = pair.split_once('=') {
+                    if let Some(cut) = trailing_prose_start(value) {
+                        prose = &value[cut..];
+                    }
+                }
+            }
+            continue;
+        }
+        kept.push(pair);
+    }
+    if !removed {
         return None;
     }
     let mut out = String::with_capacity(word.len());
@@ -132,6 +208,7 @@ fn strip_tracking_in_word(word: &str) -> Option<String> {
         out.push('?');
         out.push_str(&kept.join("&"));
     }
+    out.push_str(prose);
     out.push_str(frag);
     Some(out)
 }

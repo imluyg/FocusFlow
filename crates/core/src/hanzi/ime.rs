@@ -163,6 +163,25 @@ pub(crate) fn should_credit_ime_delta(
     delta > 0 && previous_unreadable_app == Some(current_unreadable_app)
 }
 
+/// 水杉增量在「轮询拍」与「读拍」之间的暂存：空闲拍只累加，等下一次真正的读拍
+/// （NoPattern 才使用）一次取走；暂停时清空（暂停期间的增量不补记）。
+#[derive(Debug, Default)]
+pub(crate) struct ImePending(u64);
+
+impl ImePending {
+    pub(crate) fn add(&mut self, delta: u64) {
+        self.0 = self.0.saturating_add(delta);
+    }
+
+    pub(crate) fn take(&mut self) -> u64 {
+        std::mem::take(&mut self.0)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = 0;
+    }
+}
+
 /// 从配置打开增补；未配置/值不是 metasequoia/找不到库时返回 None（不报错、不阻止主采集）。
 pub(crate) fn open_from_config() -> Option<MetasequoiaCjk> {
     let cfg = crate::config::instance();

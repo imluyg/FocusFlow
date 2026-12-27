@@ -1867,6 +1867,21 @@ fn metasequoia_cjk_stats_are_read_only_incremental_and_roll_over_safely() {
         "无增量当然不记"
     );
 
+    // 空闲拍攒下的增量：读拍之前只累加、不丢；暂停才清空。
+    use super::ime::ImePending;
+    let mut pending = ImePending::default();
+    pending.add(0);
+    pending.add(2);
+    pending.add(3);
+    assert_eq!(pending.take(), 5, "空闲拍攒下的增量不能在下一读拍前丢");
+    assert_eq!(pending.take(), 0, "取走一次就清空");
+    pending.add(u64::MAX);
+    pending.add(5);
+    assert_eq!(pending.take(), u64::MAX, "饱和累加不绕回");
+    pending.add(7);
+    pending.clear();
+    assert_eq!(pending.take(), 0, "暂停要丢掉暂停期间的增量");
+
     // 库不存在：只读打开失败返回 0，绝不创建文件。
     let mut absent = MetasequoiaCjk::new(missing.clone());
     assert_eq!(absent.poll_at(20261220), 0);
@@ -1898,6 +1913,51 @@ fn focus_element_change_forces_process_name_refresh_even_with_same_pid() {
     assert!(
         tail.contains("process_name(pid, force)"),
         "算出了 force 却没交给 process_name"
+    );
+}
+
+/// 空闲拍（`!read_due`）没有读焦点：不能把上一次 NoPattern 的归属状态清掉，也不能在
+/// 这里把本拍轮询到的水杉增量用掉——否则「普通键入超过 3 秒后鼠标点候选上屏」的
+/// 那批字会永久漏计。取增量必须发生在这之后的读拍里。
+#[test]
+fn idle_ticks_keep_the_ime_delta_and_attribution_until_a_read_tick() {
+    let src = include_str!("capture.rs").replace("\r\n", "\n");
+    let idle_at = src
+        .find("if !read_due {")
+        .expect("capture 主循环里的空闲拍分支不见了");
+    let idle_end = src[idle_at..]
+        .find("continue;")
+        .map(|n| idle_at + n)
+        .expect("空闲拍分支没有收尾");
+    let idle_branch = &src[idle_at..idle_end];
+    assert!(
+        !idle_branch.contains("ime_unreadable_app = None"),
+        "空闲拍不能清掉水杉增量的归属状态: {idle_branch}"
+    );
+    assert!(
+        !idle_branch.contains("ime_delta"),
+        "空闲拍不能把轮询到的增量在这里用掉: {idle_branch}"
+    );
+    let before = &src[..idle_at];
+    assert!(
+        before.contains("ime_pending.add("),
+        "轮询到的增量必须先存进 ime_pending"
+    );
+    assert!(
+        src[idle_end..].contains("let ime_delta = ime_pending.take();"),
+        "读拍要从 ime_pending 一次取走积下的增量"
+    );
+    assert!(
+        src.contains("ime_pending.clear();"),
+        "暂停分支要清掉暂停期间的增量"
+    );
+    // 读拍取走的那一份要真的交到 NoPattern 分支的归属闸上。
+    let credit = &src[src
+        .find("should_credit_ime_delta(")
+        .expect("NoPattern 分支的归属闸不见了")..];
+    assert!(
+        credit.contains("ime_delta,"),
+        "取走的增量要交给 should_credit_ime_delta"
     );
 }
 

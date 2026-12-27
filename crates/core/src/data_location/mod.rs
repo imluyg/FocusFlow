@@ -97,7 +97,7 @@ fn strangers_verdict(
     };
     let mut strangers: Vec<String> = names
         .into_iter()
-        .filter(|name| name != "data" && name != "backup")
+        .filter(|name| !is_migration_subdir(name))
         .collect();
     if strangers.is_empty() {
         return Ok(());
@@ -108,6 +108,17 @@ fn strangers_verdict(
         "目标目录里已经有别的内容（{}），请换一个空的或新建的文件夹",
         strangers.join(", ")
     ))
+}
+
+/// `data` / `backup` 是搬运自己的产物。Windows 的文件名大小写不敏感（`Data` 与
+/// `data` 是同一格目录），比对也要按同一口径折小写，否则合法目标会被当成"别的内容"。
+fn is_migration_subdir(name: &str) -> bool {
+    if cfg!(windows) {
+        let lower = name.to_ascii_lowercase();
+        lower == "data" || lower == "backup"
+    } else {
+        name == "data" || name == "backup"
+    }
 }
 
 /// 把 `src_root` 下的 `data/` 与 `backup/` 复制到 `dst_root` 的对应子目录。
@@ -283,6 +294,16 @@ fn guard_destination(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         if is_same_or_under(&dst, &inside) {
             return Err(format!(
                 "目标在当前数据目录内部（{}），请选一个外面的文件夹",
+                inside.display()
+            ));
+        }
+        // 反过来：目标的那棵子树把当前这棵源子树包在里面（典型是当前数据根叫 `data`，
+        // 目标选了它的上一级）。复制前的"留档目标旧文件"会把源文件当目标独有文件改名，
+        // 随后复制/核对/删源一路走完，新数据根里只剩 `.pre-switch-*` 留档、程序再也认不出。
+        if is_same_or_under(&inside, &dst.join(sub)) {
+            return Err(format!(
+                "目标（{}）会把当前数据子树（{}）包进去，迁移会改到源数据；请选一个与当前数据目录互不包含的文件夹",
+                dst_root.display(),
                 inside.display()
             ));
         }

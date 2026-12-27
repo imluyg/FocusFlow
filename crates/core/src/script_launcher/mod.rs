@@ -50,11 +50,13 @@ pub struct ScriptEntry {
     pub script_dir: String,
 }
 
+/// 顶层外壳：`scripts` 里每个元素先不解析成 `ScriptEntry`，好让**单个条目**的结构
+/// 错误（缺必填字段、字段类型写错、写错字段名）只废那一项，不拖垮同一份清单里的其他条目。
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestFile {
     #[serde(default)]
-    scripts: Vec<ScriptEntry>,
+    scripts: Vec<serde_json::Value>,
 }
 
 /// 一次读清单的结果：可用条目与不能接受的部分分开交出去，页面两样都要说。
@@ -161,11 +163,26 @@ pub fn load_manifest(path: &Path) -> LoadedScripts {
     };
 
     let mut seen: HashSet<String> = HashSet::new();
-    for (idx, entry) in parsed.scripts.into_iter().enumerate() {
-        let label = if entry.id.trim().is_empty() {
+    for (idx, raw_entry) in parsed.scripts.into_iter().enumerate() {
+        let id_hint = raw_entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let label = if id_hint.is_empty() {
             format!("第 {} 项", idx + 1)
         } else {
-            format!("第 {} 项（{}）", idx + 1, entry.id)
+            format!("第 {} 项（{}）", idx + 1, id_hint)
+        };
+        // 一条的结构解析失败只影响它自己：同清单里写着对的脚本必须照常可用。
+        let entry: ScriptEntry = match serde_json::from_value(raw_entry) {
+            Ok(entry) => entry,
+            Err(e) => {
+                out.problems
+                    .push(format!("{label}：JSON 解析失败：{e}，已忽略"));
+                continue;
+            }
         };
         if let Err(why) = validate_entry(&entry) {
             out.problems.push(format!("{label}：{why}，已忽略"));

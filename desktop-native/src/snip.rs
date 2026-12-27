@@ -3914,6 +3914,10 @@ mod tests {
             "arrow:50,50,200,50"
         );
         assert_eq!(dragged(1, (50, 50), (150, 150), &[]), "arrow:0,0,50,50");
+        // 从选区边框线上起笔朝外拖：夹取后两端点重合，不许落一笔零长度、看不见的箭头
+        // （旧实现用夹取前的距离判定，会留下 arrow:200,50,200,50 并占一次撤销）。
+        assert_eq!(dragged(1, (300, 150), (400, 150), &[]), "");
+        assert_eq!(dragged(1, (150, 300), (150, 400), &[]), "");
         assert_eq!(
             dragged(2, (100, 100), (103, 104), &[(1, 2), (3, 4)]),
             "pen:2"
@@ -4256,6 +4260,13 @@ mod tests {
         let arrow = mk(Shape::Arrow(10, 10, 90, 50), 3);
         assert!(mark_hit(&arrow, 12, 12));
         assert!(!mark_hit(&arrow, 200, 200));
+        // 箭头头部两翼画在线段包围盒之外（水平箭头 y=100±6 的翼尖），点翼线也要能选中
+        let horizontal = mk(Shape::Arrow(20, 100, 120, 100), 3);
+        assert!(
+            mark_hit(&horizontal, 109, 95),
+            "箭头头右翼在线段包围盒 y=[96,104] 之外，必须仍在命中区内"
+        );
+        assert!(mark_hit(&horizontal, 109, 105), "箭头头左翼同理");
         let pen = mk(Shape::Pen(vec![(5, 5), (50, 40)]), 3);
         assert!(mark_hit(&pen, 5, 5) && mark_hit(&pen, 50, 40) && !mark_hit(&pen, 300, 300));
         assert!(

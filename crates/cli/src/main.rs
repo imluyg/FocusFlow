@@ -114,7 +114,7 @@ fn command_will_use_data(args: &[String]) -> bool {
         return supplied == 1 && std::path::Path::new(&args[1]).is_dir();
     }
     if cmd == "--rename-device" {
-        return supplied == 2 && !args[1].trim().is_empty();
+        return supplied == 2 && valid_rename_pattern(&args[1]);
     }
     if cmd == "--restore" {
         return supplied == 1 && !args[1].trim().is_empty();
@@ -123,6 +123,12 @@ fn command_will_use_data(args: &[String]) -> bool {
         cmd,
         "--list-years" | "--list-backups" | "--reset" | "--vacuum" | "--backup"
     )
+}
+
+/// `--rename-device` 的匹配文本必须非空、非纯空白：空串是所有字符串的子串，
+/// 会被当成「匹配全部设备」；设备恰好一台时还会静默写进别名。
+fn valid_rename_pattern(pattern: &str) -> bool {
+    !pattern.trim().is_empty()
 }
 
 fn run(args: &[String]) -> i32 {
@@ -815,6 +821,13 @@ fn print_device_keys(_db: &db::Database, period: &str) -> i32 {
 /// 给设备取别名：匹配 device_key、展示名或自动名的子串（区分大小写不敏感）。
 /// 别名给空字符串表示还原为自动名。
 fn rename_device(pattern: &str, alias: &str) -> i32 {
+    // 与 `command_will_use_data` 同一口径：预检判为非法（不触发待办搬迁）的参数，
+    // 分派后也必须在这里拒绝，不能真去读设备、匹配全部并写别名。
+    if !valid_rename_pattern(pattern) {
+        eprintln!("匹配文本不能为空或纯空白：空串会匹配所有设备");
+        eprintln!("用法: --rename-device <匹配文本> <别名>");
+        return 1;
+    }
     // 这条是"读一遍统计再写别名"：读不全时给出的匹配结果本身就是残缺的，
     // 而用户会以为设备名改错了（不是没读到）。所以同样要先过这道闸。
     if let Err(e) = check_years_readable() {
@@ -1717,7 +1730,7 @@ mod tests {
         backup_outcome, cleanup_outcome, export_csv, export_html, export_target, import_report,
         max_args, parse_period, parse_stats_year, partial_read_note, period_window,
         print_list_years, print_stats, rank_tail_note, reject_partial_read, run, vacuum_outcome,
-        year_lookup, Period, YearLookup,
+        valid_rename_pattern, year_lookup, Period, YearLookup,
     };
     #[cfg(windows)]
     use super::{lock_native_for_reset, lock_native_for_restore, native_instance_names};
@@ -2108,6 +2121,21 @@ mod tests {
         assert_eq!(max_args("--reset"), Some(0));
         assert_eq!(max_args("--rename-device"), Some(2));
         assert_eq!(max_args("--nope"), None);
+    }
+
+    /// 空/纯空白的匹配文本是所有设备名的子串；预检把它判为非法，分派后也必须同样拒绝，
+    /// 不能在单设备数据目录上静默写别名。
+    #[test]
+    fn blank_rename_pattern_is_rejected_before_touching_the_data() {
+        assert!(!valid_rename_pattern(""));
+        assert!(!valid_rename_pattern("   \t "));
+        assert!(valid_rename_pattern("键盘"));
+        assert!(valid_rename_pattern("Keychron"));
+        assert_eq!(
+            run(&["--rename-device".into(), "   ".into(), "新名字".into()]),
+            1,
+            "纯空白匹配文本必须被拒"
+        );
     }
 
     /// `--import-legacy` 有错误时不许在 stdout 上说「完成」，也不许说「未发现数据」。

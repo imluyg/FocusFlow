@@ -262,6 +262,36 @@ fn strip_tracking_keeps_text_after_the_url_and_other_lines() {
     );
 }
 
+/// 追踪参数不该把紧贴它后面的正文/括号一起吞掉：`utm_source=x看看` 的正文是 `看看`，
+/// `[https://...?utm_source=x]` 的右括号也不是查询串的一部分。旧实现把 `?` 到词尾
+/// 整段当查询串重建，于是这一段人话随参数一起消失。
+#[test]
+fn strip_tracking_keeps_prose_and_brackets_glued_to_the_url() {
+    for (input, expect) in [
+        ("[https://e.com/p?utm_source=x]", "[https://e.com/p]"),
+        (
+            "打开https://e.com/p?utm_source=x看看",
+            "打开https://e.com/p看看",
+        ),
+        (
+            "https://e.com/p?utm_source=x（推荐）",
+            "https://e.com/p（推荐）",
+        ),
+        ("https://e.com/p?a=1&utm_source=x]", "https://e.com/p?a=1]"),
+        // 只有追踪参数、带尾随 `&`：不能留下一个孤零零的 `?`/`&`。
+        ("https://e.com/p?utm_source=x&", "https://e.com/p"),
+        ("https://e.com/p?a=1&utm_source=x&", "https://e.com/p?a=1"),
+        // 没有追踪参数的普通 URL 原样不动（哪怕带着尾随 `&`）。
+        ("https://e.com/p?a=1&", "https://e.com/p?a=1&"),
+    ] {
+        assert_eq!(
+            Transform::StripTracking.apply(input).unwrap(),
+            expect,
+            "{input}"
+        );
+    }
+}
+
 #[test]
 fn pretty_json_reports_invalid_input() {
     let got = Transform::PrettyJson.apply("{\"a\":1}").unwrap();
@@ -742,6 +772,36 @@ fn dib_bitfields_masks_map_channels() {
     dib.extend_from_slice(&[0x10, 0x20, 0x30, 0x00]);
     let (rgba, _, _) = dib_to_rgba(&dib).unwrap();
     assert_eq!(rgba, vec![0x30, 0x20, 0x10, 255]);
+}
+
+/// 三个掩码的 32bpp DIB：GlobalSize 给的缓冲区尾部常有零填充余量（4/8/12… 字节）。
+/// 旧实现用 `len >= 掩码后 4 字节 + 像素` 判断第四掩码，余量一够就把像素前 4 字节读成
+/// alpha 掩码、像素起点后移 4 字节，整张图错位。余量多少都不能影响解码结果。
+#[test]
+fn dib_bitfields_three_masks_ignore_trailing_buffer_padding() {
+    for pad in [4usize, 8, 12, 16] {
+        let mut dib = dib_header(1, 1, 32, 3);
+        dib.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib.extend_from_slice(&[0x10, 0x20, 0x30, 0x00]);
+        dib.extend(vec![0u8; pad]);
+        let (rgba, _, _) = dib_to_rgba(&dib).unwrap();
+        assert_eq!(
+            rgba,
+            vec![0x30, 0x20, 0x10, 255],
+            "尾部补 {pad} 字节余量不该被当成 alpha 掩码"
+        );
+    }
+    // 对照：真的带第四掩码（非标准但真实存在）仍要保留 alpha。
+    let mut with_alpha = dib_header(1, 1, 32, 3);
+    with_alpha.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+    with_alpha.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+    with_alpha.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+    with_alpha.extend_from_slice(&0xFF00_0000u32.to_le_bytes());
+    with_alpha.extend_from_slice(&[0x10, 0x20, 0x30, 0x80]);
+    let (rgba, _, _) = dib_to_rgba(&with_alpha).unwrap();
+    assert_eq!(rgba, vec![0x30, 0x20, 0x10, 0x80]);
 }
 
 #[test]

@@ -294,6 +294,46 @@ fn copy_data_tree_refuses_same_or_nested_destination() {
     assert!(!src.path().join("data/y").exists());
 }
 
+/// 目标是当前数据根的上一级（当前数据根叫 `data`，真实年度库在 `data/data/`）：
+/// 目标/data 正是当前源根，旧实现放行后在"留档目标旧文件"那一步把源文件改名成
+/// `.pre-switch-*`，复制/核对/删源却一路走完，新目录里只剩留档、程序认不出历史。
+/// 必须在动手之前就以「目标会把源数据子树包进去」拒绝。
+#[test]
+fn a_destination_containing_the_source_data_tree_is_refused_before_copying() {
+    let _lock = paths::test_app_dir_lock();
+    let app = paths::test_app_dir("gd_ancestor");
+    let src = app.path().join("data");
+    write_file(&src.join("data/focusflow_2026.db"), "history");
+    write_file(&src.join("backup/focusflow_2026.db"), "bk");
+
+    assert!(
+        validate_new_data_home(&src, app.path()).is_err(),
+        "目标不能把当前数据子树包进去"
+    );
+    let s = copy_data_tree(&src, app.path());
+    assert_eq!(s.copied, 0);
+    assert_eq!(s.errors.len(), 1, "一次拒绝只该有一条话: {:?}", s.errors);
+    assert_eq!(
+        std::fs::read_to_string(src.join("data/focusflow_2026.db")).unwrap(),
+        "history",
+        "源主库一个字都不能动"
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("backup/focusflow_2026.db")).unwrap(),
+        "bk"
+    );
+    let kept_aside: Vec<String> = std::fs::read_dir(&src)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".pre-switch-"))
+        .collect();
+    assert!(
+        kept_aside.is_empty(),
+        "拒绝之前不许把源文件改名留档: {kept_aside:?}"
+    );
+}
+
 /// 用户实测的那个手势：`data_home` 没设时程序目录**就是**数据根目录，而他选的
 /// `程序目录\123` 是一个正当的新数据根 —— 既不是同一个目录，也不在 `data/`、
 /// `backup/` 任何一棵子树里面。上一版的兜底判定的条件是"落在 src_root 里"，
@@ -825,6 +865,20 @@ fn an_unreadable_destination_is_not_reported_as_empty() {
         msg.contains("z00") && msg.contains("z05"),
         "截断后留前六个: {msg}"
     );
+}
+
+/// Windows 上 `Data` / `BACKUP` 与 `data` / `backup` 是同一格目录：它们是搬运自己的
+/// 产物，不能因为大小写不同被当成"目标里已经有别的内容"。
+#[cfg(windows)]
+#[test]
+fn windows_spelling_of_data_and_backup_is_not_a_stranger() {
+    let dst = std::path::Path::new("E:/wherever");
+    assert!(
+        strangers_verdict(Ok(vec!["Data".to_string(), "BACKUP".to_string()]), dst).is_ok(),
+        "Windows 的 Data/BACKUP 就是 data/backup"
+    );
+    // 不能放宽成"名字像就放行"：data2 仍是陌生内容。
+    assert!(strangers_verdict(Ok(vec!["data2".to_string()]), dst).is_err());
 }
 
 /// 接线腿：校验必须把 `read_dir` 的**结果**交给判据，不许再把失败折成空名单。
