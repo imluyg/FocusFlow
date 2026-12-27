@@ -876,6 +876,40 @@ fn a_clean_stop_still_writes_the_recovery_file_when_the_year_db_is_unwritable() 
     );
 }
 
+/// 写线程已经停了、末次落库又失败时，备份前的三态读数不能报「本来就没有要等的」。
+/// 那批增量只在恢复文件与 snapshot_taken 里；此时报 NoWriter 会让备份回执不告警，
+/// 用户以为补出来的那份拷贝含最新数据。
+#[test]
+fn a_stopped_writer_with_unlanded_deltas_is_not_reported_as_nothing_to_flush() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("writer_stopped_missed");
+    let w = start_writer(Duration::from_secs(3600));
+    register_panic_recovery(Arc::clone(&w));
+    let db_path = paths::year_db_path(chrono::Local::now().year());
+    if std::fs::metadata(&db_path).is_ok() {
+        std::fs::remove_file(&db_path).expect("删掉刚建好的年度库");
+    }
+    std::fs::create_dir_all(&db_path).expect("把年度库的位置做成目录");
+
+    let t0 = today_noon_ts();
+    for i in 0..7 {
+        w.record("A", t0 + i);
+    }
+    w.stop_and_wait();
+    assert!(!w.is_alive(), "前提：线程已退出，批次只能留在恢复里的快照");
+    assert_eq!(w.flush_seq(), 0, "夹具没生效：这一批居然落库了");
+
+    assert_eq!(
+        flush_for_backup(),
+        BatchFlush::Missed,
+        "已经停止但还有未落库增量时，备份必须知道自己少了这一批"
+    );
+    // 全局注册不能让下一条用例接着用到这个已停的写线程。
+    if let Ok(mut slot) = super::recovery::PANIC_WRITER.lock() {
+        *slot = None;
+    }
+}
+
 /// 第二次兜底快照必须连第一次取走的那一批一起带上，不许把带着它的那份文件盖掉。
 ///
 /// `snapshot_recovery(take=true)` 会把批次从 agg 挪进 `snapshot_taken`，此后它只剩

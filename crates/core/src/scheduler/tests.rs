@@ -816,6 +816,13 @@ fn changing_the_schedule_away_and_back_invalidates_the_launch_memo() {
     let new_gen = schedule_reset_gen(id);
     assert_ne!(new_gen, old_gen, "两次改时刻都必须推进复位代次");
 
+    // 同一段 A -> B -> A 也必须清掉退避表里属于旧配置的 given_up/失败计数：
+    // 否则改回原时刻后，旧代“永久拒绝”会继续压着这条已经重置过 last_run 的任务。
+    assert!(
+        take_backoff_resets().contains(&id),
+        "改过调度时刻的任务必须请求清退避；两次改回同一时刻也要清"
+    );
+
     // 库里 last_run 已被清空；改回原指纹也不能把上一代兜底捞回来。
     let current = get_all_tasks().into_iter().find(|t| t.id == id).unwrap();
     assert_eq!(current.last_run, None, "改时刻会清空库里的上次执行");

@@ -36,6 +36,9 @@ pub(crate) fn md_cell(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        // 反斜杠自己也要转义：原文 `\|` 只换竖线会变成 `\\|`，Markdown 先把
+        // `\\` 读成字面反斜杠，后面的竖线仍被当成列分隔符。
+        .replace('\\', "\\\\")
         .replace('|', "\\|")
         .replace(['\r', '\n'], " ")
 }

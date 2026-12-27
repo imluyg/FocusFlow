@@ -712,7 +712,10 @@ pub fn get_alltime_max_day() -> AlltimeMaxDay {
             Some(YearMaxDay::Read { top, days }) => {
                 active_days += days.max(0);
                 if let Some((dk, c)) = top {
-                    if best.is_none_or(|(_, bc)| c > bc) {
+                    // 并列要取较早那天：与 `year_max_day_in_conn` 的
+                    // `ORDER BY count DESC, date_key ASC` 同一条规则。年份是降序
+                    // 遍历的，只比 `c > bc` 会把并列判给较晚的年份。
+                    if best.is_none_or(|(bdk, bc)| c > bc || (c == bc && dk < bdk)) {
                         best = Some((dk, c));
                     }
                 }

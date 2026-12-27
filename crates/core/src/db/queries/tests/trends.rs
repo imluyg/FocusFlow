@@ -515,6 +515,41 @@ fn the_alltime_day_count_adds_up_across_years_and_skips_zero_days() {
     assert_eq!(got.max_day.map(|(_, c)| c), Some(5));
 }
 
+/// 跨年最高单日并列时必须与单年度查询同一条规则：取最早的那一天。
+/// 年份列表是降序遍历，原实现只在 `c > bc` 时更新，等于把并列判给了较晚的年份。
+#[test]
+fn alltime_max_day_tie_across_years_picks_the_earliest_date() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("q_alltime_tie");
+    let y_now = chrono::Local::now().year();
+    let y_prev = y_now - 1;
+    let new_day = chrono::NaiveDate::from_ymd_opt(y_now, 1, 2).unwrap();
+    let old_day = chrono::NaiveDate::from_ymd_opt(y_prev, 12, 31).unwrap();
+    for (year, day) in [(y_now, new_day), (y_prev, old_day)] {
+        let conn = connection::open_rw(&paths::year_db_path(year)).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts(date_key, count) VALUES (?1, 7)",
+            [day_key_of_date(day)],
+        )
+        .unwrap();
+    }
+    invalidate_years_cache();
+    connection::clear_ro_cache();
+
+    let got = get_alltime_max_day();
+    assert!(
+        got.unreadable.is_empty(),
+        "夹具前提：两个库都读得动，实得 {:?}",
+        got.unreadable
+    );
+    assert_eq!(
+        got.max_day,
+        Some((old_day.format("%Y-%m-%d").to_string(), 7)),
+        "并列最高单日要取较早的那一天，而不是年份倒序遍历先遇到的那一天"
+    );
+}
+
 /// 「没有这张表」是真答案，「有表但查询失败」不是。
 #[test]
 fn a_missing_aggregate_table_is_an_answer_but_a_failed_query_is_not() {

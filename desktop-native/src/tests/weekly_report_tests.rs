@@ -12,6 +12,10 @@ fn the_weekly_markdown_escapes_cells_from_external_data() {
     assert_eq!(md_cell("<img src=x>"), "&lt;img src=x&gt;");
     assert_eq!(md_cell("A&B"), "A&amp;B");
     assert_eq!(md_cell("两行\n名字"), "两行 名字");
+    // 原文里反斜杠紧挨竖线时，只把竖线换成 `\|` 会留下 `\\|`：Markdown 先把
+    // `\\` 读成字面反斜杠，后面的竖线仍是列分隔符，整行表格照样被拆列。
+    // 反斜杠必须先自己转义成 `\\`，再转义竖线。
+    assert_eq!(md_cell("a\\|b"), "a\\\\\\|b");
 
     // 生产段三处表格（键名 / 应用名 / 设备名）都要过它，外加"最高单日"那一句。
     let src = crate::src_scan_util::prod_src_without_ui();

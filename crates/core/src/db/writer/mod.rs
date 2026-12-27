@@ -817,6 +817,16 @@ impl DbWriter {
         self.state.alive.load(Ordering::Relaxed)
     }
 
+    /// 停止后的兜底快照里是否还留着没落库的增量。
+    pub fn has_unlanded_snapshot(&self) -> bool {
+        !self
+            .state
+            .snapshot_taken
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     /// `stop()` 之后继续等到线程真的退出（最多 10 秒）。
     ///
     /// `stop()` 只等 3 秒，超时就先写恢复文件再返回 —— 那时线程可能还在做
@@ -876,10 +886,16 @@ pub fn flush_for_backup() -> BatchFlush {
     let Some(w) = writer else {
         return BatchFlush::NoWriter;
     };
-    // 线程已经停了（退出收尾、或采集刚关掉）：再发一次 flush 只会白等 3 秒，
-    // 而那批增量在 `stop()` 里已经做过兜底 —— 这一档不算"少了最后一批"。
+    // 线程已经停了（退出收尾、或采集刚关掉）：再发一次 flush 只会白等 3 秒。
+    // 但 `stop()` 的兜底可能真的接住了一批没落库的增量（年度库写不进去、库被占着
+    // 导致末次 flush 失败）：这时备份里没有这批，必须像存活的线程超时一样报 Missed，
+    // 不能当成“本来就没有增量要等”。
     if !w.is_alive() {
-        return BatchFlush::NoWriter;
+        return if w.has_unlanded_snapshot() {
+            BatchFlush::Missed
+        } else {
+            BatchFlush::NoWriter
+        };
     }
     if w.flush_confirmed(true) {
         BatchFlush::Landed
