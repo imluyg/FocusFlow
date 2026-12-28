@@ -399,6 +399,17 @@ fn clearing_a_numeric_setting_writes_its_default_not_a_parse_error() {
         committed_setting_value(2, "rest", "abc", "50").is_err(),
         "浮点项的垃圾文本必须仍报不是数字"
     );
+    for text in ["NaN", "nan", "inf", "-inf", "infinity"] {
+        assert!(
+            committed_setting_value(2, "listener", text, "0.25").is_err(),
+            "浮点项不能把 {text:?} 当有效数字写进配置：界面会显示 NaN/inf，运行侧还只能另兜底"
+        );
+    }
+    assert_eq!(
+        committed_setting_value(2, "listener", "1e300", "0.25"),
+        Ok("1e300".to_string()),
+        "有限的大数仍是可解析的浮点，不该被 NaN/inf 的判据误伤"
+    );
 
     // 热键空串是「这条不注册」，写空而不是写回默认组合。
     assert_eq!(

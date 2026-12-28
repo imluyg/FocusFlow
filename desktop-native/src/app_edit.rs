@@ -362,6 +362,9 @@ impl App {
 /// - 空串：热键组＝空（这条不注册）；其余项＝该行默认值 —— 「清空 = 恢复默认」对
 ///   数值项（kind 1/2）同样成立，不能先拿空串去 `parse` 然后报「不是数字」。
 /// - 非空数值项先验数，解析不了回 `Err(())`：界面提示「设置没有改」且不写。
+///   浮点项还要求是**有限值**：Rust 的 `f64::from_str` 认 `NaN`/`inf`/`-inf`，
+///   写进 config.ini 后 `get_float` 会原样读回，界面显示 NaN、运行侧只能各自兜底；
+///   录入这一步就该按「不是数字」拒绝。
 pub(crate) fn committed_setting_value(
     kind: u8,
     section: &str,
@@ -373,7 +376,7 @@ pub(crate) fn committed_setting_value(
     }
     let numeric_ok = match kind {
         1 => value.parse::<i64>().is_ok(),
-        2 => value.parse::<f64>().is_ok(),
+        2 => value.parse::<f64>().is_ok_and(|v| v.is_finite()),
         _ => true,
     };
     if numeric_ok {
