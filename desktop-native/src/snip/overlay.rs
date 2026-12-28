@@ -39,6 +39,11 @@ pub(super) unsafe extern "system" fn overlay_proc(
                 if let Ok(mut s) = SNIP.lock() {
                     s.last_input = Some(Instant::now());
                 }
+                // 点到父窗口（工具条或画布）之前，先把还挂着的文字框收尾：有字按失焦
+                // 提交成标注，空框直接销毁。否则空 EDIT 留在原处，焦点和后续 Ctrl+Z /
+                // Delete 仍归它，工具条已经切到别的工具也照样吃键；保存时还会按旧的
+                // `text_at` 把字落成一笔当前工具根本不该有的标注。
+                finish_open_text_edit(hwnd);
                 let press = SNIP
                     .lock()
                     .map(|s| {
@@ -857,6 +862,32 @@ pub(super) unsafe fn discard_text_edit_before_reselect() {
                 s.text_at = (0, 0);
             }
         }
+    }
+}
+
+/// 父窗口被点到（切换工具、点工具条或画布）时，把当前文字框按失焦口径收尾。
+///
+/// 非空内容提交成标注，空框直接丢弃；收完把焦点还给覆盖层，后面的 Ctrl+Z / Delete
+/// 等快捷键才能落回标注逻辑，而不是被已经不该存在的 EDIT 吞掉。
+pub(super) unsafe fn finish_open_text_edit(overlay: HWND) {
+    unsafe {
+        let (old, at) = SNIP
+            .lock()
+            .map(|s| (s.text_edit, s.text_at))
+            .unwrap_or((0, (0, 0)));
+        if old == 0 {
+            return;
+        }
+        let h = HWND(old as *mut core::ffi::c_void);
+        let keep = GetWindowTextLengthW(h) > 0;
+        finish_text_edit(h, at, keep);
+        if let Ok(mut s) = SNIP.lock() {
+            if s.text_edit == old {
+                s.text_edit = 0;
+                s.text_at = (0, 0);
+            }
+        }
+        let _ = SetFocus(Some(overlay));
     }
 }
 

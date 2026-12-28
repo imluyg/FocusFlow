@@ -917,21 +917,23 @@ pub fn notify_changed() {
 
 /// 隐藏弹窗的唯一入口。顺手停掉"抢前台"重试定时器：只 `ShowWindow(SW_HIDE)`
 /// 会让那个定时器继续每 80ms 抢一次前台，用户看不到窗却觉得键盘被抢走。
+///
+/// 列表正文、收藏与统计也在这里放下：隐藏入口不止 `hide_inner` 一条，成功复制后
+/// 直接隐藏、菜单开着时点去别处也都会走这里。放下后 `reveal()` 会重查，窗口复用
+/// 不等于数据要继续背着；顺带清掉附属库连接池里那几 MB 页缓存。
 fn hide_palette(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), ACTIVATE_TIMER);
         let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    if with_state(hwnd, |st| st.release_data()).unwrap_or(false) {
+        focusflow_core::db::connection::clear_aux_cache();
     }
 }
 
 fn hide_inner(hwnd: HWND, restore_focus: bool) {
     let prev = with_state(hwnd, |st| st.prev_fg).unwrap_or_default();
     hide_palette(hwnd);
-    // 收起就把列表放下（见 State::release_data）：窗口是复用的，下一次 reveal()
-    // 本来就会重查一遍。附带把附属库连接池清掉 —— 那 500 条正文还在 SQLite 页缓存里。
-    if with_state(hwnd, |st| st.release_data()).unwrap_or(false) {
-        focusflow_core::db::connection::clear_aux_cache();
-    }
     if restore_focus
         && !prev.0.is_null()
         && prev != hwnd
@@ -1445,9 +1447,9 @@ mod tests {
     fn hiding_the_popup_releases_its_history() {
         let src = prod_src();
         let at = src
-            .find("fn hide_inner(hwnd: HWND, restore_focus: bool)")
-            .expect("hide_inner 不见了");
-        let body = &src[at..at + src[at..].find("\n}").expect("hide_inner 函数体没收尾")];
+            .find("fn hide_palette(hwnd: HWND)")
+            .expect("hide_palette 不见了");
+        let body = &src[at..at + src[at..].find("\n}").expect("hide_palette 函数体没收尾")];
         assert!(
             body.contains("release_data()"),
             "收起弹窗不再放下历史：按一次热键就多背最多 8 MB"
@@ -1455,6 +1457,11 @@ mod tests {
         assert!(
             body.contains("clear_aux_cache()"),
             "没清附属库连接池：SQLite 页缓存里那几 MB 正文还挂着"
+        );
+        assert_eq!(
+            src.matches("ShowWindow(hwnd, SW_HIDE)").count(),
+            1,
+            "隐藏只能走 hide_palette 这一条路，绕过它的入口会漏掉 release_data/清连接池"
         );
 
         let at = src

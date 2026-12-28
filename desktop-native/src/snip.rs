@@ -3905,6 +3905,37 @@ mod tests {
         );
     }
 
+    /// 切工具/点工具条前必须收掉还挂着的文字框：空框直接丢，有字按失焦提交。
+    /// 否则空 EDIT 会带着焦点留在屏上，Ctrl+Z / Delete 被它吃掉，切工具也不生效。
+    #[test]
+    fn clicking_outside_a_text_edit_finishes_it_before_the_toolbar_action() {
+        let overlay = include_str!("snip/overlay.rs");
+        let down = &overlay[overlay
+            .find("WM_LBUTTONDOWN =>")
+            .expect("WM_LBUTTONDOWN 分支不见了")..];
+        let finish_at = down
+            .find("finish_open_text_edit(hwnd);")
+            .expect("点父窗口前没先收文字框");
+        let press_at = down.find("let press = SNIP").expect("Press 判定不见了");
+        assert!(
+            finish_at < press_at,
+            "必须先收掉文字框，再判这次点击落在工具条/画布哪个动作上"
+        );
+        let helper = &overlay[overlay
+            .find("pub(super) unsafe fn finish_open_text_edit")
+            .expect("finish_open_text_edit 不见了")..];
+        let helper = &helper[..helper
+            .find("pub(super) fn text_edit_box")
+            .expect("finish_open_text_edit 没收尾")];
+        assert!(
+            helper.contains("GetWindowTextLengthW(h) > 0")
+                && helper.contains("finish_text_edit(h, at, keep)")
+                && helper.contains("s.text_edit = 0;")
+                && helper.contains("SetFocus(Some(overlay))"),
+            "收尾 helper 必须按有没有字决定保留、清 text_edit 并把焦点还给覆盖层"
+        );
+    }
+
     /// 拖一笔成什么形状；空串 = 这一笔不落。选区固定成 200x200 在 (100,100)。
     fn dragged(tool: u8, a: (i32, i32), b: (i32, i32), pts: &[(i32, i32)]) -> String {
         let sel = (100, 100, 300, 300);
