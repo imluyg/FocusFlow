@@ -939,6 +939,61 @@ fn the_archive_still_asks_the_source_year_in_three_states() {
     );
 }
 
+/// 旧年度库缺设备两张表（2026-09-21 之前的形态）时，归档探测不能因此整轮失败：
+/// 归档自己要先补 schema，再遍历 DATA_TABLES 探最早日期；否则往年行留在错误年份的
+/// 库里，按日期查询找不到，而启动稍后的设备键迁移补表时归档检查已经结束。
+#[test]
+fn archiving_self_upgrades_a_source_missing_device_tables() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("archive_old_schema");
+    let source_year = Local::now().year() - 1;
+    let stale_year = source_year - 1;
+    let stale_dk =
+        queries::day_key_of_date(NaiveDate::from_ymd_opt(stale_year, 6, 1).expect("date"));
+    let path = paths::year_db_path(source_year);
+    {
+        let conn = connection::open_rw(&path).expect("建源库");
+        connection::ensure_schema(&conn, source_year).expect("建表");
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (?1, 9)",
+            [stale_dk],
+        )
+        .expect("插一行往年聚合");
+        conn.execute("DROP TABLE device_key_counts", [])
+            .expect("退回旧形态");
+        conn.execute("DROP TABLE device_counts", [])
+            .expect("退回旧形态");
+        let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
+    }
+    assert!(
+        !connection::table_exists_readonly(&path, "device_counts"),
+        "夹具前提：device_counts 确实不在了"
+    );
+    queries::invalidate_years_cache();
+
+    let (migrated, logs) = crate::logger::capture_logs(|| archive_stale_years(source_year));
+    assert!(migrated, "旧库缺设备表时归档仍应成功；logs={logs:?}");
+    assert_eq!(
+        sum_of_day(paths::year_db_path(stale_year), stale_dk),
+        9,
+        "往年的行要真的迁到对应年份库"
+    );
+    assert_eq!(
+        sum_of_day(path.clone(), stale_dk),
+        0,
+        "源库里不能继续留着已归档的行"
+    );
+    assert!(
+        connection::table_exists_readonly(&path, "device_counts")
+            && connection::table_exists_readonly(&path, "device_key_counts"),
+        "归档应先把旧库缺的设备两张表补上"
+    );
+    assert!(
+        !logs.iter().any(|l| l.contains("探测失败")),
+        "补表后不能再报探测失败: {logs:?}"
+    );
+}
+
 /// 序号**超出可换算范围**时仍然要出声并跳过这一轮。负数如今解得开了，这一支只剩
 /// 「真的猜不出年份」那种脏值：宁可留着不迁，也不替它编一个年份 —— 归档是破坏性的，
 /// 搬错一年就等于把数据写进另一本账。

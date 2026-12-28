@@ -211,6 +211,10 @@ fn run(args: &[String]) -> i32 {
                 eprintln!("用法: --stats <天数|today|all>");
                 return 1;
             }
+            if let Err(e) = parse_period(&args[1]) {
+                eprintln!("{e}");
+                return 1;
+            }
             let db = db::Database::init_readonly();
             print_stats(&db, &args[1])
         }
@@ -239,15 +243,24 @@ fn run(args: &[String]) -> i32 {
                 eprintln!("用法: --devices <天数|today|all>");
                 return 1;
             }
+            if let Err(e) = parse_period(&args[1]) {
+                eprintln!("{e}");
+                return 1;
+            }
             let db = db::Database::init_readonly();
             print_devices(&db, &args[1])
         }
         "--device-keys" => {
+            let period = args.get(1).map(String::as_str).unwrap_or("all");
+            if let Err(e) = parse_period(period) {
+                eprintln!("{e}");
+                return 1;
+            }
             let db = db::Database::init_readonly();
             // `[周期]` 写在帮助里就必须真的起作用：旧代码根本不读 args[1]，
             // `--device-keys 7` 与 `--device-keys 乱写` 都安静地给出**全量**口径，
             // 而这条命令的用途是"照着数字去手改别名"—— 数错的就是改错设备。
-            print_device_keys(&db, args.get(1).map(String::as_str).unwrap_or("all"))
+            print_device_keys(&db, period)
         }
         "--rename-device" => {
             if args.len() < 3 {
@@ -265,12 +278,17 @@ fn run(args: &[String]) -> i32 {
                 eprintln!("  周期省略时 = 总计（与旧版行为一致）");
                 return 1;
             }
+            if let Err(e) = export_target(&args[1]) {
+                eprintln!("{e}");
+                return 1;
+            }
+            let period = args.get(2).map(String::as_str).unwrap_or("all");
+            if let Err(e) = parse_period(period) {
+                eprintln!("{e}");
+                return 1;
+            }
             let db = db::Database::init_readonly();
-            export(
-                &db,
-                &args[1],
-                args.get(2).map(|s| s.as_str()).unwrap_or("all"),
-            )
+            export(&db, &args[1], period)
         }
         "--reset" => {
             let db = db::Database::init_readonly();
@@ -360,12 +378,20 @@ fn run(args: &[String]) -> i32 {
                 eprintln!("用法: --apps <天数|today|all>");
                 return 1;
             }
+            if let Err(e) = parse_period(&args[1]) {
+                eprintln!("{e}");
+                return 1;
+            }
             let db = db::Database::init_readonly();
             print_apps(&db, &args[1])
         }
         "--hours" => {
             if args.len() < 2 {
                 eprintln!("用法: --hours <天数|today|all>");
+                return 1;
+            }
+            if let Err(e) = parse_period(&args[1]) {
+                eprintln!("{e}");
                 return 1;
             }
             let db = db::Database::init_readonly();

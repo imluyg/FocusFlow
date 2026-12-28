@@ -154,6 +154,19 @@ pub fn archive_stale_years(source_year: i32) -> bool {
             return false;
         }
     }
+    // 旧版年度库可能只有四张数据表（2026-09-21 之前没有设备两张表）。归档探测
+    // `min_stale_date_key` 会遍历全部 DATA_TABLES，缺表就整轮报「探测失败」并跳过；
+    // 清理路径早已在探测前补表，归档这里也要先补齐（幂等；失败仍按本轮跳过并出声）。
+    // 不补的话，这批往年数据会一直留在错误年份的库里，按日期查询找不到，
+    // 而启动稍后的设备键迁移虽然会补表，归档检查已经结束，必须再重启一次。
+    if let Err(e) = connection::open_rw(&source_path)
+        .and_then(|conn| connection::ensure_schema(&conn, source_year))
+    {
+        tracing::error!(
+            "{source_year} 年库初始化失败，本轮归档跳过（未做任何改动，下次启动再试）: {e}"
+        );
+        return false;
+    }
     // 先查出需要迁移的年份及各年起始 date_key（用源库自己的连接查，不依赖猜测）
     let y0 = queries::day_key_of_date(NaiveDate::from_ymd_opt(source_year, 1, 1).expect("date"));
     let min_dk: Option<i64> = match connection::open_ro(&source_path)
