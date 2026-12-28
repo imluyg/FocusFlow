@@ -117,7 +117,7 @@ fn command_will_use_data(args: &[String]) -> bool {
         return supplied == 2 && valid_rename_pattern(&args[1]);
     }
     if cmd == "--restore" {
-        return supplied == 1 && !args[1].trim().is_empty();
+        return supplied == 1 && restore_argument_shape_ok(&args[1]);
     }
     matches!(
         cmd,
@@ -129,6 +129,40 @@ fn command_will_use_data(args: &[String]) -> bool {
 /// 会被当成「匹配全部设备」；设备恰好一台时还会静默写进别名。
 fn valid_rename_pattern(pattern: &str) -> bool {
     !pattern.trim().is_empty()
+}
+
+/// 备份时间戳的形状：`YYYYMMDD_HHMMSS`，毫秒可多几位数字。
+///
+/// 只做纯文本判定，不碰磁盘；因此既能拦住明显写错的参数、避免它们先触发待办数据搬迁，
+/// 也不会因为搬迁前备份目录还没就位而把合法参数误判成非法。
+fn backup_stamp_shape_ok(s: &str) -> bool {
+    let Some((date, time)) = s.split_once('_') else {
+        return false;
+    };
+    date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+        && time.len() >= 6
+        && time.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `--restore` 的参数是不是一个可能成功的形状。
+///
+/// 与 [`restore_stamp_from_arg`] 共用「什么算路径」的判据：路径形态要求文件名能解析出
+/// 备份时间戳；时间戳形态要求符合备份命名数字格式。真正「是不是 backup/ 里的文件」
+/// 仍由 `restore_stamp_from_arg` 在磁盘上核对，这里不抢先读盘。
+fn restore_argument_shape_ok(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let looks_like_path =
+        trimmed.contains('\\') || trimmed.contains('/') || trimmed.ends_with(".db");
+    if looks_like_path {
+        focusflow_core::db::maintenance::stamp_of_backup_file(std::path::Path::new(trimmed))
+            .is_some()
+    } else {
+        backup_stamp_shape_ok(trimmed)
+    }
 }
 
 fn run(args: &[String]) -> i32 {
@@ -1423,6 +1457,11 @@ fn restore_stamp_from_arg(arg: &str) -> Result<String, String> {
     let looks_like_path =
         trimmed.contains('\\') || trimmed.contains('/') || trimmed.ends_with(".db");
     if !looks_like_path {
+        if !backup_stamp_shape_ok(trimmed) {
+            return Err(format!(
+                "认不出时间戳「{trimmed}」：请用 --list-backups 印出的时间戳，或 backup/ 目录里的一份备份文件名"
+            ));
+        }
         return Ok(trimmed.to_string());
     }
     let backup = focusflow_core::paths::backup_dir();
@@ -3100,6 +3139,13 @@ mod tests {
             "20260101_120000"
         );
         assert!(restore_stamp_from_arg("   ").is_err(), "空时间戳要拒绝");
+        assert!(
+            restore_stamp_from_arg("not-a-stamp").is_err(),
+            "形状不对的时间戳要在读盘前直接拒绝"
+        );
+        assert!(crate::restore_argument_shape_ok("20260101_120000123"));
+        assert!(!crate::restore_argument_shape_ok("20260101_120000_bad"));
+        assert!(!crate::restore_argument_shape_ok("missing.db"));
     }
 
     /// 两条新命令的记账：参数上限登记了、分派臂接了，而 `--restore` 必须先占锁、

@@ -87,7 +87,7 @@ fn help_does_not_trigger_a_pending_data_migration() {
 
 #[test]
 fn typo_missing_and_excess_arguments_do_not_trigger_migration() {
-    let cases: [&[&str]; 10] = [
+    let cases: [&[&str]; 13] = [
         &["--nope"],
         &["--stats"],
         &["--cleanup"],
@@ -98,6 +98,9 @@ fn typo_missing_and_excess_arguments_do_not_trigger_migration() {
         &["--export", "pdf"],
         &["--rename-device", "", "新名字"],
         &["--rename-device", "   ", "新名字"],
+        &["--restore", "not-a-stamp"],
+        &["--restore", "missing.db"],
+        &["--restore", "outside\\missing.txt"],
     ];
     for (i, args) in cases.iter().enumerate() {
         let scratch = scratch(&format!("bad_args_migration_{i}"));
