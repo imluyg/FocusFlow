@@ -356,6 +356,44 @@ fn other_inputs_cancel_the_clear_categories_arming() {
     }
 }
 
+/// 行内编辑框只靠 Enter/Esc/点击外部收尾（宿主失焦不提交）。右键、标题栏点击和
+/// 从别的窗口切回主窗都会把焦点从编辑宿主拿走；这三条路必须像左键一样先提交并收起，
+/// 否则 EDIT 留在屏上却收不到键盘输入，Esc/Enter 也被 edit_target 挡住。
+#[test]
+fn right_click_title_bar_and_refocus_finish_an_open_inline_edit() {
+    let prod = crate::src_scan_util::prod_src();
+    for (start, end, why) in [
+        ("WM_RBUTTONDOWN =>", "WM_CTLCOLOREDIT =>", "右键"),
+        (
+            "WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN =>",
+            "WM_DESTROY =>",
+            "标题栏/边框点击",
+        ),
+    ] {
+        let at = prod
+            .find(start)
+            .unwrap_or_else(|| panic!("{why} 分支不见了"));
+        let tail = &prod[at..];
+        let end_at = tail.find(end).unwrap_or_else(|| panic!("{why} 分支没收尾"));
+        let body = &tail[..end_at];
+        assert!(
+            body.contains("app.finish_edit(hwnd, true);"),
+            "{why} 会夺走编辑框焦点，却没有先提交并收起行内编辑"
+        );
+    }
+    let at = prod
+        .find("WM_SETFOCUS =>")
+        .expect("主窗重新拿到焦点的分支不见了");
+    let tail = &prod[at..];
+    let end_at = tail
+        .find("WM_KILLFOCUS =>")
+        .expect("WM_SETFOCUS 分支没收尾");
+    assert!(
+        tail[..end_at].contains("app.finish_edit(hwnd, true);"),
+        "切回主窗时必须收掉失焦的行内编辑"
+    );
+}
+
 /// 设置页数值项「清空＝恢复默认」：空串不能再先被数字校验挡成「不是数字」。
 ///
 /// `finish_edit` 对 kind=1（整数，如 goal.daily_keys）与 kind=2（浮点，如 rest.after_minutes）

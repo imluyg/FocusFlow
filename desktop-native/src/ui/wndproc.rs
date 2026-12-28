@@ -913,6 +913,11 @@ pub(crate) unsafe extern "system" fn wndproc(
             // 右键压在"被截断的那一格"上 = 复制它的全文（提示框里看到什么就复制什么）。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
                 app.cats_clear_armed = false;
+                // 右键同样会激活主窗、把键盘焦点从行内编辑宿主拿走；不先收掉的话，
+                // 编辑框留在屏幕上却再也收不到按键，Esc 也会被 edit_target 挡住。
+                if app.edit_target.is_some() {
+                    app.finish_edit(hwnd, true);
+                }
                 // 应用排行上先问归类菜单：压在行上就开菜单，不落到下面那条复制路上。
                 let s = app.scale(hwnd);
                 let x = (l.0 & 0xFFFF) as u16 as i16 as f32 / s;
@@ -1215,6 +1220,17 @@ pub(crate) unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        // 从别的窗口/任务栏切回主窗时，行内编辑宿主已经丢了键盘焦点，而它的
+        // WM_KILLFOCUS 刻意不提交（见 edit_host 里“刚建出来会收到假失焦”的注释）。
+        // 主窗重新拿到焦点就按“点了编辑框外面”处理：提交并收起，别留一个收不到按键的半开框。
+        WM_SETFOCUS => {
+            if let Some(app) = unsafe { app_ptr(hwnd) } {
+                if app.edit_target.is_some() {
+                    app.finish_edit(hwnd, true);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
         // 录入态下焦点被抢走 ⇒ 当场取消。屏上写着"请按下组合"而键打到别的应用，
         // 是这一族里最容易让人以为"程序吃了我一下键"的形状。
         WM_KILLFOCUS => {
@@ -1408,6 +1424,10 @@ pub(crate) unsafe extern "system" fn wndproc(
             // 标题栏/边框上的点击不进客户区 on_click：同样算是离开了那颗待确认的按钮。
             if let Some(app) = unsafe { app_ptr(hwnd) } {
                 app.cats_clear_armed = false;
+                // 标题栏/边框点击也会激活主窗、夺走编辑宿主的焦点。
+                if app.edit_target.is_some() {
+                    app.finish_edit(hwnd, true);
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, w, l) }
         }
