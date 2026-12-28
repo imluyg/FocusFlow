@@ -1041,7 +1041,7 @@ fn adding_a_duplicate_category_says_why() {
     let (_lock, _tmp) = setup("acc_r10_dup");
     let mut p = AccountingPanel::new();
     p.action("open_manage");
-    p.set_field("m_name", "食品饮料");
+    p.set_field("m_add_name", "食品饮料");
     p.action("m_add_cat");
     assert!(
         p.result_text.starts_with("添加分类失败："),
@@ -1064,7 +1064,7 @@ fn adding_a_category_with_unreadable_db_says_why() {
     std::fs::create_dir_all(accounting::db_path()).expect("把库落点占成目录");
     let mut p = AccountingPanel::new();
     p.action("open_manage");
-    p.set_field("m_name", "新分类");
+    p.set_field("m_add_name", "新分类");
     p.action("m_add_cat");
     assert!(
         p.result_text.starts_with("添加分类失败："),
@@ -1177,12 +1177,12 @@ fn adding_a_category_validates_then_selects_it() {
     let (_lock, _tmp) = setup("acc_manage_add");
     let mut p = AccountingPanel::new();
     p.action("open_manage");
-    p.set_field("m_name", "  ");
+    p.set_field("m_add_name", "  ");
     p.action("m_add_cat");
     assert_eq!(p.result_text, "分类名不能是空的（也别只打空格）");
 
-    p.set_field("m_name", "测试类");
-    p.set_field("m_type", "income");
+    p.set_field("m_add_name", "测试类");
+    p.set_field("m_add_type", "income");
     p.action("m_add_cat");
     assert_eq!(p.result_text, "分类 [测试类] 已添加");
     assert_eq!(p.m_cat, "测试类", "建完就选中它");
@@ -1190,6 +1190,123 @@ fn adding_a_category_validates_then_selects_it() {
     assert!(all
         .iter()
         .any(|c| c.name == "测试类" && c.ctype == "income"));
+}
+
+/// 添加分类不能沿用上一次编辑分类的名称/类型：编辑弹窗与新增弹窗共用草稿时，
+/// 改完/取消一个支出分类后新增，新分类会悄悄落成「支出」，而默认应是「双向」。
+#[test]
+fn adding_a_category_after_editing_another_uses_fresh_defaults() {
+    let (_lock, _tmp) = setup("acc_manage_add_fresh_defaults");
+    let mut p = AccountingPanel::new();
+    p.action("open_manage");
+    p.action("m_edit_cat_sel食品饮料");
+    assert_eq!(p.m_type, "expense", "夹具前提：编辑弹窗读到了支出类型");
+    p.action("m_cancel_edit_cat");
+    assert_eq!(p.m_add_name, "", "取消编辑后新增弹窗不该预填旧分类名");
+    assert_eq!(p.m_add_type, "both", "取消编辑后新增弹窗必须回到默认类型");
+    p.set_field("m_add_name", "宠物");
+    p.action("m_add_cat");
+    assert_eq!(p.result_text, "分类 [宠物] 已添加");
+    assert_eq!(
+        accounting::category_type("宠物"),
+        crate::accounting::CategoryType::Value("both".to_string()),
+        "没改类型的新分类必须按默认的「双向」落库，不能继承上一个编辑对象的支出类型"
+    );
+
+    // 成功保存一次编辑后同样不能把类型漏给下一次添加。
+    p.action("m_edit_cat_sel食品饮料");
+    p.set_field("m_name", "餐饮");
+    p.action("m_save_edit_cat");
+    assert_eq!(p.m_add_name, "");
+    assert_eq!(p.m_add_type, "both");
+    p.set_field("m_add_name", "游戏");
+    p.action("m_add_cat");
+    assert_eq!(
+        accounting::category_type("游戏"),
+        crate::accounting::CategoryType::Value("both".to_string()),
+        "成功改名后新增分类也不能继承上一次编辑的类型"
+    );
+}
+
+/// 分类改名必须同步模板里的分类/子分类引用（模板按名字快照保存）。
+/// 否则预算已经迁走，模板却仍指向旧名，点「记一笔」会被「已不在分类清单里」拒绝。
+#[test]
+fn renaming_a_category_also_updates_template_references() {
+    let (_lock, _tmp) = setup("acc_manage_rename_template");
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    p.set_field("tpl_name", "午饭");
+    p.set_field("tpl_syntax", "25 午饭 食品饮料/午餐");
+    p.action("tpl_add");
+    p.action("close_tpl");
+    p.action("open_manage");
+    p.action("m_edit_cat_sel食品饮料");
+    p.set_field("m_name", "餐饮");
+    p.action("m_save_edit_cat");
+    assert!(
+        p.result_text.contains("分类已更新为 [餐饮]") && p.result_text.contains("模板"),
+        "结果要说明模板引用也同步了: {}",
+        p.result_text
+    );
+    assert_eq!(p.prefs.templates[0].cat, "餐饮");
+    assert_eq!(p.prefs.templates[0].sub, "午餐");
+    let saved = crate::accounting::prefs::load();
+    assert_eq!(saved.templates[0].cat, "餐饮");
+    assert_eq!(saved.templates[0].sub, "午餐");
+
+    // 模板必须还能一键记账，并且记到新分类下。
+    p.action("open_tpl");
+    p.set_field("tpl_row", "1");
+    p.action("tpl_use");
+    assert!(
+        p.list_msg.starts_with("已按模板「午饭」记一笔"),
+        "模板改名后仍应可用: {}",
+        p.list_msg
+    );
+    let rows = accounting::get_all_expenses(10);
+    assert_eq!(rows[0].category.as_deref(), Some("餐饮"));
+    assert_eq!(rows[0].subcategory.as_deref(), Some("午餐"));
+}
+
+/// 模板迁移没落盘时，数据库改名与内存里的预算/模板都必须回到原样，让用户能重试。
+#[test]
+fn a_failed_template_save_rolls_back_the_category_rename() {
+    let (_lock, _tmp) = setup("acc_manage_rename_template_save_failed");
+    let mut prefs = Prefs::default();
+    prefs.budget.cats.insert("食品饮料".to_string(), 300.0);
+    prefs.save().expect("写分类预算");
+
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.action("open_tpl");
+    p.set_field("tpl_name", "午饭");
+    p.set_field("tpl_syntax", "25 午饭 食品饮料/午餐");
+    p.action("tpl_add");
+    p.action("close_tpl");
+    p.action("open_manage");
+    p.action("m_edit_cat_sel食品饮料");
+    p.set_field("m_name", "餐饮");
+    p.prefs.write_blocked = Some("测试：偏好只读".to_string());
+    p.action("m_save_edit_cat");
+    assert!(p.m_edit_open, "没改成时保留编辑弹窗");
+    assert!(
+        p.result_text.contains("没有改名") && p.result_text.contains("模板"),
+        "要说清模板/预算没存下且已撤回: {}",
+        p.result_text
+    );
+    assert_eq!(
+        accounting::category_type("食品饮料"),
+        crate::accounting::CategoryType::Value("expense".to_string()),
+        "偏好写失败后数据库改名必须撤回"
+    );
+    assert_eq!(
+        accounting::category_type("餐饮"),
+        crate::accounting::CategoryType::Absent
+    );
+    assert_eq!(p.prefs.budget.cats.get("食品饮料"), Some(&300.0));
+    assert!(!p.prefs.budget.cats.contains_key("餐饮"));
+    assert_eq!(p.prefs.templates[0].cat, "食品饮料", "模板引用也要回滚");
+    assert_eq!(p.prefs.templates[0].sub, "午餐");
 }
 
 #[test]
@@ -1422,6 +1539,106 @@ fn unclassified_clears_the_records_category() {
     );
     let rows = accounting::get_all_expenses(10);
     assert!(rows[0].category.is_none() && rows[0].subcategory.is_none());
+}
+
+/// 删除（空）分类后，引用它的模板必须清掉分类引用，不能留给用户一个永远被拒的模板。
+#[test]
+fn deleting_an_empty_category_clears_template_references() {
+    let (_lock, _tmp) = setup("acc_manage_del_empty_template");
+    accounting::add_category("宠物", "expense", &[]);
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    p.set_field("tpl_name", "喂猫");
+    p.set_field("tpl_syntax", "10 猫粮 宠物");
+    p.action("tpl_add");
+    p.action("close_tpl");
+    p.action("open_manage");
+    p.action("m_del_cat_sel宠物");
+    assert!(
+        p.result_text.contains("分类 [宠物] 已删除") && p.result_text.contains("模板"),
+        "要说明模板引用同步了: {}",
+        p.result_text
+    );
+    assert_eq!(p.prefs.templates[0].cat, "");
+    assert_eq!(p.prefs.templates[0].sub, "");
+    assert_eq!(crate::accounting::prefs::load().templates[0].cat, "");
+
+    p.action("open_tpl");
+    p.set_field("tpl_row", "1");
+    p.action("tpl_use");
+    assert!(
+        p.list_msg.starts_with("已按模板「喂猫」记一笔"),
+        "清掉失效分类的模板仍应可用于未分类记账: {}",
+        p.list_msg
+    );
+    let rows = accounting::get_all_expenses(10);
+    assert!(rows[0].category.is_none());
+}
+
+/// 分类删除时选「改到别的分类」，模板的分类引用要跟着搬走并清空子分类。
+#[test]
+fn deleting_a_category_by_move_retargets_template_references() {
+    let (_lock, _tmp) = setup("acc_manage_del_move_template");
+    add_in("午饭", "支出", 12.5, "食品饮料", "午餐");
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    p.set_field("tpl_name", "午饭");
+    p.set_field("tpl_syntax", "25 午饭 食品饮料/午餐");
+    p.action("tpl_add");
+    p.action("close_tpl");
+    p.action("open_manage");
+    p.action("m_del_cat_sel食品饮料");
+    p.set_field("m_del_mode", "move");
+    p.set_field("m_del_target", "日用百货");
+    p.action("m_del_cat_confirm");
+    assert!(
+        p.result_text.contains("分类 [食品饮料] 已删除") && p.result_text.contains("模板"),
+        "要说明模板引用跟着改到新分类: {}",
+        p.result_text
+    );
+    assert_eq!(p.prefs.templates[0].cat, "日用百货");
+    assert_eq!(
+        p.prefs.templates[0].sub, "",
+        "目标分类的子分类不通用，必须清空"
+    );
+    assert_eq!(
+        crate::accounting::prefs::load().templates[0].cat,
+        "日用百货"
+    );
+}
+
+/// 子分类改名/删除也要同步模板引用。
+#[test]
+fn subcategory_rename_and_delete_update_template_references() {
+    let (_lock, _tmp) = setup("acc_manage_sub_template_sync");
+    let mut p = AccountingPanel::new();
+    p.action("open_tpl");
+    p.set_field("tpl_name", "午饭");
+    p.set_field("tpl_syntax", "25 午饭 食品饮料/午餐");
+    p.action("tpl_add");
+    p.action("close_tpl");
+    p.action("open_manage");
+    p.action("m_edit_sub_sel午餐");
+    p.set_field("m_sub_name", "午餐2");
+    p.action("m_save_edit_sub");
+    assert!(
+        p.result_text.contains("子分类已更新为 [午餐2]") && p.result_text.contains("模板"),
+        "{}",
+        p.result_text
+    );
+    assert_eq!(p.prefs.templates[0].cat, "食品饮料");
+    assert_eq!(p.prefs.templates[0].sub, "午餐2");
+    assert_eq!(crate::accounting::prefs::load().templates[0].sub, "午餐2");
+
+    p.action("m_del_sub_sel午餐2");
+    assert!(
+        p.result_text.contains("子分类 [午餐2] 已删除") && p.result_text.contains("模板"),
+        "{}",
+        p.result_text
+    );
+    assert_eq!(p.prefs.templates[0].cat, "食品饮料");
+    assert_eq!(p.prefs.templates[0].sub, "");
+    assert_eq!(crate::accounting::prefs::load().templates[0].sub, "");
 }
 
 #[test]

@@ -31,7 +31,14 @@ pub(crate) fn handles(id: &str) -> bool {
 pub(crate) fn field_handled(field: &str) -> bool {
     matches!(
         field,
-        "m_del_mode" | "m_del_target" | "m_cat" | "m_name" | "m_type" | "m_sub_name"
+        "m_del_mode"
+            | "m_del_target"
+            | "m_cat"
+            | "m_add_name"
+            | "m_add_type"
+            | "m_name"
+            | "m_type"
+            | "m_sub_name"
     )
 }
 
@@ -47,9 +54,13 @@ fn text_field(field: &str, label: &str, value: &str) -> FormField {
 }
 
 fn type_field(value: &str) -> FormField {
+    type_field_named("m_type", value)
+}
+
+fn type_field_named(field: &str, value: &str) -> FormField {
     FormField {
         kind: "select".to_string(),
-        field: "m_type".to_string(),
+        field: field.to_string(),
         label: "类型".to_string(),
         value: value.to_string(),
         options: vec![
@@ -180,8 +191,8 @@ pub(crate) fn modals(p: &AccountingPanel) -> Vec<Widget> {
         content: String::new(),
         open: false,
         fields: vec![
-            text_field("m_name", "分类名", &p.m_name),
-            type_field(&p.m_type),
+            text_field("m_add_name", "分类名", &p.m_add_name),
+            type_field_named("m_add_type", &p.m_add_type),
         ],
         buttons: Vec::new(),
         widgets: Vec::new(),
@@ -321,6 +332,8 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
         "m_cancel_edit_cat" => {
             p.m_edit_open = false;
             p.m_edit_old.clear();
+            p.m_name.clear();
+            p.m_type = "both".to_string();
             p.m_type_unknown = false;
         }
         "m_add_sub" => m_add_sub(p),
@@ -350,19 +363,20 @@ pub(crate) fn on_action(p: &mut AccountingPanel, id: &str) {
 
 fn m_add_cat(p: &mut AccountingPanel) {
     // 空名/纯空格就地拦下：宿主的 add_category 只回 id，没有原因串。
-    p.m_name = p.m_name.trim().to_string();
-    if p.m_name.is_empty() {
+    p.m_add_name = p.m_add_name.trim().to_string();
+    if p.m_add_name.is_empty() {
         p.result_text = "分类名不能是空的（也别只打空格）".to_string();
         return;
     }
     // 用「带原因」那一版：只回 id 的 `add_category` 让这一句永远停在
     // 「添加分类失败：」四个字上，而旧 Lua 把宿主交回的原因拼在后面
     // （空名 / 已经存在 / 库打不开 / 查重读不出来各是一句话）。
-    let (new_id, why) = accounting::add_category_outcome(&p.m_name, &p.m_type, &[]);
+    let (new_id, why) = accounting::add_category_outcome(&p.m_add_name, &p.m_add_type, &[]);
     if new_id > 0 {
-        p.result_text = format!("分类 [{}] 已添加", p.m_name);
-        p.m_cat = p.m_name.clone();
-        p.m_name.clear();
+        p.result_text = format!("分类 [{}] 已添加", p.m_add_name);
+        p.m_cat = p.m_add_name.clone();
+        p.m_add_name.clear();
+        p.m_add_type = "both".to_string();
     } else if why.is_empty() {
         p.result_text = "添加分类失败：".to_string();
     } else {
@@ -410,13 +424,13 @@ fn m_del_cat_sel(p: &mut AccountingPanel, name: &str) {
     }
     if count == 0 {
         let (ok, msg) = accounting::delete_category(name);
-        p.result_text = if ok {
-            format!("分类 [{name}] 已删除（这一类下面没有记录）")
-        } else {
-            format!("删除失败：{msg}")
-        };
         if ok {
+            p.result_text = format!("分类 [{name}] 已删除（这一类下面没有记录）");
             p.m_cat = first_category();
+            let (changed, err) = templates_after_category_delete(p, name, None);
+            append_template_sync_note(&mut p.result_text, changed, err.as_deref(), "的分类已清空");
+        } else {
+            p.result_text = format!("删除失败：{msg}");
         }
         super::reset_stale_filters(p);
     } else {
@@ -464,9 +478,76 @@ fn m_del_cat_confirm(p: &mut AccountingPanel) {
         };
         p.result_text = format!("分类 [{name}] 已删除；{went}");
         p.m_cat = first_category();
+        let moved_to = match &mode {
+            Ok(CategoryDeleteMode::Move(t)) => Some(t.as_str()),
+            _ => None,
+        };
+        let (changed, err) = templates_after_category_delete(p, &name, moved_to);
+        append_template_sync_note(
+            &mut p.result_text,
+            changed,
+            err.as_deref(),
+            if moved_to.is_some() {
+                "的分类已改到新分类"
+            } else {
+                "的分类已清空"
+            },
+        );
         super::reset_stale_filters(p);
     } else {
         p.result_text = format!("删除失败：{msg}");
+    }
+}
+
+/// 分类被删后，模板里以名字快照保存的分类引用必须一起处理：
+/// - 记录「改到别的分类」⇒ 模板分类改到目标、子分类清空（两套子分类不通用）；
+/// - 其余模式 ⇒ 分类/子分类清空，模板仍可作为「未分类」一键记账。
+///
+/// 返回 `(改了几条, 保存偏好失败原因)`；即使保存失败也保留内存里的修正，
+/// 下一次成功的偏好保存会把这份修正写出去，绝不让当前会话继续拿着失效引用。
+fn templates_after_category_delete(
+    p: &mut AccountingPanel,
+    deleted: &str,
+    moved_to: Option<&str>,
+) -> (usize, Option<String>) {
+    let mut changed = 0usize;
+    for t in &mut p.prefs.templates {
+        if t.cat == deleted {
+            match moved_to {
+                Some(target) => {
+                    t.cat = target.to_string();
+                    t.sub.clear();
+                }
+                None => {
+                    t.cat.clear();
+                    t.sub.clear();
+                }
+            }
+            changed += 1;
+        }
+    }
+    let err = if changed > 0 {
+        p.prefs.save().err().map(|e| e.to_string())
+    } else {
+        None
+    };
+    (changed, err)
+}
+
+fn append_template_sync_note(
+    msg: &mut String,
+    changed: usize,
+    save_error: Option<&str>,
+    synced_what: &str,
+) {
+    if changed == 0 {
+        return;
+    }
+    match save_error {
+        None => msg.push_str(&format!("；{changed} 条模板{synced_what}")),
+        Some(e) => msg.push_str(&format!(
+            "；{changed} 条模板已在内存里同步，但模板偏好没存下来（{e}），重启后会恢复旧引用"
+        )),
     }
 }
 
@@ -515,39 +596,65 @@ fn m_save_edit_cat(p: &mut AccountingPanel) {
         p.result_text = format!("更新失败：{msg}");
         p.m_edit_open = false;
         p.m_edit_old.clear();
+        p.m_name.clear();
+        p.m_type = "both".to_string();
         p.m_type_unknown = false;
         super::reset_stale_filters(p);
         return;
     }
 
-    if let Some(amount) = budget_to_move {
-        p.prefs.budget.cats.remove(&old_name);
-        p.prefs.budget.cats.insert(new_name.clone(), amount);
+    // 模板里的分类同样是名字快照：只迁预算不迁模板，模板页点「记一笔」会被
+    // 「分类已不在清单里」拒掉。与预算迁移一起落盘，失败时一起回滚。
+    let mut moved_templates: Vec<usize> = Vec::new();
+    if old_name != new_name {
+        for (i, t) in p.prefs.templates.iter_mut().enumerate() {
+            if t.cat == old_name {
+                t.cat = new_name.clone();
+                moved_templates.push(i);
+            }
+        }
+    }
+    if budget_to_move.is_some() || !moved_templates.is_empty() {
+        if let Some(amount) = budget_to_move {
+            p.prefs.budget.cats.remove(&old_name);
+            p.prefs.budget.cats.insert(new_name.clone(), amount);
+        }
         if let Err(e) = p.prefs.save() {
-            // 数据库已经改完名，但预算迁移没落盘：先把内存预算放回原名，再撤回数据库改名。
-            p.prefs.budget.cats.remove(&new_name);
-            p.prefs.budget.cats.insert(old_name.clone(), amount);
+            // 数据库已经改完名，但预算/模板迁移没落盘：先把内存改回原名，再撤回数据库改名。
+            if let Some(amount) = budget_to_move {
+                p.prefs.budget.cats.remove(&new_name);
+                p.prefs.budget.cats.insert(old_name.clone(), amount);
+            }
+            for &i in moved_templates.iter().rev() {
+                p.prefs.templates[i].cat = old_name.clone();
+            }
             let (rolled, rollback_why) =
                 accounting::update_category(&new_name, &old_name, original_type.as_deref());
             if rolled {
                 p.result_text = format!(
-                    "分类没有改名：分类预算没存下来（{e}）。已撤回数据库里的改名，分类与预算都留在 [{old_name}]；修好偏好存储后再试"
+                    "分类没有改名：分类预算或模板没存下来（{e}）。已撤回数据库里的改名，分类、预算与模板都留在 [{old_name}]；修好偏好存储后再试"
                 );
-                // 保留编辑弹窗与编辑态，预算与数据库都已回到改名前，用户可直接重试。
+                // 保留编辑弹窗与编辑态，预算/模板与数据库都已回到改名前，用户可直接重试。
                 return;
             }
-            // 撤回也失败：数据库实际已是新名字。内存里保留迁移后的预算，保持本进程可继续用，
-            // 但必须把“偏好盘上可能还是旧键”这个后果明确说出来。
-            p.prefs.budget.cats.remove(&old_name);
-            p.prefs.budget.cats.insert(new_name.clone(), amount);
+            // 撤回也失败：数据库实际已是新名字。内存里保留迁移后的预算/模板，保持本进程
+            // 可继续用，但必须把“偏好盘上可能还是旧值”这个后果明确说出来。
+            if let Some(amount) = budget_to_move {
+                p.prefs.budget.cats.remove(&old_name);
+                p.prefs.budget.cats.insert(new_name.clone(), amount);
+            }
+            for &i in &moved_templates {
+                p.prefs.templates[i].cat = new_name.clone();
+            }
             p.result_text = format!(
-                "分类已改名为 [{new_name}]，但分类预算没存下来（{e}），且撤回改名也失败（{rollback_why}）。本次运行按新分类与迁移后的预算显示；重启后请到预算页核对，必要时重设 [{new_name}] 的预算"
+                "分类已改名为 [{new_name}]，但分类预算或模板没存下来（{e}），且撤回改名也失败（{rollback_why}）。本次运行按新分类与迁移后的预算/模板显示；重启后请到预算页与模板页核对，必要时重设 [{new_name}] 的预算或重建相关模板"
             );
             p.m_edit_open = false;
             p.m_edit_old.clear();
+            p.m_name.clear();
+            p.m_type = "both".to_string();
             p.m_type_unknown = false;
             p.m_cat = new_name;
-            p.m_name.clear();
             super::reset_stale_filters(p);
             return;
         }
@@ -562,11 +669,16 @@ fn m_save_edit_cat(p: &mut AccountingPanel) {
             ""
         }
     );
+    if !moved_templates.is_empty() {
+        p.result_text
+            .push_str(&format!("；{} 条模板的分类已同步", moved_templates.len()));
+    }
     p.m_edit_open = false;
     p.m_edit_old.clear();
     p.m_type_unknown = false;
     p.m_cat = p.m_name.clone();
     p.m_name.clear();
+    p.m_type = "both".to_string();
     super::reset_stale_filters(p);
 }
 
@@ -590,17 +702,59 @@ fn m_save_edit_sub(p: &mut AccountingPanel) {
     if p.m_cat.is_empty() || p.m_sub_edit_old.is_empty() {
         return;
     }
-    let (ok, msg) = accounting::update_subcategory(&p.m_cat, &p.m_sub_edit_old, &p.m_sub_name);
-    p.result_text = if ok {
-        format!("子分类已更新为 [{}]", p.m_sub_name)
-    } else {
-        format!("更新失败：{msg}")
-    };
+    let category = p.m_cat.clone();
+    let old_sub = p.m_sub_edit_old.clone();
+    let new_sub = p.m_sub_name.trim().to_string();
+    let (ok, msg) = accounting::update_subcategory(&category, &old_sub, &new_sub);
+    if !ok {
+        p.result_text = format!("更新失败：{msg}");
+        p.m_sub_edit_open = false;
+        p.m_sub_edit_old.clear();
+        super::reset_stale_filters(p);
+        return;
+    }
+    let mut moved_templates: Vec<usize> = Vec::new();
+    for (i, t) in p.prefs.templates.iter_mut().enumerate() {
+        if t.cat == category && t.sub == old_sub {
+            t.sub = new_sub.clone();
+            moved_templates.push(i);
+        }
+    }
+    if !moved_templates.is_empty() {
+        if let Err(e) = p.prefs.save() {
+            for &i in moved_templates.iter().rev() {
+                p.prefs.templates[i].sub = old_sub.clone();
+            }
+            let (rolled, rollback_why) =
+                accounting::update_subcategory(&category, &new_sub, &old_sub);
+            if rolled {
+                p.result_text = format!(
+                    "子分类没有改名：模板没存下来（{e}）。已撤回数据库里的改名，子分类与模板都留在 [{old_sub}]；修好偏好存储后再试"
+                );
+                // 保留编辑弹窗，数据库与模板都已回到改名前，可直接重试。
+                return;
+            }
+            for &i in &moved_templates {
+                p.prefs.templates[i].sub = new_sub.clone();
+            }
+            p.result_text = format!(
+                "子分类已改名为 [{new_sub}]，但模板没存下来（{e}），且撤回改名也失败（{rollback_why}）。本次运行按新子分类与迁移后的模板显示；重启后请到模板页核对相关模板"
+            );
+            p.m_sub_edit_open = false;
+            p.m_sub_edit_old.clear();
+            p.m_sub_name.clear();
+            super::reset_stale_filters(p);
+            return;
+        }
+    }
+    p.result_text = format!("子分类已更新为 [{}]", p.m_sub_name);
+    if !moved_templates.is_empty() {
+        p.result_text
+            .push_str(&format!("；{} 条模板的子分类已同步", moved_templates.len()));
+    }
     p.m_sub_edit_open = false;
     p.m_sub_edit_old.clear();
-    if ok {
-        p.m_sub_name.clear();
-    }
+    p.m_sub_name.clear();
     super::reset_stale_filters(p);
 }
 
@@ -609,16 +763,43 @@ fn m_del_sub_sel(p: &mut AccountingPanel, name: &str) {
         p.result_text = "请先在左侧分类列表点击选中一个分类".to_string();
         return;
     }
-    let (ok, msg) = accounting::delete_subcategory(&p.m_cat, name);
-    p.result_text = if ok {
-        format!("子分类 [{name}] 已删除")
-    } else {
-        format!("删除失败：{msg}")
-    };
+    let category = p.m_cat.clone();
+    let (ok, msg) = accounting::delete_subcategory(&category, name);
     if ok {
+        p.result_text = format!("子分类 [{name}] 已删除");
+        let (changed, err) = templates_after_sub_delete(p, &category, name);
+        append_template_sync_note(
+            &mut p.result_text,
+            changed,
+            err.as_deref(),
+            "的子分类已清空",
+        );
         p.m_sub_name.clear();
+    } else {
+        p.result_text = format!("删除失败：{msg}");
     }
     super::reset_stale_filters(p);
+}
+
+/// 子分类被删后，模板里同一分类下仍写着这个名字的引用清空（分类保留）。
+fn templates_after_sub_delete(
+    p: &mut AccountingPanel,
+    category: &str,
+    deleted_sub: &str,
+) -> (usize, Option<String>) {
+    let mut changed = 0usize;
+    for t in &mut p.prefs.templates {
+        if t.cat == category && t.sub == deleted_sub {
+            t.sub.clear();
+            changed += 1;
+        }
+    }
+    let err = if changed > 0 {
+        p.prefs.save().err().map(|e| e.to_string())
+    } else {
+        None
+    };
+    (changed, err)
 }
 
 pub(crate) fn set_field(p: &mut AccountingPanel, field: &str, value: &str) {
@@ -626,6 +807,8 @@ pub(crate) fn set_field(p: &mut AccountingPanel, field: &str, value: &str) {
         "m_del_mode" => p.m_del_mode = value.to_string(),
         "m_del_target" => p.m_del_target = value.to_string(),
         "m_cat" => p.m_cat = value.to_string(),
+        "m_add_name" => p.m_add_name = value.to_string(),
+        "m_add_type" => p.m_add_type = value.to_string(),
         "m_name" => p.m_name = value.to_string(),
         "m_type" => {
             p.m_type = value.to_string();

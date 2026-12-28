@@ -114,6 +114,11 @@ pub struct AccountingPanel {
     // ===== 分类管理（以弹窗盖在主列表上）=====
     pub(crate) manage_open: bool,
     pub(crate) m_cat: String,
+    /// 「添加分类」的草稿：与下面的编辑分类草稿分开，避免改完一个分类后
+    /// 新增弹窗沿用它的名字/类型，把新分类悄悄落成上一个分类的类型。
+    pub(crate) m_add_name: String,
+    pub(crate) m_add_type: String,
+    /// 「修改分类」的草稿。
     pub(crate) m_name: String,
     pub(crate) m_type: String,
     /// 这一轮读不出选中分类的类型：保存只改名、不动类型（见 Lua 同名字段那段注释）。
@@ -180,6 +185,8 @@ impl AccountingPanel {
             result_title: "统计结果".to_string(),
             manage_open: false,
             m_cat: String::new(),
+            m_add_name: String::new(),
+            m_add_type: "both".to_string(),
             m_name: String::new(),
             m_type: "both".to_string(),
             m_type_unknown: false,
@@ -505,6 +512,8 @@ pub(crate) fn reset_transient(p: &mut AccountingPanel) {
     p.q_input.clear();
     p.manage_open = false;
     p.m_cat.clear();
+    p.m_add_name.clear();
+    p.m_add_type = "both".to_string();
     p.m_name.clear();
     p.m_sub_name.clear();
     p.m_edit_old.clear();
