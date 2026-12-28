@@ -235,9 +235,27 @@ pub(crate) fn year_db_needs_backup(year: i32, current: Option<(i64, i128)>) -> b
         // （目录读不动时那一年的备份本身也会失败并出声，这里不重复喊）
         Err(_) => return true,
     };
-    match newest.as_deref().and_then(backup_source_fingerprint) {
-        Some(recorded) => recorded != current,
-        None => true,
+    let Some(newest) = newest else {
+        return true;
+    };
+    match backup_source_fingerprint(&newest) {
+        Some(recorded) if recorded == current => {
+            // 指纹只证明「这份文件的 meta 页记录过同一个源库状态」，不证明它还能用。
+            // 上一轮确认损坏却删不掉/改不了名的那份会以 `.db` 原名留在目录里，
+            // 只看指纹就会把这一年永久跳过，而本轮报告仍是一片成功。
+            match verify_backup(&newest) {
+                BackupVerify::Healthy => false,
+                other => {
+                    tracing::warn!(
+                        "历史年度库 {} 的最新备份 {} 不能作为已备份凭证（{other:?}），本轮重新备份",
+                        year,
+                        newest.display()
+                    );
+                    true
+                }
+            }
+        }
+        _ => true,
     }
 }
 

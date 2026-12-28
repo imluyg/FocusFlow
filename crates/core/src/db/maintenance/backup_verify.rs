@@ -173,9 +173,28 @@ pub(crate) fn verify_backup_file(dst: &Path) -> BackupCheck {
             tracing::error!("备份完整性校验失败（确认损坏） {}: {why}", dst.display());
             if let Err(e) = remove_backup(dst) {
                 tracing::error!(
-                    "坏备份没能删掉（{e}）：下一轮会把它当成现成的那一份，\
-                     还占着一个轮转名额把好的旧那份挤掉 —— 请手动清理它"
+                    "坏备份没能删掉（{e}）：先尝试改名隔离，别让它继续冒充最新有效备份"
                 );
+                // 删不掉的文件若继续叫 `focusflow_<年>_<时间戳>.db`，下一轮的
+                // `newest_backup_of_group` 仍会把它当成最新那一份；即使 `year_db_needs_backup`
+                // 已经补了健康校验，把它挪出可识别名字也能让轮转立刻摆脱它。改名同样
+                // 可能因独占句柄失败（那通常也是删除失败的原因），所以无论如何不能谎报已删。
+                match quarantine_backup(dst) {
+                    Ok(path) => {
+                        tracing::error!(
+                            "坏备份已改名隔离：{}（确认无用后可手动删除）",
+                            path.display()
+                        );
+                        return BackupCheck::StillThere(path);
+                    }
+                    Err(qe) => {
+                        tracing::error!(
+                            "坏备份改名隔离也失败（{qe}）：原文件仍在 {}，请手动清理它",
+                            dst.display()
+                        );
+                        return BackupCheck::StillThere(dst.to_path_buf());
+                    }
+                }
             }
             BackupCheck::Removed
         }

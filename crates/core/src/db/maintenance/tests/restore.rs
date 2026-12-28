@@ -99,6 +99,88 @@ fn restoring_a_set_brings_the_year_database_back() {
     }
 }
 
+/// 备份旁边若还留着非空 `-wal`（旧版备份、收尾被占用而保守保留），恢复必须把
+/// WAL 里已提交的数据一起恢复，不能只复制主库然后报成功。
+#[test]
+fn restoring_a_backup_with_nonempty_wal_keeps_the_committed_rows() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let dir = crate::paths::test_app_dir("restore_nonempty_wal");
+    let year = 2026;
+    let path = seed_year(year, 1, 111);
+    let outcome = backup_database(5);
+    assert!(outcome.is_complete(), "夹具前提：这一轮备份要成功");
+    let stamp = newest_stamp();
+    let backup_path = list_backup_sets()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.stamp == stamp)
+        .unwrap()
+        .dbs
+        .into_iter()
+        .find(|d| d.unit == year.to_string())
+        .expect("夹具前提：组里有年度库备份")
+        .path;
+
+    // 在备份里切 WAL 并改数据，关连接前把主文件与非空 WAL 另存；随后把它们放回
+    // 备份目录，得到「主库旧内容 + 非空 -wal 里只有最新已提交数据」的形状。
+    let holder = Connection::open(&backup_path).unwrap();
+    holder.pragma_update(None, "journal_mode", "WAL").unwrap();
+    holder.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    holder
+        .execute("UPDATE daily_counts SET count = 222 WHERE date_key = 1", [])
+        .unwrap();
+    let backup_wal = crate::data_location::with_suffix(&backup_path, "-wal");
+    assert!(
+        std::fs::metadata(&backup_wal).unwrap().len() > 0,
+        "夹具前提：备份 WAL 必须非空"
+    );
+    let saved = dir.path().join("saved-wal-fixture");
+    std::fs::create_dir_all(&saved).unwrap();
+    std::fs::copy(&backup_path, saved.join("main.db")).unwrap();
+    std::fs::copy(&backup_wal, saved.join("wal")).unwrap();
+    drop(holder);
+    std::fs::copy(saved.join("main.db"), &backup_path).unwrap();
+    std::fs::copy(saved.join("wal"), &backup_wal).unwrap();
+    let _ = std::fs::remove_file(crate::data_location::with_suffix(&backup_path, "-shm"));
+    assert!(std::fs::metadata(&backup_wal).unwrap().len() > 0);
+
+    // 备份之后再改当前库：恢复要把它改回备份时点（含 WAL 里的 222）。
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 999 WHERE date_key = 1", [])
+            .unwrap();
+    }
+    assert_eq!(read_count(&path, 1), 999);
+    assert!(
+        matches!(verify_backup(&backup_path), BackupVerify::Healthy),
+        "夹具前提：只读校验能读到备份 WAL 里的内容"
+    );
+
+    let report = restore_set(&stamp).expect("带非空 WAL 的备份也应能正确恢复");
+    assert!(report.error.is_none());
+    assert_eq!(
+        read_count(&path, 1),
+        222,
+        "恢复不能丢掉只写在备份 -wal 里的已提交数据"
+    );
+    for suffix in ["-wal", "-shm"] {
+        assert!(
+            !crate::data_location::with_suffix(&path, suffix).exists(),
+            "暂存副本并回 WAL 后，恢复目标旁不该留下 {suffix}"
+        );
+    }
+    let leftovers: Vec<String> = std::fs::read_dir(paths::data_dir())
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.contains(".restoring-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "恢复后不该留下暂存文件：{leftovers:?}"
+    );
+}
+
 /// 源复制失败必须发生在任何破坏性动作之前：当前库的 -wal/-shm 不能被先删掉。
 #[test]
 fn a_failed_source_copy_leaves_the_current_wal_and_shm_untouched() {

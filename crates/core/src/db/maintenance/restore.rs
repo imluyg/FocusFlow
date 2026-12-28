@@ -275,6 +275,73 @@ fn cleanup_staged(staged: &[(String, PathBuf, PathBuf)]) {
     }
 }
 
+/// 把一份备份复制到暂存位置，且不丢备份旁非空 `-wal` 里的数据。
+///
+/// 备份侧会尽量把文件收尾成单个自包含 `.db`，但旧版备份、收尾时被占用而保守留下
+/// WAL 的备份都可能还带着非空 `-wal`（见 `backup::finalize_backup`）。只复制 `.db`
+/// 会把只存在于 WAL 里的已提交数据静默丢掉。这里把 `.db` 与非空 `-wal` 成对复制到
+/// 暂存位，再打开暂存副本切回 rollback journal，让 SQLite 把 WAL 并回主文件；
+/// 并回失败就拒绝恢复，绝不拿一份少了数据的副本去替换当前库。
+fn stage_backup_copy(src: &Path, tmp: &Path) -> Result<(), String> {
+    let tmp_wal = crate::data_location::with_suffix(tmp, "-wal");
+    let tmp_shm = crate::data_location::with_suffix(tmp, "-shm");
+    // 上次异常退出可能留下同名暂存边车（pid 复用）；它们不属于这一次的副本。
+    let _ = std::fs::remove_file(&tmp_wal);
+    let _ = std::fs::remove_file(&tmp_shm);
+
+    let src_wal = crate::data_location::with_suffix(src, "-wal");
+    let has_nonempty_wal = match std::fs::metadata(&src_wal) {
+        Ok(meta) => meta.len() > 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "读不到备份 {} 的 -wal 大小（{e}）：无法确认是否还有只写在 -wal 里的数据",
+                src_wal.display()
+            ));
+        }
+    };
+    std::fs::copy(src, tmp).map_err(|e| format!("复制主库失败：{e}"))?;
+    if !has_nonempty_wal {
+        return Ok(());
+    }
+    if let Err(e) = std::fs::copy(&src_wal, &tmp_wal) {
+        let _ = std::fs::remove_file(tmp);
+        let _ = std::fs::remove_file(&tmp_wal);
+        let _ = std::fs::remove_file(&tmp_shm);
+        return Err(format!(
+            "备份旁有非空 -wal，但复制 {} 到暂存位失败（{e}）",
+            src_wal.display()
+        ));
+    }
+    // 切成 DELETE 成功 = SQLite 已把 WAL 全部 checkpoint 并并入主库，返回的词
+    // 不是 `delete` 就不算成功（BUSY 时语句本身仍可能返回 Ok，见 backup 模块注释）。
+    let merged = Connection::open(tmp)
+        .map_err(|e| format!("打开暂存副本以并入 -wal 失败：{e}"))
+        .and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::ZERO)
+                .map_err(|e| format!("设置暂存副本超时失败：{e}"))?;
+            Ok(super::backup::journal_mode_switched_to_delete(&conn))
+        });
+    let merged = match merged {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            let _ = std::fs::remove_file(&tmp_wal);
+            let _ = std::fs::remove_file(&tmp_shm);
+            return Err(e);
+        }
+    };
+    let _ = std::fs::remove_file(&tmp_wal);
+    let _ = std::fs::remove_file(&tmp_shm);
+    if !merged {
+        let _ = std::fs::remove_file(tmp);
+        return Err("备份旁有非空 -wal，但没能在暂存副本里并回主库；为避免丢掉只在 -wal 里的已提交数据，拒绝恢复"
+            .to_string());
+    }
+    Ok(())
+}
+
 /// 同一时间戳里没被恢复的那几份（`.json` 状态等），按文件名排出。
 fn skipped_names_for(stamp: &str) -> Vec<String> {
     let dir = paths::backup_dir();
@@ -398,8 +465,10 @@ pub fn restore_set(stamp: &str) -> std::result::Result<RestoreReport, String> {
             .map(Path::to_path_buf)
             .unwrap_or_else(paths::data_dir);
         let tmp = dir.join(format!(".{name}.restoring-{}", std::process::id()));
-        if let Err(e) = std::fs::copy(&src, &tmp) {
+        if let Err(e) = stage_backup_copy(&src, &tmp) {
             let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(crate::data_location::with_suffix(&tmp, "-wal"));
+            let _ = std::fs::remove_file(crate::data_location::with_suffix(&tmp, "-shm"));
             cleanup_staged(&staged);
             return Err(format!("{name} 拷到临时文件失败（{e}）；当前库一份未动"));
         }

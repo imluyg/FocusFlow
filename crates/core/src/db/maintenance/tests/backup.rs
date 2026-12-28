@@ -214,6 +214,32 @@ fn an_unverifiable_backup_is_quarantined_instead_of_deleted() {
     let _ = std::fs::remove_file(&quarantined);
 }
 
+/// 确认损坏但连删除/改名都被句柄挡住时，不能交回「已删」：文件还在原地，
+/// 调用方据此仍会报失败；下一轮是否重新备份不能只看指纹（见下方历史库用例）。
+#[cfg(windows)]
+#[test]
+fn a_corrupt_backup_that_cannot_be_deleted_is_not_reported_as_removed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("backup_corrupt_undeletable");
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+    let path = paths::backup_dir().join("focusflow_2025_20260101_000000.db");
+    std::fs::write(&path, b"not a sqlite database").unwrap();
+    // 允许读/写、但明确不共享删除：校验能读出「损坏」，删除和改名都会失败。
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .open(&path)
+        .unwrap();
+    match verify_backup_file(&path) {
+        BackupCheck::StillThere(p) => assert_eq!(p, path, "没有改名成功时要交出原路径"),
+        other => panic!("删不掉的坏备份必须说还在，不能谎报已清理：{other:?}"),
+    }
+    assert!(path.exists(), "文件仍握着，不能假装已经删掉");
+    drop(holder);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// 那句"备份失败"要说清那份文件现在在哪儿 —— 两支互斥，各钉一条。
 ///
 /// 旧写法把"确认损坏已删"与"这次验不了、已改名留档"折成同一个 `false`，调用方随后统一
@@ -418,6 +444,72 @@ fn a_nonempty_source_wal_prevents_the_history_backup_skip() {
     assert!(year_db_needs_backup(year, fp), "非空 WAL 有变化时不能跳过");
     std::fs::write(&wal, b"").unwrap();
     assert!(!year_db_needs_backup(year, fp), "空 WAL 不含未落库改动");
+}
+
+/// 指纹一致只能说明 meta 页记过同一个源库状态；最新备份本身已损坏时绝不能据此
+/// 跳过历史年度。否则上一轮确认损坏但删不掉的那份会一直冒充最新有效备份，
+/// 这一年的数据永远不再备份，而本轮仍报全部成功。
+#[test]
+fn a_corrupt_latest_history_backup_is_not_trusted_for_skipping() {
+    use std::io::{Seek, SeekFrom, Write};
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("history_backup_corrupt_latest");
+    let year = 2024;
+    let src = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&src).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts(date_key, count) VALUES (1, 5)",
+            [],
+        )
+        .unwrap();
+    }
+    let fp = source_fingerprint(&src);
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+    let backup = paths::backup_dir().join("focusflow_2024_20260101_000000.db");
+    std::fs::copy(&src, &backup).unwrap();
+    write_source_fingerprint(&backup, fp);
+    // 填充表把文件撑大，最后分配的一页属于它；meta 与 daily_counts 留在前面的页。
+    {
+        let conn = Connection::open(&backup).unwrap();
+        conn.execute_batch("CREATE TABLE filler(x BLOB);").unwrap();
+        for _ in 0..64 {
+            conn.execute("INSERT INTO filler VALUES (zeroblob(4096))", [])
+                .unwrap();
+        }
+    }
+    assert_eq!(verify_backup(&backup), BackupVerify::Healthy);
+    assert_eq!(backup_source_fingerprint(&backup), fp);
+    let len = std::fs::metadata(&backup).unwrap().len();
+    let page_size: u64 = {
+        let conn = Connection::open(&backup).unwrap();
+        conn.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+            .unwrap() as u64
+    };
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&backup)
+            .unwrap();
+        f.seek(SeekFrom::Start(len - page_size)).unwrap();
+        f.write_all(&vec![0xA5u8; page_size as usize]).unwrap();
+        f.flush().unwrap();
+    }
+    assert!(
+        matches!(verify_backup(&backup), BackupVerify::Corrupt(_)),
+        "夹具前提：最后一页被破坏后 quick_check 应判损坏"
+    );
+    assert_eq!(
+        backup_source_fingerprint(&backup),
+        fp,
+        "夹具前提：meta 仍读得出来，指纹与当前源库相同"
+    );
+    assert!(
+        year_db_needs_backup(year, fp),
+        "最新备份已损坏时不能凭 meta 指纹跳过这一年的备份"
+    );
 }
 
 /// 「没有可比的那一份」与「有一份却读不动」是两件事，不许共用一个 `None`。
