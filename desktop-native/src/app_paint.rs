@@ -458,6 +458,7 @@ impl App {
                 sel: None,
                 edit: None,
                 edit_host: None,
+                edit_cell: None,
                 date_pick: None,
                 edit_target: None,
                 edit_row: None,

@@ -443,6 +443,11 @@ pub(crate) unsafe extern "system" fn wndproc(
                     app.place_search_edit(hwnd);
                     // 剪贴板页那个搜索框同一形状：不在剪贴板页时自己会早退。
                     app.place_clip_search_edit(hwnd);
+                    // 行内编辑宿主也钉在客户区的一格里：最大化/改尺寸后不重摆就会
+                    // 悬在旧屏幕位置。最小化时不动它（等还原那拍再重算）。
+                    if !unsafe { IsIconic(hwnd) }.as_bool() {
+                        app.reposition_edit_cell(hwnd);
+                    }
                 }
             }
             unsafe {
@@ -495,10 +500,20 @@ pub(crate) unsafe extern "system" fn wndproc(
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
+                // 纯移动（没改大小）同样要让在编的宿主跟着主窗走。
+                app.reposition_edit_cell(hwnd);
             }
             // 拖完（移动或缩放）就把矩形记下来：重启与退出都从这一份恢复。
             // 放在 `if let` 外面 —— 拿不到 `App` 时几何照样该记。
             save_main_geometry(hwnd);
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            if let Some(app) = unsafe { app_ptr(hwnd) } {
+                if !app.in_size_move {
+                    app.reposition_edit_cell(hwnd);
+                }
+            }
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -552,6 +567,8 @@ pub(crate) unsafe extern "system" fn wndproc(
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             if let Some(app) = unsafe { app_ptr(hwnd) } {
+                // 字体已换新、主窗已按建议矩形摆好：行内宿主要按新缩放重摆。
+                app.reposition_edit_cell(hwnd);
                 if app.mica {
                     // 换屏同时换了尺寸：背板同样要按新矩形重算。
                     fix_backdrop(hwnd);

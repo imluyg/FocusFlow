@@ -330,29 +330,53 @@ pub fn update_task(
         || new_type != existing.3
         || new_time != existing.4.trim();
 
-    conn.execute(
-        "UPDATE scheduled_tasks SET name=?1, target_path=?2, args=?3, schedule_type=?4, \
-         schedule_time=?5, enabled=?6, \
-         last_run = CASE WHEN ?7 THEN NULL ELSE last_run END WHERE id=?8",
-        rusqlite::params![
-            new_name,
-            new_target,
-            new_args,
-            new_type,
-            new_time,
-            if new_enabled { 1 } else { 0 },
-            schedule_changed,
-            id
-        ],
-    )?;
-    if config_changed {
-        // 单独一条、失败只记日志：老库补列失败时主更新仍要成功（读侧已有同样的兜底）。
-        if let Err(e) = conn.execute(
-            "UPDATE scheduled_tasks SET last_error=NULL WHERE id=?1",
-            [id],
-        ) {
-            tracing::warn!("定时任务 #{id} 的配置已改，但清掉上次失败原因失败: {e}");
+    // 清 `last_error` 必须和配置更新在同一条语句里：分成两条时，调度线程可能在
+    // 中间按新配置跑失败并写下原因，随后第二条把这次失败清掉；旧快照的失败也会
+    // 在清完之后才写进来，挂到新配置头上。
+    let can_clear_error = match ensure_last_error_column(&conn) {
+        Ok(()) => true,
+        Err(e) => {
+            // 老库补列失败时仍要让主更新成功（读侧对缺列已有兜底），只是这次清不掉旧原因。
+            tracing::warn!(
+                "定时任务 #{id} 的 last_error 列补不上（{e}），这次配置更新继续，但旧失败原因清不掉"
+            );
+            false
         }
+    };
+    if can_clear_error {
+        conn.execute(
+            "UPDATE scheduled_tasks SET name=?1, target_path=?2, args=?3, schedule_type=?4, \
+             schedule_time=?5, enabled=?6, \
+             last_run = CASE WHEN ?7 THEN NULL ELSE last_run END, \
+             last_error = CASE WHEN ?8 THEN NULL ELSE last_error END WHERE id=?9",
+            rusqlite::params![
+                new_name,
+                new_target,
+                new_args,
+                new_type,
+                new_time,
+                if new_enabled { 1 } else { 0 },
+                schedule_changed,
+                config_changed,
+                id
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE scheduled_tasks SET name=?1, target_path=?2, args=?3, schedule_type=?4, \
+             schedule_time=?5, enabled=?6, \
+             last_run = CASE WHEN ?7 THEN NULL ELSE last_run END WHERE id=?8",
+            rusqlite::params![
+                new_name,
+                new_target,
+                new_args,
+                new_type,
+                new_time,
+                if new_enabled { 1 } else { 0 },
+                schedule_changed,
+                id
+            ],
+        )?;
     }
     if new_enabled && existing.5 == 0 {
         // 与 toggle_task 同一契约：从停用改回启用 = 用户明确要求「再试一次」。
@@ -1243,7 +1267,7 @@ fn check_loop(stop: Arc<AtomicBool>, schema_ready: Arc<AtomicBool>) {
                             task.id
                         );
                         record_last_error(
-                            task.id,
+                            task,
                             Some(&format!("调度配置解不开，永远不会执行：{why}")),
                         );
                         bad_config_window.insert(task.id, window.clone());
@@ -1259,13 +1283,23 @@ fn check_loop(stop: Arc<AtomicBool>, schema_ready: Arc<AtomicBool>) {
 ///
 /// 库里存一份而不是只留内存：插件页刷新时读的就是这一行，进程重启后也还看得见
 /// 上次为什么没起来。写失败只记日志 —— 不能因为"记不下原因"把调度本身搞红。
-fn record_last_error(id: i64, why: Option<&str>) {
+fn record_last_error(t: &ScheduledTask, why: Option<&str>) {
     let Ok(conn) = open() else { return };
     if let Err(e) = conn.execute(
-        "UPDATE scheduled_tasks SET last_error=?1 WHERE id=?2",
-        rusqlite::params![why, id],
+        // 只在库里的配置仍等于写这次结果时的快照才落笔：旧快照执行/判定期间用户
+        // 已经改了配置（或删了行）时，这条结果不再描述当前任务，不能写到新配置上。
+        "UPDATE scheduled_tasks SET last_error=?1 WHERE id=?2 AND target_path=?3 \
+         AND COALESCE(args,'')=?4 AND schedule_type=?5 AND schedule_time=?6",
+        rusqlite::params![
+            why,
+            t.id,
+            t.target_path,
+            t.args,
+            t.schedule_type,
+            t.schedule_time
+        ],
     ) {
-        tracing::warn!("记录定时任务 #{id} 的失败原因失败: {e}");
+        tracing::warn!("记录定时任务 #{} 的失败原因失败: {e}", t.id);
     }
 }
 
@@ -1290,9 +1324,9 @@ fn record_launch(
     // 面板上"启用 / 上次执行：从未"分不出"还没到点"与"每次都被拒"。把原因写回任务行，
     // 成功启动时清掉；写失败只留日志，不能因为记不下原因把调度本身搞红。
     match &outcome {
-        LaunchOutcome::Fired(_) => record_last_error(t.id, None),
+        LaunchOutcome::Fired(_) => record_last_error(t, None),
         LaunchOutcome::Refused(why) | LaunchOutcome::Transient(why) => {
-            record_last_error(t.id, Some(why))
+            record_last_error(t, Some(why))
         }
     }
     let fired_at = apply_attempt(backoffs, t.id, window, stamp, &outcome);

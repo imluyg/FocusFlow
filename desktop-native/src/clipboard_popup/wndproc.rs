@@ -539,20 +539,40 @@ pub(super) fn handle_sys_key(hwnd: HWND, vk: u32) -> bool {
         return false;
     }
     let picked = with_state(hwnd, |st| {
-        let idx = st.scroll + (vk - 0x31) as usize;
-        if idx >= st.rows().len() {
+        let visible = st.visible_rows(hwnd);
+        let Some(idx) = sys_key_row(vk, st.scroll, st.rows().len(), visible) else {
             return false;
-        }
+        };
         st.sel = idx;
         true
     })
     .unwrap_or(false);
-    if picked {
-        let copied = with_state(hwnd, |st| st.copy_selected()).unwrap_or(false);
-        crate::tracing_note(&format!("剪贴板弹窗 Alt+{} copied={copied}", vk - 0x30));
-        finish_copy(hwnd, copied);
+    if !picked {
+        return false;
     }
+    let copied = with_state(hwnd, |st| st.copy_selected()).unwrap_or(false);
+    crate::tracing_note(&format!("剪贴板弹窗 Alt+{} copied={copied}", vk - 0x30));
+    finish_copy(hwnd, copied);
     true
+}
+
+/// Alt+数字键该落到哪一行（纯判据）：序号只认**当前画得出来**的那几行，
+/// 被裁到屏外的行不能靠快捷键选中/复制/关窗。
+pub(super) fn sys_key_row(
+    vk: u32,
+    scroll: usize,
+    len: usize,
+    visible_rows: usize,
+) -> Option<usize> {
+    if !(0x31..=0x39).contains(&vk) {
+        return None;
+    }
+    let offset = (vk - 0x31) as usize;
+    if offset >= visible_rows {
+        return None;
+    }
+    let idx = scroll.checked_add(offset)?;
+    (idx < len).then_some(idx)
 }
 
 pub(super) fn update_edit_visibility(hwnd: HWND) {

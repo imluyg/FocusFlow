@@ -4,6 +4,17 @@
 //! 与 `finish_edit` 的落值。GDI 那一侧的窗口过程仍在 `edit_host.rs`。
 use crate::*;
 
+/// 行内编辑的客户区矩形（DIP）按当前缩放换成主窗客户区像素。
+/// 存 DIP、每次重摆时重算，换 DPI 后框的尺寸与位置才会一起跟着变。
+pub(crate) fn edit_cell_px(cell: D2D_RECT_F, scale: f32) -> D2D_RECT_F {
+    rect(
+        cell.left * scale,
+        cell.top * scale,
+        (cell.right - cell.left) * scale,
+        (cell.bottom - cell.top) * scale,
+    )
+}
+
 impl App {
     /// 设置页里那个常驻的搜索框：整个进程只建一次。
     pub(crate) fn ensure_search_edit(&mut self, parent: HWND) -> HWND {
@@ -47,6 +58,7 @@ impl App {
             edit,
             rect(ex as f32, ey as f32, ew as f32, eh as f32),
             self.search_focused,
+            true,
         );
     }
 
@@ -78,27 +90,82 @@ impl App {
     ///
     /// 宿主是顶层窗 ⇒ 位置要用屏幕坐标；里面的 EDIT 缩 2 px，让宿主画的那圈描边
     /// 留在外面（EDIT 自己没边框，铺满会把整个框吃掉）。
-    pub(crate) fn show_edit_cell(&self, parent: HWND, cell: D2D_RECT_F) {
+    pub(crate) fn show_edit_cell(&mut self, parent: HWND, cell: D2D_RECT_F) {
+        self.edit_cell = Some(cell);
+        self.place_row_edit_at(parent, cell, true);
+    }
+
+    /// 当前没在编辑就什么都不做；在编时按**当前客户区与布局**重算那一格并重摆宿主
+    /// （不再抢前台）。设备/设置/收藏的目标行可从 `edit_row` 重算，插件字段沿用点击时的
+    /// 矩形再按新 DPI 缩放。
+    pub(crate) fn reposition_edit_cell(&mut self, parent: HWND) {
+        let Some(target) = self.edit_target.as_ref() else {
+            return;
+        };
+        let (w, h) = self.client_dip(parent);
+        let cell = match target {
+            EditTarget::Device(_) => {
+                let Some(row) = self.edit_row else { return };
+                let g = table_geom(left_card(w, h));
+                let vis = row.saturating_sub(self.scroll);
+                if vis >= g.max_rows {
+                    return;
+                }
+                let y = g.list_top + vis as f32 * g.row_h;
+                rect(
+                    device_name_x(&g) - 4.0,
+                    y + 1.0,
+                    device_name_width(&g) + 4.0,
+                    g.row_h - 3.0,
+                )
+            }
+            EditTarget::Setting(_) => {
+                let Some(item_idx) = self.edit_row else {
+                    return;
+                };
+                let g = settings_geom(w, h);
+                let vis = item_idx.saturating_sub(self.scroll);
+                if vis >= g.max_rows {
+                    return;
+                }
+                let y = g.list_top + vis as f32 * g.row_h;
+                rect(g.value_x - 4.0, y + 8.0, g.value_w + 8.0, 28.0)
+            }
+            EditTarget::SnippetName(_) => {
+                let Some(row) = self.edit_row else { return };
+                let lay = clipboard_page::layout_for(w, h);
+                let vis = row.saturating_sub(self.clip_page.scroll);
+                if vis >= lay.rows {
+                    return;
+                }
+                let top = lay.list_top + vis as f32 * lay.row_h;
+                let left = if self.clip_page.multi {
+                    lay.pad() + 34.0
+                } else {
+                    lay.pad() + 12.0
+                };
+                rect(left, top + 4.0, 174.0, lay.row_h - 8.0)
+            }
+            EditTarget::PluginField(..) => {
+                let Some(cell) = self.edit_cell else { return };
+                cell
+            }
+        };
+        self.edit_cell = Some(cell);
+        self.place_row_edit_at(parent, cell, false);
+    }
+
+    fn place_row_edit_at(&self, parent: HWND, cell: D2D_RECT_F, activate: bool) {
         let (Some(host), Some(edit)) = (self.edit_host, self.edit) else {
             return;
         };
         let s = self.scale(parent);
-        self.place_hosted_edit(
-            parent,
-            host,
-            edit,
-            rect(
-                cell.left * s,
-                cell.top * s,
-                (cell.right - cell.left) * s,
-                (cell.bottom - cell.top) * s,
-            ),
-            true,
-        );
+        self.place_hosted_edit(parent, host, edit, edit_cell_px(cell, s), true, activate);
     }
 
     /// 宿主/EDIT 的摆位（客户区像素 → 屏幕坐标）。三个摆位点共用这一份几何。
     /// `show = false` 只挪位置不亮出来（搜索框未拿到焦点时，提示文案仍归主窗画）。
+    /// `activate` 只在真正进入编辑态时为真：窗口重摆不能借机把前台抢回来。
     pub(crate) fn place_hosted_edit(
         &self,
         parent: HWND,
@@ -106,6 +173,7 @@ impl App {
         edit: HWND,
         cell: D2D_RECT_F,
         show: bool,
+        activate: bool,
     ) {
         let s = self.scale(parent);
         let inset = (PV_FIELD_EDIT_INSET * s).round() as i32;
@@ -132,7 +200,7 @@ impl App {
                 (h - inset * 2).max(8),
                 flags,
             );
-            if show {
+            if show && activate {
                 // 宿主是被拥有的顶层弹窗：光 `SetFocus` 不行 —— 焦点只能落到
                 // **活动窗口**或它的子窗口上，而不成对地激活宿主时主窗仍是活动窗口，
                 // 键盘于是全打到主窗（BUG 表现：字打进去了、EDIT 里其实是空的）。
@@ -141,7 +209,8 @@ impl App {
         }
     }
 
-    pub(crate) fn hide_edit_cell(&self) {
+    pub(crate) fn hide_edit_cell(&mut self) {
+        self.edit_cell = None;
         if let Some(edit) = self.edit {
             unsafe {
                 let _ = ShowWindow(edit, SW_HIDE);

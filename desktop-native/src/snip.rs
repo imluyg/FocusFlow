@@ -165,6 +165,38 @@ fn pending_new_should_promote(sx: i32, sy: i32, x: i32, y: i32) -> bool {
     (x - sx).abs() >= MIN_DRAG && (y - sy).abs() >= MIN_DRAG
 }
 
+/// 鼠标左键在拖动途中抬起（或捕获被别的窗口抢走）时收掉这一拖；
+/// 若刚才是在标注阶段重选，把选区与阶段退回重选前，旧标注仍在原坐标系里。
+/// 返回是否真的从有拖动态变成了无拖动（调用方据此决定重绘）。
+fn apply_drag_without_button(s: &mut SnipState, lbutton: bool) -> bool {
+    let had_drag = s.drag.is_some();
+    s.drag = drag_without_button(s.drag, lbutton);
+    if !had_drag || s.drag.is_some() {
+        return false;
+    }
+    if let Some(prev) = s.reselect_from.take() {
+        s.sel = prev;
+        s.phase = Phase::Adjust;
+        s.hover = None;
+    }
+    true
+}
+
+/// 新选区确认、进入标注前的状态复位。旧失败回执属于上一笔，必须一起清掉；
+/// 否则重画时那句红字会一直挂在新区上，像是这次也失败了。
+fn start_annotate_for_selection(s: &mut SnipState) {
+    s.drag = None;
+    s.pen_pts.clear();
+    s.phase = Phase::Adjust;
+    s.hover = None;
+    s.marks.clear();
+    s.undo_stack.clear();
+    s.redo_stack.clear();
+    s.selected = None;
+    s.notice = None;
+    s.reselect_from = None;
+}
+
 /// 覆盖层上"单击选窗口"看到的一条候选：Z 序里的一个顶层窗口，带上判得动的四件事。
 #[derive(Clone, Debug)]
 struct Candidate {
@@ -301,6 +333,9 @@ pub struct SnipState {
     geom_sel: Option<(i32, i32, i32, i32)>,
     /// 正在拖：拖法 + 起点；`cur` 是当前点，`pen_pts` 是画笔已走过的点（选区本地坐标）。
     drag: Option<(Drag, i32, i32)>,
+    /// 标注阶段拖出新选区时先记下原选区：捕获/按键中途丢失要退回它，
+    /// 否则会停在 Select 且旧标注按新选区原点错位。
+    reselect_from: Option<(i32, i32, i32, i32)>,
     cur: (i32, i32),
     pen_pts: Vec<(i32, i32)>,
     /// 悬停命中的窗口矩形（Select 阶段的亮区预览）。
@@ -368,6 +403,7 @@ const fn default_state() -> SnipState {
         sel: (0, 0, 0, 0),
         geom_sel: None,
         drag: None,
+        reselect_from: None,
         cur: (0, 0),
         pen_pts: Vec::new(),
         hover: None,
@@ -3870,8 +3906,8 @@ mod tests {
             .find("pub(super) unsafe fn finish_selection")
             .expect("finish_selection 不见了")..];
         let to_clear = finish
-            .find("s.marks.clear();")
-            .expect("进入标注后应清旧 marks");
+            .find("start_annotate_for_selection(&mut s);")
+            .expect("进入标注后应走统一的选区复位（清旧 marks/回执）");
         let discard_before = finish[..to_clear]
             .find("discard_text_edit_before_reselect();")
             .expect("重入标注前没有收掉旧文字框");
@@ -3881,6 +3917,15 @@ mod tests {
         assert!(
             discard_before > annotate_guard,
             "只有真正进入标注并更换选区时才收旧框，quick/pin 不受影响"
+        );
+        let root = include_str!("snip.rs");
+        let reset = &root[root
+            .find("fn start_annotate_for_selection")
+            .expect("选区复位的 helper 不见了")..];
+        let reset = &reset[..reset.find("\n}\n").expect("选区复位 helper 没收尾")];
+        assert!(
+            reset.contains("s.marks.clear();") && reset.contains("s.notice = None;"),
+            "进入标注后要清旧 marks，并清掉上一笔的失败回执"
         );
         let helper = &overlay[overlay
             .find("pub(super) unsafe fn discard_text_edit_before_reselect")
@@ -4974,13 +5019,82 @@ mod tests {
         let cut = src.len();
         let flat: String = src[..cut].chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            flat.contains("s.drag=drag_without_button(s.drag,lbutton)"),
+            flat.contains("apply_drag_without_button(&muts,lbutton)"),
             "拖动结束那条判据没接在 WM_MOUSEMOVE 上：松手后的移动会继续改选区"
         );
         assert!(
             flat.contains("letlbutton=(w.0&0x0001)!=0;"),
             "MK_LBUTTON 不再是拖动那一支的唯一凭据"
         );
+    }
+
+    /// 标注里拖新选区拖到一半捕获被抢/左键信息丢了：必须退回原选区与原标注，
+    /// 不能停在 Select 让旧标注按新选区原点错位显示。
+    #[test]
+    fn losing_the_button_mid_reselect_restores_the_old_adjust_selection() {
+        let old = (100, 100, 300, 260);
+        let grown = (40, 60, 600, 420);
+        let mut s = default_state();
+        s.phase = Phase::Select;
+        s.sel = grown;
+        s.marks.push(Mark {
+            shape: Shape::Rect(5, 5, 20, 20),
+            style: Style {
+                rgb: 0,
+                w: 2,
+                font: 14,
+            },
+        });
+        s.drag = Some((Drag::New, 60, 70));
+        s.reselect_from = Some(old);
+        assert!(apply_drag_without_button(&mut s, false));
+        assert_eq!(s.phase, Phase::Adjust, "捕获丢了还停在 Select");
+        assert_eq!(s.sel, old, "选区没退回重选前，标注会整体错位");
+        assert_eq!(s.marks.len(), 1, "退回原选区不该丢已经画好的标注");
+        assert_eq!(s.drag, None);
+        assert_eq!(s.reselect_from, None, "回滚标记必须收掉");
+
+        // 按着左键时不能误回滚。
+        s.phase = Phase::Select;
+        s.sel = grown;
+        s.drag = Some((Drag::New, 60, 70));
+        s.reselect_from = Some(old);
+        assert!(!apply_drag_without_button(&mut s, true));
+        assert_eq!(s.sel, grown);
+        assert_eq!(s.reselect_from, Some(old));
+
+        let src = prod_src();
+        let flat: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            flat.contains("s.reselect_from=Some(prev_sel);"),
+            "升级成新选区时没记下旧选区，丢失捕获时就无法退回"
+        );
+        assert!(flat.contains("start_annotate_for_selection(&muts);"));
+    }
+
+    /// 新选区确认后旧失败回执必须消失：红字留在新区上会让人以为这次也失败了。
+    #[test]
+    fn a_new_selection_clears_the_previous_failure_notice() {
+        let mut s = default_state();
+        s.phase = Phase::Select;
+        s.sel = (200, 200, 500, 500);
+        s.notice = Some("没存盘：磁盘满了".to_string());
+        s.drag = Some((Drag::New, 1, 2));
+        s.marks.push(Mark {
+            shape: Shape::Rect(0, 0, 10, 10),
+            style: Style {
+                rgb: 0,
+                w: 1,
+                font: 12,
+            },
+        });
+        s.reselect_from = Some((1, 2, 3, 4));
+        start_annotate_for_selection(&mut s);
+        assert_eq!(s.phase, Phase::Adjust);
+        assert_eq!(s.notice, None, "上一笔的失败提示还挂在新选区上");
+        assert!(s.marks.is_empty());
+        assert_eq!(s.drag, None);
+        assert_eq!(s.reselect_from, None);
     }
 
     /// 标注阶段点选区外：没拖够只是点击（不许清标注），拖够才升成重新框选。
@@ -5090,8 +5204,8 @@ mod tests {
             .find("commit_and_close(hwnd,true)")
             .expect("pin 场没有走贴图出口 commit_and_close(hwnd,true)");
         let adjust = flat
-            .find("s.phase=Phase::Adjust")
-            .expect("找不到进标注场的赋值");
+            .find("start_annotate_for_selection(&muts);")
+            .expect("找不到进入标注场的状态复位调用");
         assert!(
             pin_exit < adjust,
             "pin 出口排在进 Adjust 之后了：松手会先变标注场"

@@ -160,17 +160,18 @@ pub(super) unsafe extern "system" fn overlay_proc(
                 if let Ok(mut s) = SNIP.lock() {
                     // 动过鼠标就算"人还在"：闲置那把表从这一刻重新数（绝对上限不受影响）
                     s.last_input = Some(Instant::now());
-                    let had_drag = s.drag.is_some();
-                    s.drag = drag_without_button(s.drag, lbutton);
-                    if had_drag && s.drag.is_none() {
+                    if apply_drag_without_button(&mut s, lbutton) {
                         changed = true;
                     }
                     match s.drag {
                         Some((Drag::NewPending, sx, sy)) => {
                             // 拖过门槛才承认这是"重新框选"；标注到这一刻才允许被清。
                             if pending_new_should_promote(sx, sy, x, y) {
+                                let prev_sel = s.sel;
                                 s.phase = Phase::Select;
                                 s.sel = clamp_rect(norm_rect(sx, sy, x, y), s.base_w, s.base_h);
+                                // 捕获或按键中途丢掉时要能退回这份原选区与原标注。
+                                s.reselect_from = Some(prev_sel);
                                 s.drag = Some((Drag::New, sx, sy));
                                 s.hover = None;
                                 changed = true;
@@ -477,6 +478,7 @@ pub(super) unsafe extern "system" fn overlay_proc(
                     s.pen_pts.clear();
                     s.hover = None;
                     s.sel = (0, 0, 0, 0);
+                    s.reselect_from = None;
                     s.marks.clear();
                     s.undo_stack.clear();
                     s.redo_stack.clear();
@@ -575,14 +577,7 @@ pub(super) unsafe fn finish_selection(hwnd: HWND, annotate: bool) {
     // 否则空框会残留，或之后输入按旧的 text_at 写进新选区的错位坐标。
     discard_text_edit_before_reselect();
     if let Ok(mut s) = SNIP.lock() {
-        s.drag = None;
-        s.pen_pts.clear();
-        s.phase = Phase::Adjust;
-        s.hover = None;
-        s.marks.clear();
-        s.undo_stack.clear();
-        s.redo_stack.clear();
-        s.selected = None;
+        start_annotate_for_selection(&mut s);
     }
     // 把工具条每颗按钮的落点亮进日志：验收脚本据此点按钮，而不是自己抄一遍排版。
     // 这一句只覆盖"刚进标注"那一刻；之后选区每改一次，`draw_bar` 再补一份新的落点。

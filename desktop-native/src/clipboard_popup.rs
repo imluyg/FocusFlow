@@ -982,6 +982,35 @@ mod tests {
         assert!(lay.search.right > lay.search.left);
     }
 
+    /// Alt+1..9 只认当前画得出来的行：高 DPI / 小窗裁掉的行不能被快捷键选中并粘贴。
+    #[test]
+    fn alt_digit_selection_is_limited_to_visible_rows() {
+        use super::wndproc::sys_key_row;
+        assert_eq!(sys_key_row(0x31, 0, 10, 7), Some(0), "Alt+1 选第一行");
+        assert_eq!(sys_key_row(0x37, 0, 10, 7), Some(6), "Alt+7 是屏上最后一行");
+        assert_eq!(
+            sys_key_row(0x38, 0, 10, 7),
+            None,
+            "Alt+8 在 7 行视口里不存在"
+        );
+        assert_eq!(sys_key_row(0x39, 0, 10, 7), None);
+        assert_eq!(
+            sys_key_row(0x37, 5, 10, 7),
+            None,
+            "滚动后超出列表末尾也不行"
+        );
+        assert_eq!(sys_key_row(0x33, 5, 10, 7), Some(7));
+        assert_eq!(sys_key_row(0x31, 0, 0, 7), None, "空列表无行可选");
+        assert_eq!(sys_key_row(0x30, 0, 10, 7), None, "0 不是行号快捷键");
+        assert_eq!(sys_key_row(0x31, 0, 10, 0), None, "一行都画不出来时不能选");
+
+        let flat: String = prod_src().chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            flat.contains("sys_key_row(vk,st.scroll,st.rows().len(),visible)"),
+            "Alt+数字键没有走按可视行数截断的判据"
+        );
+    }
+
     #[test]
     fn layout_survives_a_tiny_window() {
         let lay = layout_for(10, 10, 96.0);

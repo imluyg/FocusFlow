@@ -502,6 +502,8 @@ struct App {
     edit: Option<HWND>,
     /// EDIT 的顶层宿主窗（画主题底与描边，位置用屏幕坐标）。
     edit_host: Option<HWND>,
+    /// 行内编辑当前覆盖的客户区矩形（DIP）；窗口改尺寸/换 DPI 时按它重摆宿主。
+    edit_cell: Option<D2D_RECT_F>,
     /// 日期选择器（顶层弹出窗，懒创建）。
     date_pick: Option<HWND>,
     edit_target: Option<EditTarget>,

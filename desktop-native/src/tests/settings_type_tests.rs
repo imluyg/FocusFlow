@@ -459,6 +459,60 @@ fn settings_confirmation_modal_swallows_mouse_wheel() {
     }
 }
 
+/// 行内编辑的宿主只在进入编辑时摆一次的话，主窗改尺寸/换 DPI/被外部移动之后就悬在
+/// 旧屏幕位置。矩形按 DIP 存、每次按当前缩放重算，四条几何消息都要触发重摆；
+/// 重摆不能再把前台抢回编辑宿主。
+#[test]
+fn inline_edit_host_follows_resize_move_and_dpi_changes() {
+    use super::rect;
+    let cell = rect(120.0, 200.0, 150.0, 26.0);
+    let at_one = crate::app_edit::edit_cell_px(cell, 1.0);
+    assert_eq!(at_one.left, 120.0);
+    assert_eq!(at_one.top, 200.0);
+    assert_eq!(at_one.right - at_one.left, 150.0);
+    assert_eq!(at_one.bottom - at_one.top, 26.0);
+    let at_one_half = crate::app_edit::edit_cell_px(cell, 1.5);
+    assert_eq!(at_one_half.left, 180.0);
+    assert_eq!(at_one_half.top, 300.0);
+    assert_eq!(at_one_half.right - at_one_half.left, 225.0);
+    assert_eq!(at_one_half.bottom - at_one_half.top, 39.0);
+
+    let prod = crate::src_scan_util::prod_src();
+    assert!(
+        prod.contains("self.edit_cell = Some(cell);"),
+        "进入行内编辑时要记住 DIP 矩形"
+    );
+    assert!(
+        prod.contains("self.edit_cell = None;"),
+        "收起行内编辑时要清掉矩形，之后没在编就不该再重摆"
+    );
+    assert!(
+        prod.contains("self.place_row_edit_at(parent, cell, false);"),
+        "重摆路径不能重新激活编辑宿主"
+    );
+    assert!(
+        prod.contains("if show && activate {"),
+        "只有进入编辑态才允许 SetForegroundWindow"
+    );
+    for (name, until) in [
+        ("WM_SIZE =>", "WM_ENTERSIZEMOVE =>"),
+        ("WM_EXITSIZEMOVE =>", "WM_MOVE =>"),
+        ("WM_MOVE =>", "WM_DPICHANGED =>"),
+        ("WM_DPICHANGED =>", "WM_GETMINMAXINFO =>"),
+    ] {
+        let at = prod.find(name).unwrap_or_else(|| panic!("{name} 不见了"));
+        let end = prod[at..]
+            .find(until)
+            .map(|n| n + at)
+            .unwrap_or_else(|| panic!("{until} 不见了"));
+        let body = &prod[at..end];
+        assert!(
+            body.contains("app.reposition_edit_cell(hwnd)"),
+            "{name} 没有重摆仍在编辑的行内宿主"
+        );
+    }
+}
+
 /// 行内编辑框只靠 Enter/Esc/点击外部收尾（宿主失焦不提交）。右键、标题栏点击和
 /// 从别的窗口切回主窗都会把焦点从编辑宿主拿走；这三条路必须像左键一样先提交并收起，
 /// 否则 EDIT 留在屏上却收不到键盘输入，Esc/Enter 也被 edit_target 挡住。

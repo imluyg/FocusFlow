@@ -366,7 +366,7 @@ impl App {
                 let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(end)));
             }
         }
-        self.place_hosted_edit(hwnd, host, edit, lay.search, self.clip_search_focused);
+        self.place_hosted_edit(hwnd, host, edit, lay.search, self.clip_search_focused, true);
     }
 
     pub(crate) fn hide_clip_search_edit(&mut self) {

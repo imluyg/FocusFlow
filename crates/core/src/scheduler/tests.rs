@@ -106,14 +106,15 @@ fn a_failed_launch_is_remembered_on_the_task_row() {
         true,
     )
     .expect("夹具任务应能建起来");
-    record_last_error(id, Some("目标程序不见了"));
+    let snapshot = get_all_tasks().into_iter().find(|t| t.id == id).unwrap();
+    record_last_error(&snapshot, Some("目标程序不见了"));
     let t = get_all_tasks().into_iter().find(|t| t.id == id).unwrap();
     assert_eq!(
         t.last_error.as_deref(),
         Some("目标程序不见了"),
         "失败原因必须随清单一起读回来"
     );
-    record_last_error(id, None);
+    record_last_error(&t, None);
     let t = get_all_tasks().into_iter().find(|t| t.id == id).unwrap();
     assert_eq!(t.last_error, None, "成功启动后旧账要清掉");
 }
@@ -666,7 +667,8 @@ fn fixing_the_config_clears_the_stale_failure_reason() {
         return; // 与既有测试同口径：没有 notepad 的机器跳过建任务
     }
     let id = add_task("改坏的任务", notepad, "", "daily", "00:01", true).unwrap();
-    record_last_error(id, Some("目标程序不见了"));
+    let snapshot = get_all_tasks().into_iter().find(|x| x.id == id).unwrap();
+    record_last_error(&snapshot, Some("目标程序不见了"));
 
     update_task(id, Some("只改个名字"), None, None, None, None, None).unwrap();
     let t = get_all_tasks().into_iter().find(|x| x.id == id).unwrap();
@@ -682,6 +684,71 @@ fn fixing_the_config_clears_the_stale_failure_reason() {
         t.last_error, None,
         "调度时刻已改对，面板不能继续念旧配置的失败原因"
     );
+}
+
+/// 调度线程写回失败原因必须按“写下结论时的那套配置”做条件：
+/// 用户改完配置/删了任务之后，旧快照的失败不能挂到新配置上，也不能把新失败清掉。
+#[test]
+fn a_stale_failure_result_cannot_overwrite_a_newer_config() {
+    let _g = isolate_app_dir("stale_last_error");
+    let notepad = r"C:\Windows\notepad.exe";
+    if !std::path::Path::new(notepad).is_file() {
+        return;
+    }
+    let id = add_task("会被改配置", notepad, "", "daily", "00:01", true).unwrap();
+    let old_snapshot = get_all_tasks().into_iter().find(|t| t.id == id).unwrap();
+
+    update_task(id, None, None, None, None, Some("00:02"), None).unwrap();
+    record_last_error(&old_snapshot, Some("旧配置执行失败"));
+    let current = get_all_tasks().into_iter().find(|t| t.id == id).unwrap();
+    assert_eq!(
+        current.last_error, None,
+        "旧配置的失败结果不能在配置改完之后才写回到新配置上"
+    );
+
+    // 新配置自己写下的失败必须保留；只改名字不算修配置，不能把原因清掉。
+    record_last_error(&current, Some("新配置执行失败"));
+    update_task(id, Some("改个名字"), None, None, None, None, None).unwrap();
+    let after_rename = get_all_tasks().into_iter().find(|t| t.id == id).unwrap();
+    assert_eq!(
+        after_rename.last_error.as_deref(),
+        Some("新配置执行失败"),
+        "只改名不能抹掉新配置的失败原因"
+    );
+}
+
+/// 接线守卫：配置变更与清 `last_error` 必须在同一条 UPDATE 里（否则两者之间调度线程
+/// 写下的新失败会被第二条语句清掉）；写回失败原因必须带配置条件。
+#[test]
+fn clearing_the_failure_reason_is_atomic_with_the_config_update() {
+    let src = include_str!("mod.rs").replace("\r\n", "\n");
+    let at = src.find("pub fn update_task(").expect("update_task 不见了");
+    let body = &src[at..at + src[at..].find("\n}\n").expect("update_task 没收尾")];
+    let flat: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        flat.contains("last_error=CASEWHEN?8THENNULLELSElast_errorEND"),
+        "清 last_error 必须合并进主 UPDATE 的同一句 CASE"
+    );
+    assert!(
+        !flat.contains("UPDATEscheduled_tasksSETlast_error=NULL"),
+        "不能再用单独的 UPDATE 清 last_error（中间会吃掉调度线程写入的新失败）"
+    );
+    let at = src
+        .find("fn record_last_error(")
+        .expect("record_last_error 不见了");
+    let body = &src[at..at + src[at..].find("\n}\n").expect("record_last_error 没收尾")];
+    let flat: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    for cond in [
+        "target_path=?3",
+        "COALESCE(args,'')=?4",
+        "schedule_type=?5",
+        "schedule_time=?6",
+    ] {
+        assert!(
+            flat.contains(cond),
+            "失败原因写回缺少配置条件 {cond}：旧快照的结论会覆盖新配置"
+        );
+    }
 }
 
 /// 写库失败时，本轮兜底记忆必须顶得上；重启后则以库里那次为准。
