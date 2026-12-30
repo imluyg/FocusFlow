@@ -111,35 +111,50 @@ pub(crate) fn ensure_defaults(p: &mut AccountingPanel) {
     p.prefs = crate::accounting::prefs::load();
     // 记住的那一套要过同一把尺子：分类被删了还预填它，下一次保存就会写进一个
     // 不存在的分类（弹窗上看不出来，因为下拉会退回第一项）。
+    //
+    // 但"这一轮没读全"不等于"分类被删了"：读库失败时只放弃本帧预填，绝不能清
+    // 内存里的偏好 —— 否则用户下一笔记账走到 `save_last`，就会把清空后的值永久写回
+    // 磁盘（一次瞬时故障变成永久丢偏好）。只有清单完整读出、确认分类/子分类不在
+    // 清单里时才清。
+    let mut reuse_last = true;
     if !p.prefs.last_cat.is_empty() {
         let (all, why) = cats_readout();
         if !why.is_empty() {
-            tracing::info!("记账：分类清单没读全，上次的分类先不复用：{why}");
-            p.prefs.last_cat.clear();
-            p.prefs.last_sub.clear();
+            tracing::info!(
+                "记账：分类清单没读全，上次的分类这次先不复用（保留偏好，等清单可读再验证）：{why}"
+            );
+            reuse_last = false;
         } else if !all.contains(&p.prefs.last_cat) {
             p.prefs.last_cat.clear();
             p.prefs.last_sub.clear();
         }
     }
-    if !p.prefs.last_cat.is_empty() && !p.prefs.last_sub.is_empty() {
+    if reuse_last && !p.prefs.last_cat.is_empty() && !p.prefs.last_sub.is_empty() {
         let (list, why) = subs_readout(&p.prefs.last_cat);
-        if !why.is_empty() || !list.contains(&p.prefs.last_sub) {
+        if !why.is_empty() {
+            tracing::info!(
+                "记账：子分类清单没读全，上次的分类这次先不复用（保留偏好，等清单可读再验证）：{why}"
+            );
+            reuse_last = false;
+        } else if !list.contains(&p.prefs.last_sub) {
             p.prefs.last_sub.clear();
         }
     }
     if p.prefs.last_cat.is_empty() {
         p.prefs.last_sub.clear();
     }
-    // 第一帧就把草稿摆成「上次那一套」（这时用户还没输入任何东西）。
+    // 第一帧就把草稿摆成「上次那一套」（这时用户还没输入任何东西）。读不全时
+    // 分类与子分类都不预填（也免得下一次保存把留着的偏好覆盖成空）。
     if p.draft.item.is_empty()
         && p.draft.amount.is_empty()
         && p.draft.category.is_empty()
         && p.draft.store.is_empty()
     {
         p.draft.rtype = p.prefs.last_type.clone();
-        p.draft.category = p.prefs.last_cat.clone();
-        p.draft.subcategory = p.prefs.last_sub.clone();
+        if reuse_last {
+            p.draft.category = p.prefs.last_cat.clone();
+            p.draft.subcategory = p.prefs.last_sub.clone();
+        }
         p.draft.store = p.prefs.last_store.clone();
     }
 }

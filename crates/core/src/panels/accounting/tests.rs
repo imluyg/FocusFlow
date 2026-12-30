@@ -964,6 +964,53 @@ fn saving_without_category_keeps_the_last_category() {
     assert_eq!(after.last_sub, "地铁");
 }
 
+/// 分类清单这一次读不出来，不能把"上次的分类/子分类"当成已被删除而清掉：
+/// 读失败只该让本帧不预填；用户随后记一笔时 `save_last` 会把内存里的偏好写回磁盘，
+/// 所以内存里一清，瞬时故障就变成了永久丢失。
+#[test]
+fn unreadable_category_list_keeps_last_category_prefs_on_disk() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_prefs_keep_unreadable");
+    let prefs = Prefs {
+        last_cat: "食品饮料".to_string(),
+        last_sub: "午餐".to_string(),
+        last_store: "美团".to_string(),
+        ..Prefs::default()
+    };
+    prefs.save().expect("写偏好");
+    // 库的落点被目录占住：本轮分类清单一定读不出来。
+    std::fs::create_dir_all(accounting::db_path()).expect("把库落点占成目录");
+    let mut p = AccountingPanel::new();
+    let _ = p.view();
+    assert_eq!(
+        p.prefs.last_cat, "食品饮料",
+        "读失败不能清掉内存里的上次分类"
+    );
+    assert_eq!(p.prefs.last_sub, "午餐");
+    assert!(
+        p.draft.category.is_empty(),
+        "清单没读全的当帧先不复用上次分类"
+    );
+
+    // 故障恢复（目录挪走、重建库），用户正常记一笔（不选分类）。
+    std::fs::remove_dir(accounting::db_path()).expect("挪走占位目录");
+    accounting::init_db().expect("恢复建库");
+    crate::db::connection::clear_aux_cache();
+    let _ = p.view();
+    p.set_field("d_item", "午饭");
+    p.set_field("d_amount", "25");
+    p.action("add_record");
+    assert!(p.list_msg.starts_with("已保存"), "{}", p.list_msg);
+
+    let saved = crate::accounting::prefs::load();
+    assert_eq!(
+        saved.last_cat, "食品饮料",
+        "一次读失败后的下一笔记账，不能把清空的上次分类永久写回磁盘"
+    );
+    assert_eq!(saved.last_sub, "午餐");
+    assert_eq!(saved.last_store, "美团");
+}
+
 /// 添加表单：切了收支类型又没写分类，旧类型记下的分类不能继续预填（d02f3c4 修过快速
 /// 记账那一腿，表单这条 `save_last` 漏了）。
 #[test]
