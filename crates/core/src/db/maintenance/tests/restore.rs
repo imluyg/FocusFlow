@@ -489,6 +489,101 @@ fn pending_restore_runs_once_and_clears_the_marker() {
     assert!(run_pending_restore().is_none(), "标记没了就不该再跑");
 }
 
+/// 待恢复标记记下了整组成员清单；用户确认后到重启前若组里少了一份备份（被轮转/
+/// 手工清理），恢复必须整组拒绝、当前库一份不动 —— 不能只恢复剩下的成员再报成功，
+/// 否则年度库与附属库会停在两个不同的时间点。
+#[test]
+fn pending_restore_refuses_the_whole_group_when_a_recorded_member_is_gone() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_pending_missing_member");
+    let year = 2026;
+    let year_path = seed_year(year, 4, 42);
+    let aux_path = crate::paths::data_dir().join("focusflow_clipboard.db");
+    {
+        let conn = rusqlite::Connection::open(&aux_path).unwrap();
+        conn.execute_batch("CREATE TABLE keeper(value INTEGER);")
+            .unwrap();
+        conn.execute("INSERT INTO keeper(value) VALUES (11)", [])
+            .unwrap();
+    }
+    let outcome = backup_database(5);
+    assert!(
+        outcome.is_complete(),
+        "夹具前提：这一轮备份要成功: {outcome:?}"
+    );
+    let stamp = newest_stamp();
+    let set = list_backup_sets()
+        .expect("列备份组")
+        .into_iter()
+        .find(|s| s.stamp == stamp)
+        .expect("要能找到刚备份的那一组");
+    assert_eq!(
+        set.dbs.len(),
+        2,
+        "夹具前提：这一组要有年度库和附属库两份: {set:?}"
+    );
+    let victim = set
+        .dbs
+        .iter()
+        .find(|d| d.unit == "clipboard")
+        .expect("夹具前提：附属库也要进这一组")
+        .clone();
+
+    write_pending_restore(&stamp).expect("写标记");
+    let marker = std::fs::read_to_string(pending_restore_path()).expect("读标记");
+    for db in &set.dbs {
+        assert!(
+            marker.contains(&format!("file={}", db.name)),
+            "标记要逐行记下整组成员 {}: {marker}",
+            db.name
+        );
+    }
+    // 用户确认之后、重启之前：这一组被轮转/手工清理掉了一份。
+    std::fs::remove_file(&victim.path).expect("删掉组里一份备份");
+
+    // 当前两个库都改成与备份不同的值：被拒绝时它们必须一份都没被动过。
+    {
+        let conn = connection::open_rw(&year_path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 7 WHERE date_key = 4", [])
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&aux_path).unwrap();
+        conn.execute("UPDATE keeper SET value = 99", []).unwrap();
+    }
+    let before = list_backup_sets().expect("列备份组").len();
+
+    let report = run_pending_restore().expect("标记存在就该交回一份报告");
+    let why = report
+        .error
+        .as_deref()
+        .expect("少一份必须整组拒绝并交回原因");
+    assert!(report.restored.is_empty(), "拒绝时一份都不许换: {report:?}");
+    assert!(why.contains(&victim.name), "原因要点名少了哪一份: {why}");
+    assert!(why.contains("整组拒绝"), "要说清当前库一份未动: {why}");
+    assert!(
+        report.snapshot.is_none(),
+        "拒绝发生在快照之前，不应多拍一份快照: {report:?}"
+    );
+    assert_eq!(read_count(&year_path, 4), 7, "年度库必须保持拒绝前的内容");
+    {
+        let conn = rusqlite::Connection::open(&aux_path).unwrap();
+        let v: i64 = conn
+            .query_row("SELECT value FROM keeper", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 99, "附属库必须保持拒绝前的内容");
+    }
+    assert_eq!(
+        list_backup_sets().expect("列备份组").len(),
+        before,
+        "拒绝不应留下新的快照组"
+    );
+    assert!(
+        !pending_restore_path().exists(),
+        "失败后标记要改名，不无限重试"
+    );
+}
+
 /// 恢复成功后改名归档失败（只读/被占/同步盘）时，必须退回原位改写为已消费终态：
 /// 不能留着原 stamp 让下次启动再把旧备份整组恢复一遍、覆盖首次恢复后新写入的数据。
 #[test]

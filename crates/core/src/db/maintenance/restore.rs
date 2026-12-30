@@ -411,11 +411,61 @@ fn verify_restore_payload(db: &BackupFile) -> Result<(), String> {
 /// 删掉它的已提交 WAL 就是丢数据），成功后删除回滚边车。任何一步失败都停在那里，
 /// 错误信息里带"已换了哪几份、快照在哪"。
 pub fn restore_set(stamp: &str) -> std::result::Result<RestoreReport, String> {
+    restore_set_expected(stamp, None)
+}
+
+/// 核对当前备份组成员与用户确认那一刻的清单是否完全一致。
+///
+/// 待恢复标记在 `write_pending_restore` 时逐行记下了整组的 `.db` 文件；恢复时若这组
+/// 被备份轮转/手工移动弄丢了一份，只恢复剩下的成员会让年度库停在旧时间点、附属库
+/// 停在恢复后的时间点，而回执照旧念「恢复成功」。少一份或多一份都必须整组拒绝。
+fn check_pending_members(
+    stamp: &str,
+    expected: &[String],
+    actual: &[BackupFile],
+) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let want: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+    let have: BTreeSet<&str> = actual.iter().map(|d| d.name.as_str()).collect();
+    let missing: Vec<&str> = want.difference(&have).copied().collect();
+    let extra: Vec<&str> = have.difference(&want).copied().collect();
+    if missing.is_empty() && extra.is_empty() {
+        return Ok(());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!(
+            "少了我确认时有的 {} 份：{}",
+            missing.len(),
+            missing.join("、")
+        ));
+    }
+    if !extra.is_empty() {
+        parts.push(format!(
+            "多了确认时没有的 {} 份：{}",
+            extra.len(),
+            extra.join("、")
+        ));
+    }
+    Err(format!(
+        "待恢复标记记录的备份组 {stamp} 与当前备份目录不一致（{}）；\
+         为免各库恢复到不同时间点，整组拒绝恢复，当前库一份未动",
+        parts.join("；")
+    ))
+}
+
+fn restore_set_expected(
+    stamp: &str,
+    expected: Option<&[String]>,
+) -> std::result::Result<RestoreReport, String> {
     let sets = list_backup_sets()?;
     let set = sets
         .into_iter()
         .find(|s| s.stamp == stamp)
         .ok_or_else(|| format!("备份目录里没有时间戳为 {stamp} 的备份组"))?;
+    if let Some(expected) = expected {
+        check_pending_members(stamp, expected, &set.dbs)?;
+    }
 
     // 1) 整组先全部验一遍：任何一份不过 ⇒ 一份都不动。
     for db in &set.dbs {
@@ -665,7 +715,17 @@ pub fn run_pending_restore() -> Option<RestoreReport> {
             format!("{} 里没有 stamp 行，认不出要恢复哪一组", path.display()),
         ));
     }
-    match restore_set(&stamp) {
+    // 标记里写着的 `file=` 行就是用户确认那一刻整组的成员清单；非空时逐份核对
+    // （老格式标记没带清单，仍按时间戳整组恢复，保持兼容）。
+    let expected: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("file="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let expected = (!expected.is_empty()).then_some(expected);
+    match restore_set_expected(&stamp, expected.as_deref()) {
         Ok(mut report) => {
             match consume_pending_marker(&path) {
                 Ok(done) => {
