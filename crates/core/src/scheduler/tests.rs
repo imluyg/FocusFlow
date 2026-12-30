@@ -1132,6 +1132,121 @@ fn interval_uses_absolute_elapsed_time_not_wall_clock_difference() {
     );
 }
 
+/// 模拟一个有夏令时的时区：2026-03-29 02:00–03:00 的墙上时间不存在（春季前拨一小时），
+/// 2026-10-25 02:00–03:00 出现两次（秋季拨回）。本地时间用 `local`，其余用 UTC。
+#[derive(Clone)]
+struct FakeDst;
+
+impl chrono::TimeZone for FakeDst {
+    type Offset = chrono::FixedOffset;
+
+    fn from_offset(_offset: &Self::Offset) -> Self {
+        FakeDst
+    }
+
+    fn offset_from_local_date(
+        &self,
+        local: &chrono::NaiveDate,
+    ) -> chrono::LocalResult<Self::Offset> {
+        self.offset_from_local_datetime(&local.and_hms_opt(12, 0, 0).unwrap())
+    }
+
+    fn offset_from_local_datetime(
+        &self,
+        local: &chrono::NaiveDateTime,
+    ) -> chrono::LocalResult<Self::Offset> {
+        use chrono::{FixedOffset, LocalResult, NaiveDate};
+        let spring_gap = NaiveDate::from_ymd_opt(2026, 3, 29)
+            .unwrap()
+            .and_hms_opt(2, 0, 0)
+            .unwrap();
+        let summer_from = spring_gap + chrono::Duration::hours(1);
+        let fall_fold = NaiveDate::from_ymd_opt(2026, 10, 25)
+            .unwrap()
+            .and_hms_opt(2, 0, 0)
+            .unwrap();
+        let winter_from = fall_fold + chrono::Duration::hours(1);
+        let winter = FixedOffset::east_opt(0).unwrap();
+        let summer = FixedOffset::east_opt(3600).unwrap();
+        if *local >= spring_gap && *local < summer_from {
+            LocalResult::None
+        } else if *local >= fall_fold && *local < winter_from {
+            // 后出现的那一次用冬令时偏移（+0），所以它才是较晚的绝对时刻。
+            LocalResult::Ambiguous(summer, winter)
+        } else if *local >= summer_from && *local < fall_fold {
+            LocalResult::Single(summer)
+        } else {
+            LocalResult::Single(winter)
+        }
+    }
+
+    fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> Self::Offset {
+        self.offset_from_utc_datetime(&utc.and_hms_opt(12, 0, 0).unwrap())
+    }
+
+    fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> Self::Offset {
+        use chrono::{FixedOffset, NaiveDate};
+        let summer_from = NaiveDate::from_ymd_opt(2026, 3, 29)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap();
+        let winter_from = NaiveDate::from_ymd_opt(2026, 10, 25)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap();
+        if *utc >= summer_from && *utc < winter_from {
+            FixedOffset::east_opt(3600).unwrap()
+        } else {
+            FixedOffset::east_opt(0).unwrap()
+        }
+    }
+}
+
+/// 旧记录落在当前时区规则的春季跳变缺口里时，不能被当成「从来没跑过」当场触发；
+/// 回拨的重复小时仍取较晚的一次。
+#[test]
+fn legacy_last_run_in_a_spring_forward_gap_does_not_fire_early() {
+    use chrono::{NaiveDate, TimeZone as _};
+    let day = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+    let gap = day.and_hms_opt(2, 30, 0).unwrap();
+    assert!(
+        FakeDst.from_local_datetime(&gap).latest().is_none(),
+        "夹具前提：02:30 在这个时区确实不存在"
+    );
+    assert_eq!(
+        legacy_epoch_in(&FakeDst, &gap),
+        Some(gap.and_utc().timestamp()),
+        "缺口里的旧记录用跳变前的偏移（+0）解释，等价于当地 03:30；关键是 Some 而不是当作没跑过"
+    );
+
+    let fold = NaiveDate::from_ymd_opt(2026, 10, 25)
+        .unwrap()
+        .and_hms_opt(2, 30, 0)
+        .unwrap();
+    assert_eq!(
+        legacy_epoch_in(&FakeDst, &fold),
+        Some(fold.and_utc().timestamp()),
+        "重复小时取较晚的一次（冬令时 +0），不能把前一小时当成已过满间隔"
+    );
+
+    let winter = NaiveDate::from_ymd_opt(2026, 1, 15)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    assert_eq!(
+        legacy_epoch_in(&FakeDst, &winter),
+        Some(winter.and_utc().timestamp())
+    );
+    let summer = NaiveDate::from_ymd_opt(2026, 7, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    assert_eq!(
+        legacy_epoch_in(&FakeDst, &summer),
+        Some(summer.and_utc().timestamp() - 3600)
+    );
+}
+
 /// 接线回归：以后新启动写进去的必须是带偏移的 RFC3339（不是又退回只有墙上时间的旧串），
 /// 且这个新格式要能被 daily / once 两项的日期与“已经跑过”判据同时读懂。
 #[test]

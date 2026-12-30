@@ -688,10 +688,32 @@ fn last_run_epoch(raw: &str) -> Option<i64> {
         return Some(at.timestamp());
     }
     let naive = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S").ok()?;
-    Local
-        .from_local_datetime(&naive)
-        .latest()
-        .map(|at| at.timestamp())
+    legacy_epoch_in(&Local, &naive)
+}
+
+/// 旧格式 `last_run`（只有本地墙上时间、没有偏移）在给定时区规则下还原成绝对秒。
+///
+/// 回拨造成的重复小时里同一串墙上时间对应两个绝对时刻，旧记录分不清是哪一次 ——
+/// 取**较晚**的一次，宁可晚跑，也不能把上一个小时当成已过满间隔而提前触发。
+///
+/// 春季跳变缺口里的墙上时间在当前时区规则下不存在（例如记录时在不实行夏令时的时区，
+/// 之后系统改到有夏令时的时区）：旧写法 `.latest()` 返回 `None`，interval 于是把它当成
+/// 「从来没跑过」当场触发。这里改用缺口前一侧的偏移解释，等价于把墙上时间向后推一个
+/// 缺口长度；宁可晚跑一个缺口，也不要提前启动。
+fn legacy_epoch_in<Tz: TimeZone>(tz: &Tz, naive: &NaiveDateTime) -> Option<i64> {
+    use chrono::{LocalResult, Offset};
+    match tz.from_local_datetime(naive) {
+        LocalResult::Single(at) => Some(at.timestamp()),
+        LocalResult::Ambiguous(_, latest) => Some(latest.timestamp()),
+        LocalResult::None => {
+            let probe = naive.checked_sub_signed(chrono::Duration::hours(2))?;
+            let offset = tz.from_local_datetime(&probe).latest()?.offset().fix();
+            offset
+                .from_local_datetime(naive)
+                .single()
+                .map(|at| at.timestamp())
+        }
+    }
 }
 
 /// 本次成功启动要写进 `last_run` 的时间戳：带本地 UTC 偏移的 RFC3339（秒精度）。
