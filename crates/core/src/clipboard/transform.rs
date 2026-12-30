@@ -193,6 +193,10 @@ fn strip_tracking_in_word(word: &str) -> Option<String> {
                     if let Some(cut) = trailing_prose_start(value) {
                         prose = &value[cut..];
                     }
+                } else if let Some(cut) = trailing_prose_start(pair) {
+                    // `?utm_source看看`：没有 `=` 时追踪键名后面紧贴的正文同样要留下
+                    // （键名本身只可能是 ASCII；非 ASCII 尾巴是紧贴 URL 的人话）。
+                    prose = &pair[cut..];
                 }
             }
             continue;

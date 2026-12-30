@@ -76,31 +76,49 @@ pub(super) const ALLOWED_EXECUTABLES: [&str; 24] = [
     "powerpnt.exe",
 ];
 
-/// 内置白名单程序允许存放的目录（已 canonicalize，供组件前缀比较）。
+/// 内置白名单程序允许存放的**父目录**是否可信（`parent` 已 canonicalize）。
 ///
 /// 只比对文件名等于允许把任意程序改名成 `notepad.exe` 丢进临时目录，
 /// 因此内置白名单必须同时限制来源目录。
-pub(super) fn trusted_exe_dirs() -> Vec<std::path::PathBuf> {
-    const KEYS: [&str; 5] = [
-        "WINDIR",
-        "SystemRoot",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramW6432",
-    ];
-    let mut dirs = Vec::new();
-    for key in KEYS {
-        if let Some(p) = std::env::var_os(key) {
-            // 空串不是"根目录"：`PathBuf::from("").canonicalize()` 会失败，
-            // 留下来的空路径会让 `is_under` 匹配一切（见那条函数的空根判据）。
-            if p.is_empty() {
-                continue;
-            }
-            let p = std::path::PathBuf::from(p);
-            dirs.push(p.canonicalize().unwrap_or(p));
+///
+/// Program Files 整棵树由管理员保护，整棵可信；WINDIR 不能按前缀放行整个子树：
+/// `C:\Windows\Temp` 默认对普通用户可写（Users 有 CreateFiles），改名后的程序
+/// 丢进去就能绕过这道闸。WINDIR 只认根目录本身（`C:\Windows\notepad.exe` 等
+/// 老式存根）与 `System32`/`SysWOW64` 两棵系统目录树。
+pub(super) fn is_trusted_install_parent(parent: &std::path::Path) -> bool {
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        let Some(p) = env_dir(key) else { continue };
+        let root = p.canonicalize().unwrap_or(p);
+        if is_under(&root, parent) {
+            return true;
         }
     }
-    dirs
+    for key in ["WINDIR", "SystemRoot"] {
+        let Some(p) = env_dir(key) else { continue };
+        let root = p.canonicalize().unwrap_or(p);
+        // 根目录本身（直接放在 Windows 下的 notepad.exe 等）：只认这一层，不认子目录。
+        let same_depth =
+            parent.components().count() == root.components().count() && is_under(&root, parent);
+        if same_depth {
+            return true;
+        }
+        for sub in ["System32", "SysWOW64"] {
+            let dir = root.join(sub);
+            let dir = dir.canonicalize().unwrap_or(dir);
+            if is_under(&dir, parent) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 环境变量里的目录；空串不是"根目录"（`PathBuf::from("").canonicalize()` 会失败，
+/// 留下的空路径会让 `is_under` 匹配一切，见那条函数的空根判据）。
+fn env_dir(key: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(key)
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// Windows 路径大小写不敏感：按路径组件逐一比较，忽略 ASCII 大小写。
@@ -546,8 +564,7 @@ pub(super) fn validate_exe_target(p: &std::path::Path) -> anyhow::Result<()> {
     // 用户在 allow_extra 里写的文件名是他自己的显式授权，不再限制目录。
     if !from_extra {
         let parent = canon.parent().unwrap_or(&canon);
-        let trusted = trusted_exe_dirs();
-        if !trusted.iter().any(|root| is_under(root, parent)) {
+        if !is_trusted_install_parent(parent) {
             anyhow::bail!(
                 "{file_name} 不在系统安装目录内（实际位置 {}），可能是改名后的其他程序；\
                  确实需要请在 config.ini 的 [scheduler] allow_extra 中登记该文件名{ALLOW_EXTRA_HINT}",

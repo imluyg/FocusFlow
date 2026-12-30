@@ -944,12 +944,24 @@ pub fn clear_unpinned() -> Result<usize, String> {
     // 起点比界大，必须留下（原先按"代次相等"判，代次只能等删除成功后才推进，于是这段里
     // 的新复制全被当代次过期丢掉，历史里静默没有）。失败时**不落界**：失败的清空一个
     // 旧件都不该丢（见 `a_failed_clear_does_not_discard_queued_items`）。
-    let capture_boundary = capture_start_mark();
-    let clear_sequence = current_clipboard_sequence();
+    let (clear_sequence, capture_boundary) =
+        clear_marks(current_clipboard_sequence, capture_start_mark);
     let deleted = delete_rows_cleaning_files(&conn, &ids)?;
     record_clear_capture_start(capture_boundary);
     record_clear_sequence(clear_sequence);
     Ok(deleted)
+}
+
+/// 清空前的两枚标记：**先取剪贴板序号，再领采集起点界**。
+///
+/// 反过来（先界后序号）时，两步之间发生的新复制会把它的序号记成清空屏障：
+/// 这一笔的采集起点虽晚于界，仍会被 `sequence <= cleared_sequence` 当成旧序号丢掉。
+/// 序号先取之后，之后发生的任何新复制序号都更大，序号那一关放行；起点早于界的
+/// 采集件仍按「清空前的旧件」处理。
+fn clear_marks(sequence: impl FnOnce() -> u32, mark: impl FnOnce() -> u64) -> (u32, u64) {
+    let clear_sequence = sequence();
+    let capture_boundary = mark();
+    (clear_sequence, capture_boundary)
 }
 
 // ---------------------------------------------------------------------------

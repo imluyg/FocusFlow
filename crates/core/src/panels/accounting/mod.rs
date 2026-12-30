@@ -346,11 +346,15 @@ pub(crate) fn norm_date(raw: &str) -> Option<String> {
 
 /// 金额统一两位小数（Lua 的 `fmt2`）。
 pub(crate) fn fmt2(v: f64) -> String {
+    // 分位以下的浮点噪声（如 0.1+0.2-0.3）不能印成 "-0.00"：先归零再格式化。
+    let v = if v.abs() < 0.005 { 0.0 } else { v };
     format!("{v:.2}")
 }
 
 /// 净额：正数带 `+` 号（Lua 的 `fmt_net`）。
 pub(crate) fn fmt_net(v: f64) -> String {
+    // 与 fmt2 同一条：数学上为 0 的净额（浮点求和可能留下 ±1e-16）不许显示 ±0.00。
+    let v = if v.abs() < 0.005 { 0.0 } else { v };
     if v > 0.0 {
         format!("+{v:.2}")
     } else {

@@ -281,6 +281,15 @@ fn strip_tracking_keeps_prose_and_brackets_glued_to_the_url() {
         // 只有追踪参数、带尾随 `&`：不能留下一个孤零零的 `?`/`&`。
         ("https://e.com/p?utm_source=x&", "https://e.com/p"),
         ("https://e.com/p?a=1&utm_source=x&", "https://e.com/p?a=1"),
+        // 没有 `=` 的追踪键名后面紧贴正文：键名本身只可能是 ASCII，尾巴是正文。
+        (
+            "打开https://e.com/p?utm_source看看",
+            "打开https://e.com/p看看",
+        ),
+        (
+            "https://e.com/p?a=1&utm_medium开心",
+            "https://e.com/p?a=1开心",
+        ),
         // 没有追踪参数的普通 URL 原样不动（哪怕带着尾随 `&`）。
         ("https://e.com/p?a=1&", "https://e.com/p?a=1&"),
     ] {
@@ -555,6 +564,32 @@ fn only_captures_started_before_the_clear_or_reading_old_sequence_are_dropped() 
     assert!(capture_is_cleared(11, 10, 50, 50));
     // 从没清空过（界与序号都为 0）⇒ 一律放行
     assert!(!capture_is_cleared(11, 10, 50, 0));
+}
+
+/// 清空的两枚标记必须先取剪贴板序号、再领采集起点界：反过来的话，两步之间发生的
+/// 新复制会把自己的序号记成清空屏障，随后被 sequence <= cleared_sequence 误丢。
+#[test]
+fn clear_marks_snapshot_the_clipboard_sequence_before_the_capture_boundary() {
+    use std::cell::RefCell;
+    let seen = RefCell::new(Vec::new());
+    let (sequence, boundary) = super::clear_marks(
+        || {
+            seen.borrow_mut().push("sequence");
+            50
+        },
+        || {
+            seen.borrow_mut().push("mark");
+            10
+        },
+    );
+    assert_eq!((sequence, boundary), (50, 10));
+    assert_eq!(
+        *seen.borrow(),
+        vec!["sequence", "mark"],
+        "顺序反了就有新复制被误杀"
+    );
+    // 顺序对了之后：屏障序号是 50，两步之间新复制的序号 51 晚于界 10 ⇒ 必须留下。
+    assert!(!capture_is_cleared(11, boundary, 51, sequence));
 }
 
 #[cfg(windows)]

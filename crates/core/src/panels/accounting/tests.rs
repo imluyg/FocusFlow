@@ -2026,6 +2026,23 @@ fn an_empty_profit_range_says_so_after_the_zero_totals() {
         .any(|t| t == "这个范围里没有记录（换个更大的范围试试）"));
 }
 
+/// 0.10 + 0.20 在 f64 里是 0.30000000000000004：与收入 0.30 相减得极小负数，
+/// 旧 fmt_net 会印出「-0.00」，与同屏的「总投入 0.30 / 总赚取 0.30」自相矛盾。
+#[test]
+fn profit_total_that_nets_to_zero_is_not_negative_zero() {
+    let (_lock, _tmp) = setup("acc_profit_net_zero");
+    add_in("A", "支出", 0.10, "食品饮料", "午餐");
+    add_in("B", "支出", 0.20, "交通出行", "打车");
+    add_in("C", "收入", 0.30, "工资收入", "月薪");
+    let mut p = AccountingPanel::new();
+    p.action("cat_profit");
+    p.action("pl_range_all");
+    let v = p.view();
+    assert_eq!(kv(&v, "总投入"), "0.30");
+    assert_eq!(kv(&v, "总赚取"), "0.30");
+    assert_eq!(kv(&v, "净额"), "0.00", "数学上相抵的净额不能是 -0.00");
+}
+
 #[test]
 fn profit_date_filters_say_when_they_did_not_apply() {
     let (_lock, _tmp) = setup("acc_profit_bad_date");
@@ -2155,6 +2172,43 @@ fn a_partially_readable_stats_page_names_each_section() {
         .any(|t| t == "分类排行这次没读出来（原因见上面），不是这个月没有分类支出"));
 }
 
+/// 本月合计读失败、分类排行读成功：占比不能把未知总额当 0 而全印成 0.0%，
+/// 要用完整读出的分类支出之和作分母。
+#[test]
+fn stats_ranking_keeps_real_shares_when_totals_failed() {
+    let (_lock, _tmp) = setup("acc_stats_partial_share");
+    let p = AccountingPanel::new();
+    let ov = crate::accounting::Overview {
+        ym: p.stat_month.clone(),
+        expense: 0.0,
+        income: 0.0,
+        count: 0,
+        days: 1,
+        month_days: 31,
+        max_expense: None,
+        months: Vec::new(),
+        cats: vec![
+            crate::accounting::CatTotal {
+                category: "食品饮料".to_string(),
+                expense: 30.0,
+                income: 0.0,
+                count: 2,
+            },
+            crate::accounting::CatTotal {
+                category: "交通出行".to_string(),
+                expense: 10.0,
+                income: 0.0,
+                count: 1,
+            },
+        ],
+    };
+    let v = super::stats::stats_view_of(&p, Some(ov), "本月合计没读全：x".to_string());
+    assert_eq!(kv(&v, "本月支出"), "读不出来");
+    let (_, rows) = table(&v);
+    assert_eq!(rows[0], vec!["食品饮料", "30.00", "75.0%"]);
+    assert_eq!(rows[1], vec!["交通出行", "10.00", "25.0%"]);
+}
+
 #[test]
 fn month_switching_moves_the_heading() {
     let (_lock, _tmp) = setup("acc_stats_months");
@@ -2212,6 +2266,41 @@ fn monthly_detail_without_records_says_instead_of_zero() {
     p.action("monthly_detail");
     assert!(p.result_text.contains("  较上月：本月还没有支出"));
     assert!(p.result_text.contains("（本月暂无分类明细）"));
+}
+
+/// 1970-01 的上月会被 shift_month 夹回 1970-01；不能再拿本月当上月算环比，
+/// 把「基本持平（上月 100.00）」这种自比自的假结论印出来。
+#[test]
+fn monthly_detail_at_1970_01_does_not_compare_with_itself() {
+    let (_lock, _tmp) = setup("acc_stats_monthly_1970");
+    accounting::add_expense_outcome(
+        "支出",
+        "旧账",
+        None,
+        "1970-01-05",
+        100.0,
+        Some("食品饮料"),
+        Some("午餐"),
+        None,
+    )
+    .expect("插一条 1970-01 的账");
+    let mut p = AccountingPanel::new();
+    p.action("open_stats");
+    p.stat_month = "1970-01".to_string();
+    p.action("monthly_detail");
+    let text = p.result_text.clone();
+    assert!(
+        text.contains("  总支出：100.00"),
+        "1970-01 的账应照常计入本月: {text}"
+    );
+    assert!(
+        text.contains("  较上月：上月早于 1970-01，不在可计算范围，环比不适用"),
+        "上月不可表示时应明说环比不适用: {text}"
+    );
+    assert!(
+        !text.contains("基本持平") && !text.contains("较上月：支出 "),
+        "不能拿本月当上月算环比: {text}"
+    );
 }
 
 #[test]

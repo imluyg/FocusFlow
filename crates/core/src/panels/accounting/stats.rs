@@ -184,7 +184,13 @@ pub(crate) fn stats_view_of(p: &AccountingPanel, ov: Option<Overview>, gap: Stri
             "分类排行这次没读出来（原因见上面），不是这个月没有分类支出".to_string(),
         ));
     } else {
-        let total_exp = ov.expense;
+        // 本月合计没读出来时 ov.expense 只是占位的 0，不能拿它当占比分母（否则每个分类
+        // 都显示 0.0%）。分类排行这一份是完整读出来的，用各分类支出之和作分母（同口径）。
+        let total_exp = if bad_total {
+            ov.cats.iter().map(|c| c.expense).sum()
+        } else {
+            ov.expense
+        };
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut ids: Vec<String> = Vec::new();
         for c in ov.cats.iter().take(STAT_CAT_ROWS) {
@@ -380,20 +386,26 @@ fn monthly_detail(p: &mut AccountingPanel) {
         lines.push("  较上月：本月还没有支出".to_string());
     } else {
         let prev_ym = shift_month(&ym, -1);
-        let (p_expense, _, _, _, p_gap) = accounting::monthly_summary_detail(&prev_ym);
-        if !p_gap.is_empty() {
-            lines.push(format!("  较上月：上月没读全，环比这次不算（{p_gap}）"));
-        } else if p_expense <= 0.0 {
-            lines.push("  较上月：上月没有支出记录，环比不适用".to_string());
+        if prev_ym == ym {
+            // shift_month 在 1970-01 会夹回 1970-01：再查一次就是拿本月当上月，
+            // 把「基本持平」或假百分比印出来。这里必须说清环比不适用。
+            lines.push("  较上月：上月早于 1970-01，不在可计算范围，环比不适用".to_string());
         } else {
-            let pct = (expense - p_expense) / p_expense * 100.0;
-            if pct.abs() < 0.05 {
-                lines.push(format!("  较上月：基本持平（上月 {}）", fmt2(p_expense)));
+            let (p_expense, _, _, _, p_gap) = accounting::monthly_summary_detail(&prev_ym);
+            if !p_gap.is_empty() {
+                lines.push(format!("  较上月：上月没读全，环比这次不算（{p_gap}）"));
+            } else if p_expense <= 0.0 {
+                lines.push("  较上月：上月没有支出记录，环比不适用".to_string());
             } else {
-                lines.push(format!(
-                    "  较上月：支出 {pct:+.1}%（上月 {}）",
-                    fmt2(p_expense)
-                ));
+                let pct = (expense - p_expense) / p_expense * 100.0;
+                if pct.abs() < 0.05 {
+                    lines.push(format!("  较上月：基本持平（上月 {}）", fmt2(p_expense)));
+                } else {
+                    lines.push(format!(
+                        "  较上月：支出 {pct:+.1}%（上月 {}）",
+                        fmt2(p_expense)
+                    ));
+                }
             }
         }
     }

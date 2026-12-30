@@ -310,6 +310,43 @@ fn an_empty_trusted_root_matches_nothing() {
     ));
 }
 
+/// WINDIR 不能按前缀当整棵子树可信：`C:\Windows\Temp` 默认对普通用户可写
+/// （Users 有 CreateFiles），把任意程序改名成 notepad.exe 丢进去就能绕过
+/// 「内置白名单还要求来源目录可信」这道闸。根目录本身与 System32/SysWOW64 仍可信。
+#[test]
+fn user_writable_subdir_under_windir_is_not_trusted() {
+    use std::path::Path;
+    let Some(windir) = std::env::var_os("WINDIR") else {
+        return; // 无系统目录概念（非 Windows）
+    };
+    let windir = Path::new(&windir);
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let root = canon(windir);
+    assert!(
+        is_trusted_install_parent(&root),
+        "Windows 根目录本身（notepad.exe 等老式存根）应可信"
+    );
+    let system32 = canon(&windir.join("System32"));
+    assert!(is_trusted_install_parent(&system32), "System32 应可信");
+    if let Ok(drivers) = system32.join("drivers").canonicalize() {
+        assert!(
+            is_trusted_install_parent(&drivers),
+            "System32 子树沿用原来的信任口径"
+        );
+    }
+    let temp = canon(&windir.join("Temp"));
+    assert!(
+        !is_trusted_install_parent(&temp),
+        "Windows\\Temp 用户可写，不能算系统安装目录"
+    );
+    if let Ok(sub) = temp.join("sub").canonicalize() {
+        assert!(
+            !is_trusted_install_parent(&sub),
+            "Windows\\Temp 的子目录同样不可信"
+        );
+    }
+}
+
 /// 回归：`.bat`/`.cmd` 经被禁的 `cmd.exe` 解释、`.txt` 根本不是程序，三者都
 /// 必须在入口被拒绝。`.lnk` 现在会被解析，但一个内容不是合法 shell link 的
 /// `.lnk`（这里就是一字节 `x`）同样起不来 —— 拒绝理由从"扩展名"变成了
