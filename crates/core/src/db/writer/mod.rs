@@ -819,9 +819,32 @@ impl DbWriter {
 
     /// 停止后的兜底快照里是否还留着没落库的增量。
     pub fn has_unlanded_snapshot(&self) -> bool {
-        !self
+        // settle 之后取走的批次会并回 agg 等待真正落库（此时 agg 非空、snapshot_taken 空），
+        // 在途批次结果未定也一样不在库里。三处有一处非空都不能说"已落全"。
+        let taken = !self
             .state
             .snapshot_taken
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if taken {
+            return true;
+        }
+        let pending = !self
+            .state
+            .agg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if pending {
+            return true;
+        }
+        if self.state.in_flight_settled.load(Ordering::Acquire) {
+            return false;
+        }
+        !self
+            .state
+            .in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
@@ -897,10 +920,18 @@ pub fn flush_for_backup() -> BatchFlush {
             BatchFlush::NoWriter
         };
     }
-    if w.flush_confirmed(true) {
-        BatchFlush::Landed
-    } else {
+    if !w.flush_confirmed(true) {
+        return BatchFlush::Missed;
+    }
+    // flush 回了话只说明 agg 里那一批落完了；停止/panic 快照取走、尚未 settle 或
+    // settle 后刚并回 agg 的批次同样不在库里，必须先确认它们也落完才许报 Landed。
+    if w.has_unlanded_snapshot() {
+        tracing::warn!(
+            "备份前 flush 回了话，但仍有已取走的未落库增量只在恢复文件/内存里：这一份备份不含它"
+        );
         BatchFlush::Missed
+    } else {
+        BatchFlush::Landed
     }
 }
 

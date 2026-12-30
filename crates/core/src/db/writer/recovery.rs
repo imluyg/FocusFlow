@@ -74,6 +74,8 @@ impl From<AggDeltasFile> for AggDeltas {
 /// 把未落库增量快照写到恢复文件。
 /// `take=true` 时同时从内存聚合移除：用于 stop 超时 / panic（进程即将终止），
 /// 数据此后只存在于文件中，避免写线程随后恢复后再次落库造成重复计数。
+/// `take=false` 只把当前未落库集合重写到文件、增量仍留在内存里等待正常落库
+/// （settle 收敛失败批次用；不能取走，否则后续 flush 见 agg 为空而误以为都已落完）。
 /// 在途批次只在「结果还没出来」时属于快照；已经有一部分年份落成的，只快照失败部分。
 ///
 /// 全程持有 agg 锁，且**先写盘成功、后从内存取走**：原先是"先取走再写盘"，
@@ -145,6 +147,8 @@ pub(super) fn snapshot_recovery(state: &WriterState, take: bool) {
             }
             // 让写线程知道"文件里此刻有一批结果未定的在途数据"，出结论后必须收敛
             //（见 [`settle_after_stop_snapshot`]），否则成功落库的那批会被重放第二次。
+            // `take=false` 的重写同样要保留这个标记：留在内存里的批次真正落库成功后，
+            // 由下一次 settle 看到 agg 已空，把盘上那份已经落库的文件中和掉。
             state.stop_snapshot_taken.store(true, Ordering::Relaxed);
         }
         // 写失败就**不**取走：增量仍在内存里，至少不比修前更糟
@@ -159,7 +163,8 @@ pub(super) fn snapshot_recovery(state: &WriterState, take: bool) {
 /// 没有去重键）。所以只能由"拿到结果的那个人"来收尾：
 /// - 落成了 → 内存里也没有未落库的增量了 → 把文件**中和成空增量再删**
 ///   （只删不行：删不掉是常态，见 [`neutralize_recovery_file`]）；
-/// - 最终失败并已回填 → 那批仍在 agg 里 → 按当前内容重做快照（take 语义同 stop）。
+/// - 最终失败并已回填 → 那批仍在 agg 里 → 留在内存等待下一次落库，并按当前内容
+///   重写恢复文件（不 take：取走会让后续 flush 见 agg 为空、把没落库的批次误报成已落完）。
 ///
 /// 没做过快照时（正常周期 flush）第一步就返回，不碰盘。
 pub(super) fn settle_after_stop_snapshot(state: &WriterState) {
@@ -188,8 +193,8 @@ pub(super) fn settle_after_stop_snapshot(state: &WriterState) {
         return;
     }
     drop(agg);
-    tracing::warn!("在途批次最终没落库，按当前未落库增量重写恢复文件");
-    snapshot_recovery(state, true);
+    tracing::warn!("在途批次最终没落库，未落库增量留在内存等待下一次落库，并重写恢复文件");
+    snapshot_recovery(state, false);
 }
 
 /// 这批已经确认落库 ⇒ 让恢复文件再也回放不出东西，然后顺手删掉它。

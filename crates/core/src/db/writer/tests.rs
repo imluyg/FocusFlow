@@ -1285,11 +1285,36 @@ fn nothing_is_lost_when_the_stop_snapshot_took_deltas_that_never_entered_the_pip
         .unwrap();
     drop(conn);
     assert_eq!(
-        landed + in_file,
-        5,
-        "库里 {landed} 条 + 恢复文件 {in_file} 条必须等于 5：\
-         修前 B 落成后 settle 见 agg 已空就删文件，被快照取走的 A 两头落空"
+        landed, 5,
+        "快照取走的 A 不能只留在恢复文件里：B 落库后应并回内存并在 stop 的末次 flush 真正落库"
     );
+    assert_eq!(
+        in_file, 0,
+        "A 已落库，恢复文件里不能再留着它（否则下次启动重放第二遍）"
+    );
+}
+
+/// 写线程还活着时，停止/panic 快照取走的批次不在 agg 里；备份前的 flush 只落
+/// agg 里那批，回了话也不代表快照里那批已落库，不能报 Landed。
+#[test]
+fn a_live_writer_with_a_taken_snapshot_is_not_reported_as_landed_by_backup() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("writer_live_snapshot_missed");
+    let w = start_writer(Duration::from_secs(3600));
+    register_panic_recovery(Arc::clone(&w));
+    let t0 = today_noon_ts();
+    w.record("A", t0);
+    snapshot_recovery(&w.state, true);
+    assert!(w.is_alive(), "前提：写线程还活着");
+    assert_eq!(
+        flush_for_backup(),
+        BatchFlush::Missed,
+        "快照取走的批次尚未落库，flush 回了话也不能回报 Landed"
+    );
+    if let Ok(mut slot) = super::recovery::PANIC_WRITER.lock() {
+        *slot = None;
+    }
+    w.stop_and_wait();
 }
 
 /// 启动回放留下的副本，要等首批增量真的落库才删。

@@ -192,33 +192,44 @@ pub(super) fn initial_position(scale: f64) -> (i32, i32, i32) {
     let cfg = focusflow_core::config::instance();
     let x = cfg.get_float("floating", "pos_x", f64::NAN);
     let y = cfg.get_float("floating", "pos_y", f64::NAN);
-    if x.is_nan() || y.is_nan() {
+    let has_saved = !x.is_nan() && !y.is_nan();
+    // 存盘那块屏的倍数才是这对逻辑坐标的尺子；建窗时问到的只是主屏。
+    let scale = if has_saved {
+        saved_scale(cfg.get_float("floating", "pos_scale", f64::NAN), scale)
+    } else {
+        scale
+    };
+    // 卡片真宽必须跟着 `[floating] width` 走（与重画那一拍同一把尺子）。
+    // 默认落点原来固定按 `DEFAULT_W + 16` 算 x，用户把宽度调大后整张卡片
+    // 会从右侧伸出屏幕，而且 `ensure_visible_on_screen` 只在显示设置变化时才跑。
+    let metric = fr::metric_from(&cfg.get("gui", "floating_metric"));
+    let (win_w, win_h) = card_logical_size(
+        cfg.get_float("floating", "width", DEFAULT_W),
+        cfg.get_float("floating", "height", DEFAULT_H),
+        fr::row_count(metric),
+        taskbar_height_logical(scale),
+    );
+    if !has_saved {
         let sw = unsafe { wm::GetSystemMetrics(wm::SM_CXSCREEN) }.max(1) as f64;
         (
-            fr::px((sw / scale - (DEFAULT_W + 16.0)).max(0.0) as i32, scale),
+            fr::px(default_top_right_origin(sw / scale, win_w), scale),
             fr::px(60, scale),
             60,
         )
     } else {
-        // 存盘那块屏的倍数才是这对逻辑坐标的尺子；建窗时问到的只是主屏。
-        let scale = saved_scale(cfg.get_float("floating", "pos_scale", f64::NAN), scale);
         // 存过的坐标必须过一遍夹取：拔掉副屏再启动时那对数字可能整张落在屏幕之外，
         // 而卡片看不见就拖不到，界面上没有别的入口能把它召回来。
         let mon = nearest_monitor(
             fr::px(x.round() as i32, scale),
             fr::px(y.round() as i32, scale),
         );
-        let metric = fr::metric_from(&cfg.get("gui", "floating_metric"));
-        // 与重画那一拍**同一个式子**（见 `card_logical_size`）：以前这里自己写 `.max(40.0)`
-        // 也不抬任务栏高度，于是启动那次夹的是比真卡片短的一截。
-        let (win_w, win_h) = card_logical_size(
-            cfg.get_float("floating", "width", DEFAULT_W),
-            cfg.get_float("floating", "height", DEFAULT_H),
-            fr::row_count(metric),
-            taskbar_height_logical(scale),
-        );
         landed_position(x, y, scale, &mon, win_w as f64, win_h as f64)
     }
+}
+
+/// 无存档位置时右上角落点的逻辑 x：屏幕宽减卡片真宽与右侧留白，不小于 0。
+pub(super) fn default_top_right_origin(screen_logical_w: f64, win_w: i32) -> i32 {
+    (screen_logical_w - (win_w as f64 + 16.0)).max(0.0) as i32
 }
 
 /// 算出来的落点与现在这一刻差多少才算"真的需要搬"。

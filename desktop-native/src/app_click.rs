@@ -18,6 +18,11 @@ pub(crate) fn clear_cats_click(was_armed: bool, on_clear_button: bool) -> (bool,
     }
 }
 
+/// 归类菜单只能在应用排行页且没有模态（详情）时打开。
+pub(crate) fn cat_menu_allowed(view: usize, detail_open: bool) -> bool {
+    view == V_APPS && !detail_open
+}
+
 impl App {
     /// 右上角三颗：最小化 / 最大化-还原 / 关闭。
     /// 关闭走 `WM_CLOSE`——退出前的 flush 与备份那条路只在那一处。
@@ -718,7 +723,9 @@ impl App {
     /// 右键压在应用行上：开归类菜单。返回 `true` = 这条右键已被菜单接走，
     /// 别再落到「复制截断格」那条路上（两条都开会让菜单一闪就被复制提示顶掉）。
     pub(crate) fn open_cat_menu(&mut self, hwnd: HWND, x: f32, y: f32) -> bool {
-        if self.view != V_APPS {
+        // 详情是盖在页面之上的模态：此时右键仍会在遮罩下开出一份看不见的归类菜单，
+        // 下一次左键被它抢走（点到菜单项就悄悄改了分类，点到别处则整下点击被吞）。
+        if !cat_menu_allowed(self.view, self.detail.is_some()) {
             return false;
         }
         let (w, h) = self.client_dip(hwnd);

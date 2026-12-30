@@ -5,6 +5,26 @@
 use crate::app_actions::pending_restore_note;
 use crate::*;
 
+/// 有弹层时左键必须先交给 `on_click`：点遮罩/框外是弹层自己的取消语义，
+/// 不能因为落点正好在底层滚动条滑块上就变成拖动底层列表。
+pub(crate) fn scroll_drag_is_blocked(
+    detail_open: bool,
+    cat_menu_open: bool,
+    cleanup_confirm: bool,
+    shot_cleanup_open: bool,
+    restore_confirm_open: bool,
+    pv_modal_open: bool,
+    pv_select_open: bool,
+) -> bool {
+    detail_open
+        || cat_menu_open
+        || cleanup_confirm
+        || shot_cleanup_open
+        || restore_confirm_open
+        || pv_modal_open
+        || pv_select_open
+}
+
 impl App {
     /// 指针落在哪个可点区域上。顺序与 `on_click` 一致（药丸 → 页签 → 页内控件）。
     ///
@@ -282,6 +302,17 @@ impl App {
 
     /// 左键落在滑块上 = 开始拖。返回 true 表示这一下已被滚动条吃掉，不当作点击。
     pub(crate) fn begin_scroll_drag(&mut self, hwnd: HWND, px: f32, py: f32) -> bool {
+        if scroll_drag_is_blocked(
+            self.detail.is_some(),
+            self.cat_menu.is_some(),
+            self.cleanup_confirm,
+            self.shot_cleanup.is_some(),
+            self.restore_confirm.is_some(),
+            self.pv_modal.is_some(),
+            self.pv_select.is_some(),
+        ) {
+            return false;
+        }
         let s = self.scale(hwnd);
         let (w, h) = self.client_dip(hwnd);
         let (x, y) = (px / s, py / s);

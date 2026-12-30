@@ -169,6 +169,8 @@ pub fn list_backup_sets() -> std::result::Result<Vec<BackupSet>, String> {
     }
     let mut db_by_stamp: BTreeMap<String, Vec<BackupFile>> = BTreeMap::new();
     let mut skipped_by_stamp: BTreeMap<String, usize> = BTreeMap::new();
+    let mut incomplete_stamps: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     for entry in entries {
         // metadata 一次取类型与大小：读不出来（同步盘占位/ACL 拒绝/磁盘错误）必须
         // 上抛，不能把长度折成 0 或把类型当成「不是文件」静默漏掉这一份。
@@ -184,6 +186,12 @@ pub fn list_backup_sets() -> std::result::Result<Vec<BackupSet>, String> {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
+        // 本轮有数据库没备份出来：同时间戳的成功成员也只是一组缺件，不能当
+        // 整组恢复点。标记本身不参与"另有 N 份状态文件"的计数。
+        if let Some(stamp) = incomplete_marker_stamp(&name) {
+            incomplete_stamps.insert(stamp);
+            continue;
+        }
         if name.ends_with(".db") {
             let Some((stamp, unit)) = parse_backup_db_name(&name) else {
                 continue;
@@ -203,6 +211,7 @@ pub fn list_backup_sets() -> std::result::Result<Vec<BackupSet>, String> {
     }
     let mut sets: Vec<BackupSet> = db_by_stamp
         .into_iter()
+        .filter(|(stamp, _)| !incomplete_stamps.contains(stamp))
         .map(|(stamp, mut dbs)| {
             dbs.sort_by(|a, b| a.unit.cmp(&b.unit));
             let skipped = skipped_by_stamp.get(&stamp).copied().unwrap_or(0);

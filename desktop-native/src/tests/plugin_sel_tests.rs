@@ -149,6 +149,68 @@ fn a_table_with_more_rows_than_drawn_has_no_invisible_hit_rows() {
     }
 }
 
+/// 表格的 `ids` 必须跟着实际画出的行截齐；但展示型表格（ids 为空）的行不能被裁掉。
+/// 缺 id 的行既不能成为屏幕外点击目标，也不能生成只带动作前缀的按钮。
+#[test]
+fn table_rows_and_ids_are_aligned_without_hiding_display_rows() {
+    let make = |row_count: usize, ids: Vec<String>, actions: Vec<(String, String)>| {
+        focusflow_core::ui_model::PluginView {
+            title: "夹具".to_string(),
+            widgets: vec![focusflow_core::ui_model::Widget::Table {
+                headers: vec!["名".to_string()],
+                rows: (0..row_count).map(|i| vec![format!("行{i}")]).collect(),
+                ids,
+                actions,
+                group: String::new(),
+                onselect: String::new(),
+            }],
+        }
+    };
+    let del = || vec![("del:".to_string(), "删除".to_string())];
+
+    // ids 多于 rows：多出来的 id 不能变成看不见的点击行或 `del:` 空目标按钮。
+    let view = make(
+        1,
+        vec!["r0".into(), "ghost1".into(), "ghost2".into()],
+        del(),
+    );
+    let ops = plugin_view_ops(&view, rect(0.0, 0.0, 600.0, 400.0), 0.0, &HashMap::new());
+    let Some(POp::Table {
+        rect: r,
+        rows,
+        ids,
+        buttons,
+        ..
+    }) = ops.first()
+    else {
+        panic!("夹具那张表没走到 POp::Table")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(ids, &vec!["r0".to_string()], "多出的 id 必须截掉");
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0].1, "del:r0");
+    assert!(pv_table_row_rect(r, ids.len() - 1).bottom <= r.bottom + 0.001);
+
+    // 展示型表格：rows 有内容、ids 为空 —— 行必须全部画出来，只是不可选。
+    let view = make(3, Vec::new(), Vec::new());
+    let ops = plugin_view_ops(&view, rect(0.0, 0.0, 600.0, 400.0), 0.0, &HashMap::new());
+    let Some(POp::Table { rows, ids, .. }) = ops.first() else {
+        panic!("展示表没走到 POp::Table")
+    };
+    assert_eq!(rows.len(), 3, "不能按 ids 长度把展示行裁掉");
+    assert!(ids.is_empty());
+
+    // rows 多于 ids 且有行内操作：没有 id 的行不该出现可按的 `del:` 按钮。
+    let view = make(3, vec!["r0".into()], del());
+    let ops = plugin_view_ops(&view, rect(0.0, 0.0, 600.0, 400.0), 0.0, &HashMap::new());
+    let Some(POp::Table { rows, buttons, .. }) = ops.first() else {
+        panic!("夹具那张表没走到 POp::Table")
+    };
+    assert_eq!(rows.len(), 3);
+    assert_eq!(buttons.len(), 1, "只有有 id 的那一行才生成按钮");
+    assert_eq!(buttons[0].1, "del:r0");
+}
+
 /// 行内操作按钮的列宽要跟着表格宽走。插件给几个长标签时，从前自然宽没有上限：
 /// 数据列被挤到 40 px 一格、按钮本身还会从卡片左边伸出去。现在整列最多占 55%，
 /// 数据列至少留 45%，每颗按钮都落在表格矩形内。

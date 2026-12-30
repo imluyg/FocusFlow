@@ -1122,6 +1122,142 @@ fn json_snapshot_order_uses_the_filename_stamp_not_a_rewritten_mtime() {
     assert_eq!(left, vec![new], "轮转必须留下文件名最新的那一份");
 }
 
+/// 认不出时间戳的 JSON 文件（手工改名、手工副本）既不能当自动快照的去重基线，
+/// 也不能参与轮转：旧实现给它们 `None` 排在最前，多份之后第一个删的就是它们。
+#[test]
+fn json_rotation_never_deletes_files_without_a_snapshot_stamp() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("json_snapshot_manual_kept");
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+
+    // 只有手工副本时不能把它当成上一份自动快照：内容相同也必须继续留一份真快照。
+    let manual = paths::backup_dir().join("focusflow_aliases_manual.json");
+    std::fs::write(&manual, b"same").unwrap();
+    assert!(
+        matches!(
+            prev_snapshot(b"same", "focusflow_aliases_"),
+            PrevAlias::Absent
+        ),
+        "不能拿认不出时间戳的手工文件当自动去重基线"
+    );
+    std::fs::remove_file(&manual).unwrap();
+
+    for (prefix, rotate) in [
+        (
+            "focusflow_aliases_",
+            rotate_alias_backups as fn(usize, bool),
+        ),
+        (
+            "focusflow_categories_",
+            rotate_categories_backups as fn(usize, bool),
+        ),
+        (
+            ACCOUNTING_PREFS_PREFIX,
+            rotate_accounting_prefs_backups as fn(usize, bool),
+        ),
+    ] {
+        let manual = paths::backup_dir().join(format!("{prefix}manual.json"));
+        std::fs::write(&manual, b"manual").unwrap();
+        for day in 1..=3 {
+            let p = paths::backup_dir().join(format!("{prefix}2026010{day}_120000000.json"));
+            std::fs::write(&p, format!("snapshot-{day}")).unwrap();
+        }
+        assert_eq!(
+            snapshot_files(prefix).unwrap().len(),
+            3,
+            "{prefix}: 手工文件不该混进自动快照列表"
+        );
+        rotate(2, false);
+        let names: Vec<String> = snapshot_files(prefix)
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                format!("{prefix}20260102_120000000.json"),
+                format!("{prefix}20260103_120000000.json"),
+            ],
+            "{prefix}: 轮转后自动快照只剩最新两份"
+        );
+        assert_eq!(
+            std::fs::read(&manual).unwrap(),
+            b"manual",
+            "{prefix}: 认不出时间戳的手工文件必须原样留着"
+        );
+    }
+}
+
+/// 一轮里只要有一个库没备份成功，同时间戳的其余库也不能被当作完整的恢复组：
+/// 按整组恢复会把成功的库拉回旧时间点、失败那个留在新数据上。清单必须跳过这一组，
+/// 但成功文件仍留在 backup/ 里，不删用户数据。
+#[test]
+fn a_round_with_a_failed_database_is_not_offered_for_whole_set_restore() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("backup_partial_round_unlisted");
+    let year = chrono::Local::now().year();
+    let src = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&src).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (1, 42)",
+            [],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    // 这一份附属库不是合法 SQLite：本轮它必然备份失败，而年度库照常成功。
+    let broken = crate::paths::data_dir().join("focusflow_accounting.db");
+    std::fs::write(&broken, b"not a database").unwrap();
+
+    let out = backup_database(5);
+    let BackupOutcome::Done { first, failed, .. } = &out else {
+        panic!("年度库成功时整轮仍应返回 Done: {out:?}");
+    };
+    assert!(!failed.is_empty(), "前提：有一份库没备份成功: {failed:?}");
+    let stamp = stamp_of_backup_file(first).expect("成功备份应能解出时间戳");
+    let marker = paths::backup_dir().join(format!("{INCOMPLETE_BACKUP_PREFIX}{stamp}.txt"));
+    assert!(
+        marker.is_file(),
+        "缺库的一轮必须留下不完整标记（否则恢复清单会把它当完整组）: {}",
+        marker.display()
+    );
+    let body = std::fs::read_to_string(&marker).unwrap();
+    assert!(
+        body.contains("accounting") || body.contains("失败"),
+        "标记里要写清这一轮为什么不能整组恢复: {body}"
+    );
+    let sets = list_backup_sets().expect("列恢复组");
+    assert!(
+        !sets.iter().any(|s| s.stamp == stamp),
+        "不完整的一轮仍被列成可整组恢复: {sets:?}"
+    );
+    assert!(
+        first.is_file(),
+        "成功的那份库文件不能因为同组另一个失败就被删掉"
+    );
+
+    // 轮转把这一组库删光后，标记也应收走，不能永远堆在 backup/。
+    std::fs::remove_file(first).unwrap();
+    rotate_backups(
+        RetentionPolicy {
+            recent: 5,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+        },
+        false,
+        None,
+    );
+    assert!(
+        !marker.exists(),
+        "对应备份库已不在，不完整标记应被轮转清掉: {}",
+        marker.display()
+    );
+}
+
 /// 回归：旧写法从头部数第 3 段，`focusflow_edge_history_*` 在那里拿到的是 "history"，
 /// 解不开就静默改用 mtime —— 同一个函数里年份库按文件名归桶、多词组名按 mtime 归桶。
 #[test]

@@ -275,4 +275,46 @@ pub(crate) fn rotate_backups(policy: RetentionPolicy, freeze: bool, protected_st
             );
         }
     }
+    cleanup_orphan_incomplete_markers();
+}
+
+/// 不完整标记只在同一时间戳还有 `.db` 文件时才有意义。轮转把旧组删光之后，
+/// 对应标记也一并收走，避免 `backup/` 里永远堆着指向空组的说明。
+fn cleanup_orphan_incomplete_markers() {
+    let dir = paths::backup_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(it) => it,
+        Err(_) => return,
+    };
+    let (entries, unreadable, first_err) = collect_dir_entries(entries);
+    warn_unreadable_entries(
+        "不完整备份标记清理",
+        &dir,
+        unreadable,
+        first_err,
+        "这些条目不参与清理，对应的旧标记可能多留一轮",
+    );
+    let mut stamps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut markers: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(stamp) = incomplete_marker_stamp(&name) {
+            markers.push((entry.path(), stamp));
+        } else if name.ends_with(".db") {
+            if let Some(stamp) = backup_stamp(&entry.path()) {
+                stamps.insert(stamp);
+            }
+        }
+    }
+    for (path, stamp) in markers {
+        if stamps.contains(&stamp) {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_file(&path) {
+            tracing::warn!(
+                "不完整备份标记清理失败 {}: {e}（对应时间戳已没有备份库）",
+                path.display()
+            );
+        }
+    }
 }

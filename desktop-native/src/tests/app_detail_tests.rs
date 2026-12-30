@@ -146,3 +146,62 @@ fn the_app_modal_only_promises_numbers_it_read() {
         "这一轮没读全时必须当面说，不能把下界当答案"
     );
 }
+
+/// 详情弹窗打开时右键不能开出一份被遮住的归类菜单：那份菜单会偷走下一次左键。
+#[test]
+fn an_open_detail_blocks_the_hidden_category_menu() {
+    let allowed = crate::app_click::cat_menu_allowed;
+    assert!(allowed(V_APPS, false), "应用页无模态时归类菜单照常可用");
+    assert!(!allowed(V_APPS, true), "详情打开后不能再开归类菜单");
+    assert!(!allowed(V_DEVICES, false), "归类菜单只属于应用页");
+    let prod = crate::src_scan_util::prod_src();
+    assert!(
+        prod.contains("if !cat_menu_allowed(self.view, self.detail.is_some()) {"),
+        "open_cat_menu 没有把详情模态挡在入口"
+    );
+    let at = prod
+        .find("pub(crate) fn open_app_detail(&mut self, hwnd: HWND, idx: usize) {")
+        .expect("open_app_detail 不见了");
+    let body = &prod[at..at + prod[at..].find("\n    }").expect("open_app_detail 没收尾")];
+    assert!(
+        body.contains("self.cat_menu = None;"),
+        "打开应用详情时没有清掉可能残留的归类菜单状态"
+    );
+}
+
+/// 任何弹层开着时，点在其后的滚动条滑块必须按弹层语义处理（点框外取消/关下拉），
+/// 不能直接拖底层列表。守卫要早于 scroll_geom/滑块命中。
+#[test]
+fn a_modal_or_dropdown_blocks_scroll_drag_before_the_thumb_hit() {
+    let blocked = crate::app_input::scroll_drag_is_blocked;
+    assert!(
+        !blocked(false, false, false, false, false, false, false),
+        "没有弹层时滑块拖动必须照常可用"
+    );
+    for i in 0..7 {
+        let mut flags = [false; 7];
+        flags[i] = true;
+        assert!(
+            blocked(flags[0], flags[1], flags[2], flags[3], flags[4], flags[5], flags[6]),
+            "第 {i} 种弹层必须挡住滚动条拖动"
+        );
+    }
+    let prod = crate::src_scan_util::prod_src();
+    let at = prod
+        .find("pub(crate) fn begin_scroll_drag(&mut self, hwnd: HWND, px: f32, py: f32)")
+        .expect("begin_scroll_drag 不见了");
+    let body = &prod[at..at
+        + prod[at..]
+            .find("\n    }")
+            .expect("begin_scroll_drag 没收尾")];
+    let guard = body
+        .find("scroll_drag_is_blocked(")
+        .expect("begin_scroll_drag 没查弹层状态");
+    let hit_thumb = body
+        .find("self.scroll_geom(")
+        .expect("滚动条几何不在这条路径上");
+    assert!(
+        guard < hit_thumb,
+        "必须先判弹层再看滚动条：看到了滑块就已经晚了"
+    );
+}

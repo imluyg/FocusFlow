@@ -909,8 +909,8 @@ pub fn shutdown() {
 mod anchor_tests {
     // 本测试模是选择性导入（不是 `use super::*`）：新用例引用生产项要在这里补名字。
     use super::{
-        anchor_now, card_logical_size, logical_position_value, overlaps_taskbar, saved_scale, Mon,
-        DEFAULT_W,
+        anchor_now, card_logical_size, default_top_right_origin, logical_position_value,
+        overlaps_taskbar, saved_scale, Mon, DEFAULT_W,
     };
     use crate::floating_render as fr;
 
@@ -1016,6 +1016,22 @@ mod anchor_tests {
             card_logical_size(400.0, f64::INFINITY, 2, 48),
             (400, 48),
             "只有高坏了时高回落默认、宽照常"
+        );
+        // 无存档位置时默认落点必须用卡片真宽：宽卡若仍按默认宽算 x，右缘会伸出屏幕。
+        let (wide_w, _) = card_logical_size(400.0, 40.0, 2, 48);
+        assert_eq!(wide_w, 400);
+        let origin = default_top_right_origin(1920.0, wide_w);
+        assert_eq!(origin, 1504, "1920 屏、400 宽卡：右缘正好留 16");
+        assert!(origin + wide_w <= 1920, "整张宽卡必须留在屏内");
+        assert_eq!(
+            default_top_right_origin(1920.0, DEFAULT_W as i32),
+            1800,
+            "默认宽仍保持原来的右上角落点"
+        );
+        assert_eq!(
+            default_top_right_origin(300.0, 400),
+            0,
+            "卡片比屏幕还宽时贴左，不能得到负坐标"
         );
         // 离谱大的有限值同样夹到上限：1e12 逻辑像素建位图必失败（也会把窗口放到屏外）。
         assert_eq!(

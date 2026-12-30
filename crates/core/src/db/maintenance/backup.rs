@@ -802,6 +802,9 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
     let mut suspicious_detail: Option<String> = None;
     let mut backed_up: Vec<std::path::PathBuf> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    // 只盯数据库成员：插件状态/记账偏好没进包会让回执不完整，但它们不参与
+    // `restore_set`，不该因此把整组数据库判成不可恢复。
+    let mut db_incomplete = false;
     // 目录里"列不出来"的条目：它们连名字都没有，进不了 `failed`，但同样让这一轮
     // 不完整。只写日志的话 `--backup` 仍会念「完成」—— 这份清单会随 `Done` 带出去。
     let mut listing_gaps: Vec<String> = Vec::new();
@@ -830,6 +833,7 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
                 src.display()
             );
             failed.push(format!("{year} 年库（文件不在原位）"));
+            db_incomplete = true;
             continue;
         }
         // 源库指纹必须在**任何备份动作之前**取：备份过程本身可能触碰源库
@@ -927,6 +931,7 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
                 }
             }
             failed.push(format!("{year} 年库"));
+            db_incomplete = true;
             tracing::error!("年度库 {year}：{}", failed_backup_note(kept.as_deref()));
         }
     }
@@ -940,6 +945,9 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
     // `focusflow_*.db` 就备份几个（该键与段落在 config.ini 里继续被容忍、不改不删）。
     let config = crate::config::instance();
     let (aux_paths, aux_gap) = auxiliary_db_paths();
+    if aux_gap.is_some() {
+        db_incomplete = true;
+    }
     listing_gaps.extend(aux_gap);
     for (name, src) in aux_paths {
         if !src.exists() {
@@ -948,6 +956,7 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
             let note = aux_missing_note(&name);
             tracing::error!("{note}（{}）", src.display());
             failed.push(note);
+            db_incomplete = true;
             continue;
         }
         let dst = paths::backup_dir().join(format!("focusflow_{name}_{timestamp}.db"));
@@ -978,6 +987,7 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
                 }
             }
             failed.push(name.clone());
+            db_incomplete = true;
             tracing::error!("附属库 {name}：{}", failed_backup_note(kept.as_deref()));
         }
     }
@@ -999,6 +1009,16 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
     let _ = backup_accounting_prefs_snapshot(&timestamp, &mut failed, &mut backed_up);
     rotate_accounting_prefs_backups(max_backups.max(1) as usize, alias_frozen);
     rotate_state_backups(max_backups.max(1) as usize, alias_frozen);
+    // 一轮里只要有一个库没备份出来，同时间戳下那些成功成员就只是**不完整的一组**：
+    // 按时间点整组恢复会把这几个库拉回旧时间点、失败那个仍停在新数据上。
+    // 留一份不完整标记，让恢复清单整组跳过它（各文件仍留在 backup/ 供人工取用）。
+    if db_incomplete
+        && backed_up
+            .iter()
+            .any(|p| p.extension().is_some_and(|e| e == "db"))
+    {
+        write_incomplete_backup_marker(&timestamp, &failed, &listing_gaps);
+    }
     if !backed_up.is_empty() {
         let mut policy = RetentionPolicy::from_config(config);
         // 调用方传入的 max_backups 覆盖「最近 N 份」（保持旧签名语义不变）
@@ -1061,11 +1081,59 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
     }
 }
 
+/// 一轮备份缺了数据库成员时，`backup/` 里留一份不完整标记的固定前缀。
+/// 文件名 `INCOMPLETE-<时间戳>.txt`；恢复清单见到同时间戳标记就整组跳过。
+pub(crate) const INCOMPLETE_BACKUP_PREFIX: &str = "INCOMPLETE-";
+
+/// 不完整标记里的时间戳（不是这种形状返回 None）。
+pub(crate) fn incomplete_marker_stamp(file_name: &str) -> Option<String> {
+    let rest = file_name
+        .strip_prefix(INCOMPLETE_BACKUP_PREFIX)?
+        .strip_suffix(".txt")?;
+    let (date, time) = rest.split_once('_')?;
+    let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (is_num(date) && date.len() == 8 && is_num(time) && time.len() >= 6).then(|| rest.to_string())
+}
+
+/// 把这一轮为何不完整写进 `backup/INCOMPLETE-<时间戳>.txt`。
+///
+/// 写失败不能静默：那会让不完整的一组仍出现在恢复清单里。日志明确点出后果与
+/// 人工处理方式；备份本身的失败已由 `Done::failed` 报给调用方。
+fn write_incomplete_backup_marker(timestamp: &str, failed: &[String], listing_gaps: &[String]) {
+    let path = paths::backup_dir().join(format!("{INCOMPLETE_BACKUP_PREFIX}{timestamp}.txt"));
+    let mut body = format!(
+        "时间戳: {timestamp}\n这一轮没有把全部数据库备份出来，因此这一组不提供按时间点整组恢复。\n\n失败项:\n"
+    );
+    if failed.is_empty() {
+        body.push_str("  （失败清单为空，原因见目录条目缺口）\n");
+    } else {
+        for item in failed {
+            body.push_str(&format!("  - {item}\n"));
+        }
+    }
+    if !listing_gaps.is_empty() {
+        body.push_str("\n目录条目缺口:\n");
+        for item in listing_gaps {
+            body.push_str(&format!("  - {item}\n"));
+        }
+    }
+    if let Err(e) = std::fs::write(&path, body) {
+        tracing::error!(
+            "不完整备份标记写不进去 {}: {e} —— 这一组可能仍被当成可整组恢复；请手动移走该时间戳的备份或修复后重试",
+            path.display()
+        );
+    }
+}
+
 /// 别名快照集合（`backup/focusflow_aliases_*.json`），**旧 → 新** 排序。
 ///
 /// 主键用 mtime，文件名做平手时的次键：文件名里的时间戳是定宽的
 /// （`%Y%m%d_%H%M%S%3f`），字典序即时间序 —— 没有次键时同一毫秒内的两份
 /// 谁先谁后不确定，轮转就可能删掉新的那份。
+///
+/// 只收文件名带**可解析定宽时间戳**的快照：手工改名/手工副本/别的组前缀撞进来
+/// 时没有时间戳可排，旧实现把它们排在所有正常快照之前、轮转时最先删掉。
+/// 既然认不出，就不该参与自动去重比对，也不该被轮转计数或删除。
 ///
 /// 列表读不出来要交出去，不能折成空表：调用方靠"已有的是哪一份"决定
 /// 这次要不要再留、以及旧的要不要删，空表在那两处都长成"backup/ 里一份都没有"
@@ -1092,7 +1160,7 @@ pub(crate) fn snapshot_files(prefix: &str) -> Result<Vec<std::path::PathBuf>, St
             p.file_name()
                 .map(|n| {
                     let n = n.to_string_lossy();
-                    n.starts_with(prefix) && n.ends_with(".json")
+                    n.starts_with(prefix) && json_snapshot_stamp(prefix, &n).is_some()
                 })
                 .unwrap_or(false)
         })
@@ -1116,7 +1184,8 @@ pub(crate) fn snapshot_files(prefix: &str) -> Result<Vec<std::path::PathBuf>, St
 }
 
 /// JSON 快照文件名里的时间戳（`focusflow_aliases_20261201_120000000.json` →
-/// `20261201_120000000`）。认不出（被手改过名）返回 None，退回 mtime 兜底。
+/// `20261201_120000000`）。认不出（被手改过名/手工副本）返回 None，调用方据此
+/// 把这一份排除在列表、去重比对与轮转之外。
 ///
 /// 与 `backup_stamp` 同一口径：从尾部取定宽的日期与时间两段，字典序即时间序。
 fn json_snapshot_stamp(prefix: &str, name: &str) -> Option<String> {

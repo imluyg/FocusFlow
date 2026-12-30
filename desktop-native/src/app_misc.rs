@@ -346,6 +346,8 @@ impl App {
             .and_then(|s| s.apps.get(idx).map(|(n, _)| n.clone()));
         let Some(name) = name else { return };
         let period = self.period.load(std::sync::atomic::Ordering::Relaxed);
+        // 详情打开后归类菜单不再可达；顺手清掉旧状态，避免隐藏菜单还留着悬停位。
+        self.cat_menu = None;
         self.detail = Some(DetailView::App(focusflow_core::db::get_app_detail(
             &name, period,
         )));

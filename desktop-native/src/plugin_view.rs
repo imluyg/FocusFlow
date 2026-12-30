@@ -735,7 +735,9 @@ pub(crate) fn emit(
             // `ids.len()` 一路往下摆行矩形 ⇒ 从前只截 rows、ids 整份交回，表格下方
             // 那片空白和排在后面的按钮就被读成"选了第 7、8… 行"：写回一个屏上没有的
             // id（`onselect` 还会让插件按它刷新），并把那次点击吞掉。
-            let shown_ids: Vec<String> = ids.iter().take(PV_TABLE_MAX_ROWS).cloned().collect();
+            // 展示型表格（汉字/Edge/番茄钟）rows 非空而 ids 为空，行必须照样全画；
+            // 所以只把 ids 截到实际画出的行数，不能反向按 ids 长度裁掉行。
+            let shown_ids: Vec<String> = ids.iter().take(shown.len()).cloned().collect();
             let h = PV_TABLE_HEAD_H + shown.len() as f32 * PV_TABLE_ROW_H;
             // 有行内操作时，右侧留出按钮列，数据列相应收窄
             let mut buttons: Vec<(D2D_RECT_F, String, String)> = Vec::new();
@@ -745,7 +747,11 @@ pub(crate) fn emit(
                 let widths = pv_row_action_widths(&labels, w);
                 reserve = widths.iter().sum::<f32>() + (actions.len() as f32 - 1.0) * 6.0 + 12.0;
                 for (ri, _) in shown.iter().enumerate() {
-                    let rid = shown_ids.get(ri).cloned().unwrap_or_default();
+                    // 这一行没有 id 就没有可拼接的动作 id：不许产出一颗只带前缀
+                    // （如 `del:`）的按钮，否则点了会发送一条没有目标的动作。
+                    let Some(rid) = shown_ids.get(ri).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
                     let mut bx = x + w - 6.0;
                     for (k, (prefix, label)) in actions.iter().enumerate().rev() {
                         let bw = widths[k];
