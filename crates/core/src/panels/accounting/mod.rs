@@ -411,6 +411,11 @@ pub(crate) fn month_bounds(ym: &str) -> (String, String) {
         return (String::new(), String::new());
     };
     let first = format!("{y:04}-{m:02}-01");
+    // 9999-12 的下个月是 10000-01，NaiveDate 解析不出来；旧写法会退成 first，
+    // 把整月月末算成 1 号（整月筛选只剩当天）。上限年份的最后一天直接写 12-31。
+    if y == 9999 && m == 12 {
+        return (first, format!("{y:04}-12-31"));
+    }
     let next = if m == 12 {
         format!("{:04}-01-01", y + 1)
     } else {

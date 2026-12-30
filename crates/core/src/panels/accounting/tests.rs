@@ -461,6 +461,25 @@ fn quick_ranges_fill_both_ends() {
     assert!(p.f_from.is_empty() && p.f_to.is_empty());
 }
 
+/// 上限年份 9999-12 没有可解析的「下个月 1 号」，月末仍必须是 12-31，不能退成 1 号。
+#[test]
+fn month_bounds_covers_the_last_month_of_year_9999() {
+    assert_eq!(
+        super::month_bounds("9999-12"),
+        ("9999-12-01".to_string(), "9999-12-31".to_string()),
+        "9999-12 的月末被算成 1 号时，整个月的筛选只剩一天"
+    );
+    assert_eq!(
+        super::month_bounds("9999-01"),
+        ("9999-01-01".to_string(), "9999-01-31".to_string())
+    );
+    assert_eq!(
+        super::month_bounds("2026-02"),
+        ("2026-02-01".to_string(), "2026-02-28".to_string())
+    );
+    assert_eq!(super::shift_month("9999-12", 1), "9999-12", "上限处停住");
+}
+
 /// 日期范围下拉：选预设档直接算好起止；选「自定义」打开弹窗，日期字段走原生日期选择器。
 #[test]
 fn the_date_range_dropdown_opens_a_picker_modal_for_custom_dates() {
