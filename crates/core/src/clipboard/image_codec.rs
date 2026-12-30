@@ -123,7 +123,16 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
                 // 40 字节老头的第四掩码是非标准形态；GlobalSize 常把缓冲区补齐到分配
                 // 粒度，那段尾部余量会让「长度够」恒成立，像素前 4 字节于是被当成
                 // alpha 掩码、pixel_at 整体错位。只认真像掩码的值。
-                if plausible_alpha_mask(candidate, rm, gm, bm) {
+                // 三掩码布局里这个位置就是第一颗像素，四掩码布局里最后 4 字节是最后一颗
+                // 像素。缓冲区长度两种布局都可能刚好够（三掩码 + 4 字节余量），此时要看
+                // 那 4 字节：零填充是 GlobalSize 的余量，说明前面只有三把掩码；像像素数据
+                // 才按第四把 alpha 掩码处理。标准 BI_BITFIELDS 本就只带三把掩码，歧义时
+                // 宁可退回三掩码，不要把所有像素整体挪一格。
+                let last_four_look_like_padding = dib
+                    [alpha_off + pixel_bytes..alpha_off + 4 + pixel_bytes]
+                    .iter()
+                    .all(|b| *b == 0);
+                if plausible_alpha_mask(candidate, rm, gm, bm) && !last_four_look_like_padding {
                     (candidate, 4)
                 } else {
                     (0, 0)

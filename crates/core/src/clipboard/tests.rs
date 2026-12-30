@@ -804,6 +804,29 @@ fn dib_bitfields_three_masks_ignore_trailing_buffer_padding() {
     assert_eq!(rgba, vec![0x30, 0x20, 0x10, 0x80]);
 }
 
+/// 三个掩码 + GlobalSize 尾部 4 字节零余量，第一颗像素碰巧是不透明纯黑时，
+/// 它的四字节（0xFF000000）满足「位连续、与 RGB 掩码不重叠」的 alpha 掩码判据。
+/// 旧判定会把它当成第四把掩码，像素起点后移一格，整张图错位。
+#[test]
+fn dib_bitfields_three_masks_do_not_mistake_an_opaque_black_pixel_for_alpha() {
+    let mut dib = dib_header(2, 1, 32, 3);
+    dib.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+    dib.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+    dib.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+    // 左像素：BGRA = [00,00,00,FF]（不透明纯黑，u32 = 0xFF000000，正好长得像 alpha 掩码）。
+    // 右像素换成别的颜色：错位一格时输出与期望明显不同。
+    dib.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF]);
+    dib.extend_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+    dib.extend(vec![0u8; 4]);
+    let (rgba, w, h) = dib_to_rgba(&dib).expect("三掩码 DIB 要解得出来");
+    assert_eq!((w, h), (2, 1));
+    assert_eq!(
+        rgba,
+        vec![0x00, 0x00, 0x00, 255, 0x30, 0x20, 0x10, 255],
+        "尾部余量不该被读成 alpha 掩码：第一颗像素保持不透明纯黑，第二颗像素不挪位"
+    );
+}
+
 #[test]
 fn dib_bitfields_alpha_mask_preserves_transparent_pixels() {
     for header_size in [40u32, 108] {
