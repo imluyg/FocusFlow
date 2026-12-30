@@ -220,7 +220,7 @@ fn persist_han_count(
     app: &str,
     han: u64,
     via_ime: bool,
-    write_fault: &mut bool,
+    write_fault: &mut Option<String>,
 ) {
     use chrono::Timelike;
     let local = chrono::Local::now();
@@ -234,8 +234,7 @@ fn persist_han_count(
             } else {
                 health_counted(now);
             }
-            if *write_fault {
-                *write_fault = false;
+            if write_fault.take().is_some() {
                 tracing::info!("汉字统计库写入已恢复");
             }
             if !matches!(super::capture_status(), CaptureStatus::Active) {
@@ -244,12 +243,21 @@ fn persist_han_count(
         }
         Err(e) => {
             let why = format!("写入汉字统计库失败：{e}");
-            if !*write_fault {
+            if write_fault.is_none() {
                 tracing::warn!("{why}");
             }
-            *write_fault = true;
+            *write_fault = Some(why.clone());
             set_capture_status(CaptureStatus::Unavailable(why));
         }
+    }
+}
+
+/// 从暂停恢复后第一拍的状态：写库故障还没恢复时继续报 Unavailable（带原因），
+/// 不能让 Paused 留在界面上，也不能用 Active 盖掉真实故障。
+pub(super) fn status_after_resume(write_fault: Option<&str>) -> CaptureStatus {
+    match write_fault {
+        Some(why) => CaptureStatus::Unavailable(why.to_string()),
+        None => CaptureStatus::Active,
     }
 }
 
@@ -306,7 +314,8 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
     let mut last_uia_error_log: Option<Instant> = None;
     let mut status_paused = false;
     // 库写失败后保持 Unavailable，直到真的有一次写入成功，不用下一拍的 Active 把错误盖掉。
-    let mut write_fault = false;
+    // 保存具体原因：暂停会把状态盖成 Paused，恢复时要还原成带原因的 Unavailable。
+    let mut write_fault: Option<String> = None;
     // 只有连续两拍都停在「同一个 UIA 不支持的应用」时才采用水杉增量：
     // 从可读应用切到不支持应用的第一拍可能还带着上一个应用迟到的统计，丢弃避免重复归属。
     let mut ime_unreadable_app: Option<String> = None;
@@ -343,7 +352,11 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             wait_interruptible(PAUSED_TICK, &stop);
             continue;
         }
-        status_paused = false;
+        // 刚离开暂停态：不能一直挂着 Paused（那会让界面说「已暂停」而线程其实已恢复）。
+        // 有写库故障就还原成 Unavailable（保留原因），否则回到 Active。
+        if std::mem::take(&mut status_paused) {
+            set_capture_status(status_after_resume(write_fault.as_deref()));
+        }
         let active_sig = input::snapshot(now);
         let key_recent = active_sig
             .last_typing_key_ms
@@ -387,7 +400,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 // 没有焦点元素是正常状态（桌面/锁屏/切换瞬间），不算 UIA 故障；
                 // 但要把上一拍的跳过原因清掉，别把旧应用的提示留在桌面上。
                 health_skip(None);
-                if !write_fault {
+                if write_fault.is_none() {
                     set_capture_status(CaptureStatus::Active);
                 }
                 ime_unreadable_app = None;
@@ -463,7 +476,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             prev_para = None;
             prev_elem = Some(focused);
             health_skip(Some(CaptureSkip::ExcludedApp));
-            if !write_fault {
+            if write_fault.is_none() {
                 set_capture_status(CaptureStatus::Active);
             }
             ime_unreadable_app = None;
@@ -494,7 +507,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                     let app = app_name.unwrap_or_else(|| "未知应用".to_string());
                     persist_han_count(&path, &app, han as u64, false, &mut write_fault);
                 } else {
-                    if !write_fault {
+                    if write_fault.is_none() {
                         set_capture_status(CaptureStatus::Active);
                     }
                 }
@@ -505,7 +518,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 prev_para = None;
                 prev_elem = Some(focused);
                 health_skip(Some(CaptureSkip::UnsupportedControl));
-                if !write_fault {
+                if write_fault.is_none() {
                     set_capture_status(CaptureStatus::Active);
                 }
                 let unreadable_app = app_name.unwrap_or_else(|| "未知应用".to_string());
@@ -526,7 +539,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 prev_para = None;
                 prev_elem = Some(focused);
                 health_skip(Some(CaptureSkip::ParagraphTooLong));
-                if !write_fault {
+                if write_fault.is_none() {
                     set_capture_status(CaptureStatus::Active);
                 }
             }
@@ -536,7 +549,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 prev_para = None;
                 prev_elem = Some(focused);
                 health_skip(None);
-                if !write_fault {
+                if write_fault.is_none() {
                     set_capture_status(CaptureStatus::Active);
                 }
             }
@@ -545,7 +558,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
                 prev_para = None;
                 prev_elem = Some(focused);
                 health_skip(Some(CaptureSkip::UiaError));
-                if !write_fault {
+                if write_fault.is_none() {
                     set_capture_status(CaptureStatus::Active);
                 }
                 let should_log =

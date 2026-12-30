@@ -12,6 +12,46 @@ pub(crate) fn panel_refresh_due(ms: u32, elapsed_ms: u64) -> bool {
     ms > 0 && elapsed_ms >= u64::from(ms)
 }
 
+/// 只有真入库成功才记下桌面层去重指纹。入库失败（库被占用等）时不能先记：
+/// 同一次复制的下一次重试会被 1 秒内容窗当成重复直接丢掉，core 本来允许的重试
+/// 就永远到不了。
+pub(crate) fn record_clip_ingest_fingerprint(
+    slot: &mut Option<(String, std::time::Instant)>,
+    key: Option<String>,
+    outcome: &std::result::Result<focusflow_core::clipboard::IngestOutcome, String>,
+    now: std::time::Instant,
+) {
+    if matches!(
+        outcome,
+        Ok(focusflow_core::clipboard::IngestOutcome::Stored { .. })
+    ) {
+        if let Some(key) = key {
+            *slot = Some((key, now));
+        }
+    }
+}
+
+/// 点了一行后的选中集更新：写回本组，并在这次点击会触发 `onselect` 联动时
+/// 清掉其他组的旧选中。联动会重算那些表（如选父分类刷新子分类表），旧 id 已不
+/// 在新视图里，留着会让按钮拿看不见的旧 id 发动作。
+pub(crate) fn apply_plugin_row_click(
+    sel: &mut HashMap<String, Vec<String>>,
+    group: &str,
+    id: &str,
+    onselect: &str,
+) {
+    let cur: Vec<String> = sel.get(group).cloned().unwrap_or_default();
+    let next = apply_row_select(group, &cur, id);
+    if next.is_empty() {
+        sel.remove(group);
+    } else {
+        sel.insert(group.to_string(), next);
+    }
+    if !onselect.is_empty() {
+        sel.retain(|g, _| g == group);
+    }
+}
+
 impl App {
     /// 收监听线程交来的复制件，入附属库。写库留在 UI 线程（单写者）。
     ///
@@ -36,13 +76,19 @@ impl App {
                         // 契约仍是"每次调用算一次"（集成测试钉着），所以在这一层按内容 +
                         // 1 秒窗口压掉重复发布：同一次手势只交进去一次，次数台账才对得上。
                         let now = std::time::Instant::now();
-                        if let Some(key) = capture_republish_key(&c) {
-                            if clip_event_is_duplicate(self.clip_ingest_last.as_ref(), &key, now) {
+                        let republish_key = capture_republish_key(&c);
+                        if let Some(key) = &republish_key {
+                            if clip_event_is_duplicate(self.clip_ingest_last.as_ref(), key, now) {
                                 continue;
                             }
-                            self.clip_ingest_last = Some((key, now));
                         }
                         let outcome = c.ingest();
+                        record_clip_ingest_fingerprint(
+                            &mut self.clip_ingest_last,
+                            republish_key,
+                            &outcome,
+                            now,
+                        );
                         let log_line = match &c {
                             Captured::Text { text, .. } => {
                                 format!("clip_ingest len={}", text.len())
@@ -416,13 +462,7 @@ impl App {
         onselect: &str,
         id: &str,
     ) {
-        let cur: Vec<String> = self.plugin_sel.get(group).cloned().unwrap_or_default();
-        let next = apply_row_select(group, &cur, id);
-        if next.is_empty() {
-            self.plugin_sel.remove(group);
-        } else {
-            self.plugin_sel.insert(group.to_string(), next);
-        }
+        apply_plugin_row_click(&mut self.plugin_sel, group, id, onselect);
         let count = self.plugin_sel.get(group).map(|v| v.len()).unwrap_or(0);
         tracing_note(&format!(
             "插件表格点行 sel-row group={group:?} id={id:?} 选中数={count}"

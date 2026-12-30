@@ -2145,6 +2145,30 @@ fn capture_main_never_fabricates_a_past_instant_at_startup() {
     );
 }
 
+/// 暂停/恢复与写库故障交叉时的状态：恢复后不能一直停在 Paused（界面说已暂停、
+/// 线程其实已经恢复采集），也不能把尚未恢复的写库故障盖成 Active。
+#[cfg(windows)]
+#[test]
+fn resuming_after_a_write_fault_restores_the_real_status() {
+    use crate::hanzi::CaptureStatus;
+    assert_eq!(
+        super::capture::status_after_resume(None),
+        CaptureStatus::Active,
+        "没故障时恢复要回到 Active"
+    );
+    assert_eq!(
+        super::capture::status_after_resume(Some("写入汉字统计库失败：磁盘满")),
+        CaptureStatus::Unavailable("写入汉字统计库失败：磁盘满".to_string()),
+        "写库故障未恢复时要保留 Unavailable 与原因"
+    );
+    let src = include_str!("capture.rs").replace("\r\n", "\n");
+    assert!(
+        src.contains("if std::mem::take(&mut status_paused) {")
+            && src.contains("set_capture_status(status_after_resume(write_fault.as_deref()));"),
+        "非暂停分支必须检测到刚离开暂停并还原真实状态，不能继续挂着 Paused"
+    );
+}
+
 // ---------- 空闲等待：输入叫醒与超时兜底（Windows 事件原语） ----------
 
 #[cfg(windows)]

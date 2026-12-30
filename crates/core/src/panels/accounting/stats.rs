@@ -30,7 +30,7 @@ pub(crate) fn field_handled(field: &str) -> bool {
 }
 
 /// 概览的 gap 里有没有某一段（宿主按段给前缀，见 `accounting::overview`）。
-fn ov_gap_has(gap: &str, needle: &str) -> bool {
+pub(crate) fn ov_gap_has(gap: &str, needle: &str) -> bool {
     !gap.is_empty() && gap.contains(needle)
 }
 

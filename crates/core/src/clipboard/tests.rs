@@ -564,6 +564,12 @@ fn only_captures_started_before_the_clear_or_reading_old_sequence_are_dropped() 
     assert!(capture_is_cleared(11, 10, 50, 50));
     // 从没清空过（界与序号都为 0）⇒ 一律放行
     assert!(!capture_is_cleared(11, 10, 50, 0));
+    // 序号读不出来（0）是未知，不是"不晚于清空序号"：起点在界之后必须放行。
+    assert!(!capture_is_cleared(11, 10, 0, 0));
+    assert!(!capture_is_cleared(11, 10, 0, 50));
+    // 清空那一刻序号也没读到时，起点界仍是唯一的判据。
+    assert!(!capture_is_cleared(11, 10, 51, 0));
+    assert!(capture_is_cleared(5, 10, 0, 50));
 }
 
 /// 清空的两枚标记必须先取剪贴板序号、再领采集起点界：反过来的话，两步之间发生的
@@ -1139,6 +1145,48 @@ fn image_rows_store_thumb_and_delete_removes_files() {
     delete(id).unwrap();
     assert!(!stored.png_path.exists(), "删行时原图应一起删掉");
     assert!(!thumb.exists(), "删行时缩略图应一起删掉");
+}
+
+/// 同一张图再次复制时 `store_image` 复用已有文件；若旧行随后被删、清理方把文件删掉，
+/// 已在队列里的新采集件入库时必须把文件补回来，否则新行指向不存在的图片。
+#[test]
+fn a_reused_image_is_rewritten_when_the_old_reference_cleanup_removed_it() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("clip_img_reused_race");
+    init_db().unwrap();
+
+    let rgba = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let first = store_image(&rgba, 2, 2).unwrap();
+    let IngestOutcome::Stored { id, .. } = ingest_image(&first, "paint.exe", now_ms()).unwrap()
+    else {
+        panic!("第一张图片应当入库");
+    };
+
+    // 监听线程又采到同一张图：文件已存在，复用同一个 hash 路径，尚未入库。
+    let reused = store_image(&rgba, 2, 2).unwrap();
+    assert_eq!(reused.png_path, first.png_path);
+    let thumb = reused.thumb_path.clone().expect("缩略图应生成");
+
+    // 在它轮到入库之前，用户删掉了旧的那一条：清理方查不到引用，把文件删了。
+    delete(id).unwrap();
+    assert!(!reused.png_path.exists());
+    assert!(!thumb.exists());
+
+    let IngestOutcome::Stored { id: new_id, .. } =
+        ingest_image(&reused, "paint.exe", now_ms() + 1).unwrap()
+    else {
+        panic!("新采集的同一张图应当入库");
+    };
+    assert!(
+        reused.png_path.exists() && thumb.exists(),
+        "入库前要把被旧行清理删掉的原图与缩略图补回来"
+    );
+    let item = get(new_id).unwrap().unwrap();
+    let expected = reused.png_path.to_string_lossy().to_string();
+    assert_eq!(item.image_path.as_deref(), Some(expected.as_str()));
+    assert!(std::path::Path::new(item.image_path.as_deref().unwrap()).is_file());
 }
 
 #[test]

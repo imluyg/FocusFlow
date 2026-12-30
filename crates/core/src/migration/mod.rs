@@ -306,6 +306,15 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
     use crate::db::connection::Presence;
     let src_path = src_dir.join(format!("focusflow_{year}.db"));
     let dst_path = paths::year_db_path(year);
+    // 自己导自己必须整年跳过：合并分支会把同一库里的 key_log 再聚合进
+    // daily_counts（累加式），若这份库的聚合行已经包含过这批明细，当年计数就翻倍，
+    // 而报告还写着"导入 0 条"。附属库那一路早有同样的 same_file 守卫。
+    if same_file(&src_path, &dst_path) {
+        let note = format!("{year} 年年度库（源与目标是同一个文件，无需导入）");
+        tracing::info!("{note}");
+        summary.skipped.push(note);
+        return Ok(0);
+    }
 
     // 目标库不存在 → 整体复制（最快）。这一问原先用 `!dst_path.exists()`：那一刻问不出
     // （目标库正被别的程序握着、移动盘刚休眠）会被读成「目标库还没有」⇒ 紧跟着的

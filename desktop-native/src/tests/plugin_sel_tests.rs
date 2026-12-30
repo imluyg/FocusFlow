@@ -221,6 +221,27 @@ fn ungrouped_toggles_and_grouped_replaces() {
     );
 }
 
+/// 分类管理里选父分类会联动刷新子分类表：旧子分类选中 id 必须一起清掉，
+/// 否则「修改/删除子分类」按钮会拿用户已经看不见的旧 id 发动作。
+#[test]
+fn selecting_a_parent_row_drops_dependent_table_selections() {
+    let mut sel = HashMap::new();
+    let click = crate::app_plugins::apply_plugin_row_click;
+    click(&mut sel, "mcat", "A", "m_cat");
+    click(&mut sel, "msub", "a1", "");
+    assert_eq!(sel.get("msub"), Some(&vec!["a1".to_string()]));
+    click(&mut sel, "mcat", "B", "m_cat");
+    assert_eq!(sel.get("mcat"), Some(&vec!["B".to_string()]));
+    assert!(
+        !sel.contains_key("msub"),
+        "父分类切换后，子分类旧选中必须清掉：{sel:?}"
+    );
+    // 没有 onselect 的普通点选（选子分类）不能把父分类选中清掉。
+    click(&mut sel, "msub", "b1", "");
+    assert_eq!(sel.get("mcat"), Some(&vec!["B".to_string()]));
+    assert_eq!(sel.get("msub"), Some(&vec!["b1".to_string()]));
+}
+
 /// 选中集只属于自己那一组：另一组的 id 不该混进拼出来的动作 id。
 #[test]
 fn each_group_reads_only_its_own_selection() {

@@ -556,6 +556,11 @@ pub fn ingest_image(
     source_app: &str,
     copied_at_ms: i64,
 ) -> Result<IngestOutcome, String> {
+    // `store_image` 会在同 hash 的旧文件已存在时直接复用路径；从落盘到轮到 UI
+    // 线程入库之间，用户可能正好清空历史或删掉那条旧记录，清理方查不到新引用就把
+    // 文件删了。入库前确认文件还在，不在就用当初编码好的字节补写，绝不让新行指向
+    // 一个已经不存在的路径。
+    ensure_stored_image_files(stored)?;
     let image_path = stored.png_path.to_string_lossy().to_string();
     let thumb_path = stored
         .thumb_path
@@ -1251,12 +1256,45 @@ pub struct StoredImage {
     pub png_path: PathBuf,
     pub thumb_path: Option<PathBuf>,
     pub png_bytes: usize,
+    /// 原图的 PNG 字节：路径在排队期间被清理掉时据此补写。
+    pub png_data: Vec<u8>,
+    /// 缩略图的 PNG 字节（生成并写盘成功才有）：同样用于补齐被删掉的缩略图。
+    pub thumb_data: Option<Vec<u8>>,
     pub width: u32,
     pub height: u32,
 }
 
+/// 入库前确认 `StoredImage` 的两个文件仍在；丢了就补写。
+fn ensure_stored_image_files(stored: &StoredImage) -> Result<(), String> {
+    if !stored.png_path.exists() {
+        if stored.png_data.is_empty() {
+            return Err("图片文件不见了，也没有可补写的原始字节".to_string());
+        }
+        if let Some(dir) = stored.png_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("建图片目录失败：{e}"))?;
+        }
+        write_atomic(&stored.png_path, &stored.png_data)
+            .map_err(|e| format!("补写剪贴板图片失败：{e}"))?;
+    }
+    if let (Some(path), Some(bytes)) = (stored.thumb_path.as_ref(), stored.thumb_data.as_ref()) {
+        if !path.exists() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = write_atomic(path, bytes) {
+                tracing::warn!("补写剪贴板缩略图失败（这张图仍会入库）：{e}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    // 临时名带进程内递增号：监听线程与 UI 线程可能同时补写同一张图，
+    // 共用 `{pid}.tmp` 会让两边的 rename/remove 互相踩掉。
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("写 {} 失败：{e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -1293,7 +1331,7 @@ pub fn store_image(rgba: &[u8], w: u32, h: u32) -> Result<StoredImage, String> {
     if !png_path.exists() {
         write_atomic(&png_path, &png)?;
     }
-    let thumb_path = match make_thumb(rgba, w, h, THUMB_MAX_SIDE) {
+    let (thumb_path, thumb_data) = match make_thumb(rgba, w, h, THUMB_MAX_SIDE) {
         Ok((trgba, tw, th)) => match crate::capture::encode_png(&trgba, tw, th) {
             Ok(bytes) => {
                 let tdir = thumbs_dir();
@@ -1308,21 +1346,21 @@ pub fn store_image(rgba: &[u8], w: u32, h: u32) -> Result<StoredImage, String> {
                         }
                     });
                 match written {
-                    Ok(()) => Some(path),
+                    Ok(()) => (Some(path), Some(bytes)),
                     Err(e) => {
                         tracing::warn!("剪贴板缩略图落盘失败（这张图仍会入库）：{e}");
-                        None
+                        (None, None)
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!("剪贴板缩略图编码失败（这张图仍会入库）：{e}");
-                None
+                (None, None)
             }
         },
         Err(e) => {
             tracing::warn!("剪贴板缩略图生成失败（这张图仍会入库）：{e}");
-            None
+            (None, None)
         }
     };
     Ok(StoredImage {
@@ -1330,6 +1368,8 @@ pub fn store_image(rgba: &[u8], w: u32, h: u32) -> Result<StoredImage, String> {
         png_path,
         thumb_path,
         png_bytes: png.len(),
+        png_data: png,
+        thumb_data,
         width: w,
         height: h,
     })

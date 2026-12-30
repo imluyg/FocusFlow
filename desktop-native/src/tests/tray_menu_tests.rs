@@ -124,6 +124,45 @@ fn republished_captures_share_an_ingest_key() {
     assert_ne!(a, c, "不同内容不能撞键");
 }
 
+/// 入库失败时不能提前记下去重指纹：否则同一次复制在 1 秒内的重试会被桌面层
+/// 当成重复发布直接丢掉，core 留出的重试路径永远走不到。
+#[test]
+fn a_failed_ingest_does_not_poison_the_republish_dedup() {
+    use focusflow_core::clipboard::IngestOutcome;
+    let t0 = std::time::Instant::now();
+    let key = Some("same-content".to_string());
+    let mut slot = None;
+    crate::app_plugins::record_clip_ingest_fingerprint(
+        &mut slot,
+        key.clone(),
+        &Err("database is locked".to_string()),
+        t0,
+    );
+    assert!(slot.is_none(), "入库失败不能记指纹");
+    assert!(
+        !super::clip_event_is_duplicate(slot.as_ref(), "same-content", t0),
+        "失败后的重试必须放行"
+    );
+
+    crate::app_plugins::record_clip_ingest_fingerprint(
+        &mut slot,
+        key,
+        &Ok(IngestOutcome::Stored {
+            id: 1,
+            dedup: false,
+        }),
+        t0,
+    );
+    assert!(
+        super::clip_event_is_duplicate(
+            slot.as_ref(),
+            "same-content",
+            t0 + std::time::Duration::from_millis(100)
+        ),
+        "入库成功后才记指纹，用来压掉紧随其后的重复发布"
+    );
+}
+
 #[test]
 fn clipboard_pause_label_is_hh_mm_and_zero_means_none() {
     assert_eq!(super::clipboard_pause_label(0), None);

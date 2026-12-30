@@ -543,6 +543,61 @@ fn importing_the_current_data_dir_keeps_aux_dbs_in_place() {
     assert!(leftovers.is_empty(), "不该留下留档文件：{leftovers:?}");
 }
 
+/// 同样是自己导自己：年度库若还带着 key_log（旧库或上次聚合失败残留），
+/// 不能把同一份明细再聚进已经包含它的 daily_counts，否则当年计数翻倍。
+#[test]
+fn importing_the_current_data_dir_does_not_reaggregate_its_own_year_db() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("selfimport_year");
+    let data = crate::paths::data_dir();
+    let year = 2024i32;
+    let db = paths::year_db_path(year);
+    {
+        let c = connection::open_rw(&db).expect("建当前年度库");
+        connection::ensure_schema(&c, year).expect("建年度库结构");
+        connection::ensure_staging_table(&c).expect("建暂存表");
+        c.execute(
+            "INSERT INTO daily_counts(date_key, count, seconds) VALUES (20000, 50, 0)",
+            [],
+        )
+        .unwrap();
+        for i in 0..5 {
+            c.execute(
+                "INSERT INTO key_log (key_name, timestamp) VALUES (?1, ?2)",
+                rusqlite::params![format!("k{i}"), 1_700_000_000i64 + i],
+            )
+            .unwrap();
+        }
+    }
+    let total = || -> i64 {
+        connection::open_ro(&db)
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(SUM(count), 0) FROM daily_counts",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(total(), 50, "夹具：聚合行已经包含这批明细");
+
+    let summary = import_legacy_data(&data);
+    assert!(
+        summary.errors.is_empty(),
+        "自导入不该失败: {:?}",
+        summary.errors
+    );
+    assert!(
+        summary
+            .skipped
+            .iter()
+            .any(|s| s.contains(&year.to_string()) && s.contains("同一个文件")),
+        "应说明为什么跳过这一年: {:?}",
+        summary.skipped
+    );
+    assert_eq!(total(), 50, "同一份 key_log 不能再聚合一遍（否则计数翻倍）");
+}
+
 /// 年度库整体复制时 `-wal` 复制失败**不许被吞掉**。
 ///
 /// 旧写法是 `let _ = std::fs::copy(..)`：主库复制成功、边文件失败（杀软/索引器占住、

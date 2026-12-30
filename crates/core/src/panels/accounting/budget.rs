@@ -54,14 +54,25 @@ pub(crate) fn budget_view(p: &AccountingPanel) -> PluginView {
 
     // 只有设过预算才去问概览：没设预算的用户一次查询都不多付。
     let has_budget = p.prefs.budget.total > 0.0 || !p.prefs.budget.cats.is_empty();
-    let (ov, mut ov_gap) = if has_budget {
+    let (ov, ov_gap) = if has_budget {
         accounting::overview(&ym, 1)
     } else {
         (None, String::new())
     };
-    if has_budget && ov.is_none() && ov_gap.is_empty() {
-        ov_gap = "记账库打不开".to_string();
-    }
+    // 这一页只摆「本月已用」：概览里另几段（最大一笔、趋势序列、本月合计）读不到，
+    // 不影响分类支出这一段的数。以前只要 gap 非空就把整列写成「读不出来」，等于
+    // 因为最大一笔那一行读不出，把每一类明明读全的已用与剩余全抹掉。
+    let cats_unreadable =
+        has_budget && (ov.is_none() || super::stats::ov_gap_has(&ov_gap, "分类排行没读全"));
+    let usage_gap = if cats_unreadable {
+        if ov_gap.is_empty() {
+            "记账库打不开".to_string()
+        } else {
+            ov_gap.clone()
+        }
+    } else {
+        String::new()
+    };
 
     widgets.push(Widget::Separator);
     widgets.push(Widget::Heading(
@@ -73,9 +84,9 @@ pub(crate) fn budget_view(p: &AccountingPanel) -> PluginView {
             "分类清单这次没读全：{cat_gap}。表里只剩已设过预算的那几项，不代表分类已被删除"
         )));
     }
-    if !ov_gap.is_empty() {
+    if !usage_gap.is_empty() {
         widgets.push(Widget::Label(format!(
-            "本月已用这一列这次没读全：{ov_gap}。下面写「读不出来」的那一格不是 0"
+            "本月已用这一列这次没读全：{usage_gap}。下面写「读不出来」的那一格不是 0"
         )));
     }
 
@@ -85,14 +96,18 @@ pub(crate) fn budget_view(p: &AccountingPanel) -> PluginView {
         let limit = p.prefs.budget.cats.get(&name).copied();
         // 概览里的分类只收「支出 > 0」的那一批，所以「不在表里」与 0 是同一件事 —— 这与 Lua 的
         // `cat_spent` 同一口径：不许把「这个月这一类没花钱」画成「—」（那是读不到的意思）。
-        let used = ov.as_ref().map(|o| {
-            o.cats
-                .iter()
-                .find(|c| c.category == name)
-                .map(|c| c.expense)
-                .unwrap_or(0.0)
-        });
-        let used_txt = if !ov_gap.is_empty() {
+        let used = if cats_unreadable {
+            None
+        } else {
+            ov.as_ref().map(|o| {
+                o.cats
+                    .iter()
+                    .find(|c| c.category == name)
+                    .map(|c| c.expense)
+                    .unwrap_or(0.0)
+            })
+        };
+        let used_txt = if cats_unreadable {
             "读不出来".to_string()
         } else {
             used.map(fmt2).unwrap_or_else(|| "—".to_string())
@@ -100,7 +115,7 @@ pub(crate) fn budget_view(p: &AccountingPanel) -> PluginView {
         let left_txt = match limit {
             None => "—".to_string(),
             Some(limit) => {
-                if !ov_gap.is_empty() {
+                if cats_unreadable {
                     "读不出来".to_string()
                 } else if let Some(used) = used {
                     let left = limit - used;

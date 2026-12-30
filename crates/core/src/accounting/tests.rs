@@ -708,6 +708,39 @@ fn category_type_is_whitelisted_at_every_write_door() {
     assert_eq!(ctype_of("交通"), "expense");
 }
 
+/// `add_category_outcome` 必须与 `add_category` 按同一顺序校验：类型不合法时，
+/// 无论分类已经存在还是根本不存在，都要说「类型不在允许值里」，不能误报成
+/// 「已经存在」或「记账库没打开或写入失败」。
+#[test]
+fn category_add_outcome_reports_an_invalid_type_before_existence_or_db_errors() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_ctype_outcome");
+    init_db().expect("建库失败");
+    assert!(add_category("食品", "expense", &[]) > 0);
+
+    for name in ["食品", "交通"] {
+        let (id, why) = add_category_outcome(name, "typo", &[]);
+        assert!(id < 0, "非法类型不能建成 [{name}]");
+        assert!(
+            why.contains("类型") && why.contains("expense/income/both"),
+            "[{name}] 要指出是类型不合法: {why}"
+        );
+        assert!(
+            !why.contains("已经存在") && !why.contains("库没打开"),
+            "不能把类型错误误报成已存在或库打不开: {why}"
+        );
+    }
+    assert!(
+        get_all_categories().0.iter().all(|c| c.name != "交通"),
+        "被拒的新分类不能落库"
+    );
+    let (id, why) = add_category_outcome("食品", "expense", &[]);
+    assert!(
+        id < 0 && why.contains("已经存在"),
+        "合法类型走原来的已存在提示: {why}"
+    );
+}
+
 /// 「这个分类是什么类型」要交出**这一轮到底答没答上**，三种结局三种写法。
 ///
 /// 旧签名回 `Option<String>`，`open().ok()?` 与 `.ok()` 把三件事折成同一个 `None`：

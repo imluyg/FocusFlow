@@ -136,7 +136,12 @@ pub(super) fn capture_is_cleared(
     sequence: u32,
     cleared_sequence: u32,
 ) -> bool {
-    start < boundary || sequence <= cleared_sequence
+    // `GetClipboardSequenceNumber` 失败会返回 0（未知，不是真实序号）。"从未清空"
+    // 时 cleared_sequence 也是 0；把未知的 0 当真实序号比较，会让 `0 <= 0` 把每一条
+    // 采集都判成清空前的旧件，剪贴板历史从此静默停止收录。序号这一关只在两边都
+    // 拿到真实序号时生效；起点界仍然照常拦清空前的采集。
+    let seq_says_old = sequence != 0 && cleared_sequence != 0 && sequence <= cleared_sequence;
+    start < boundary || seq_says_old
 }
 
 pub(super) fn current_clipboard_sequence() -> u32 {

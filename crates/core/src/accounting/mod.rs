@@ -580,6 +580,16 @@ pub fn add_category_outcome(name: &str, ctype: &str, subs: &[String]) -> (i64, S
     if let Some(why) = reserved_category_name_error(trimmed) {
         return (id, why.to_string());
     }
+    // `add_category` 在开库、查重之前就先过类型白名单；这里也必须按同一顺序判，
+    // 否则类型不合法时会误报成「已经存在」或「库没打开/写入失败」，把用户指向错的方向。
+    if normalize_category_type(ctype).is_none() {
+        return (
+            id,
+            format!(
+                "分类类型「{ctype}」不在允许值里（expense/income/both），分类 [{trimmed}] 没建"
+            ),
+        );
+    }
     // 这一问只是给「为什么没写进去」挑个说法，本身不改变结果：读不出来的时候两种说法
     // 都不许说 —— 既不能说「已经存在」（那是假的，会让人去改类型），也不能把原因全推给
     // 「写入失败」而不交代这一轮连查重都没做成。

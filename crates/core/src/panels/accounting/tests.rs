@@ -2953,6 +2953,72 @@ fn the_budget_page_marks_an_unreadable_usage_column() {
     assert_eq!(row[3], "读不出来");
 }
 
+/// 预算页只依赖概览里的「分类排行」这一段。别的段（最大一笔）读不出来，
+/// 不能把分类已用/剩余整列抹成「读不出来」。
+#[test]
+fn an_unrelated_overview_gap_does_not_hide_valid_budget_usage() {
+    let (_lock, _tmp) = setup("acc_budget_unrelated_gap");
+    add_in("午饭", "支出", 30.0, "食品饮料", "");
+    {
+        let conn = rusqlite::Connection::open(accounting::db_path()).expect("连上隔离记账库");
+        // item_name 存成 BLOB：本月合计与分类排行只读金额/日期/分类，照常读全；
+        // 只有「最大一笔」要按 TEXT 读 item_name，会在这一行失败。
+        conn.execute(
+            "INSERT INTO expenses(type, item_name, purchase_date, amount, category, record_time) \
+             VALUES('支出', X'00', ?1, 999.0, '食品饮料', '2026-01-01 00:00:00')",
+            [super::today()],
+        )
+        .expect("插入 item_name 为 BLOB 的账");
+    }
+    let mut prefs = Prefs::default();
+    prefs.budget.total = 100.0;
+    prefs.budget.cats.insert("食品饮料".to_string(), 300.0);
+    prefs.save().expect("写偏好");
+
+    let mut p = AccountingPanel::new();
+    p.action("open_budget");
+    let v = p.view();
+    let ls = labels(&v);
+    assert!(
+        !ls.iter()
+            .any(|t| t.starts_with("本月已用这一列这次没读全：")),
+        "只有最大一笔读不出来时，已用列不该说读全失败: {ls:?}"
+    );
+    let (_, rows) = table(&v);
+    let row = rows
+        .iter()
+        .find(|r| r[0] == "食品饮料")
+        .expect("这一行要在");
+    assert_eq!(row[1], "300.00");
+    assert_eq!(row[2], "1029.00", "分类排行读全了，已用要照常给数");
+    assert_eq!(row[3], "超 729.00", "剩余要按同一份已用算出来");
+
+    // 反向腿：分类排行真的读不出来时，仍必须写「读不出来」而不是给数。
+    {
+        let conn = rusqlite::Connection::open(accounting::db_path()).expect("连上隔离记账库");
+        conn.execute(
+            "INSERT INTO expenses(type, item_name, purchase_date, amount, category, record_time) \
+             VALUES('支出', '坏分类行', ?1, 10.0, X'00', '2026-01-01 00:00:00')",
+            [super::today()],
+        )
+        .expect("插入 category 为 BLOB 的账");
+    }
+    let v = p.view();
+    let ls = labels(&v);
+    assert!(
+        ls.iter()
+            .any(|t| t.starts_with("本月已用这一列这次没读全：")),
+        "分类排行读不全时要说出来: {ls:?}"
+    );
+    let (_, rows) = table(&v);
+    let row = rows
+        .iter()
+        .find(|r| r[0] == "食品饮料")
+        .expect("这一行要在");
+    assert_eq!(row[2], "读不出来");
+    assert_eq!(row[3], "读不出来");
+}
+
 /// 子页之间是互斥的：开一个就关另一个。
 #[test]
 fn opening_one_subpage_closes_the_other() {
