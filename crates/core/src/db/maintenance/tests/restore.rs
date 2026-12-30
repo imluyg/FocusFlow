@@ -308,6 +308,79 @@ fn a_failed_replace_puts_the_current_wal_and_shm_back() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+/// 恢复失败后，选中的那份备份组不能被恢复前快照的轮转删掉，否则无法重试。
+///
+/// 现场：同一天已有 5 份以上备份（默认 recent=5，同日只有一个日桶），用户选的是会被
+/// 「最近 N 份」挤出的那组；恢复前快照又产出一份新备份触发轮转，随后替换被占位目录
+/// 挡住，失败路径清掉暂存副本——旧实现到这一步连恢复源都没了。
+#[test]
+fn a_failed_restore_keeps_the_selected_backup_set_for_retry() {
+    use chrono::Datelike;
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_fail_keeps_source");
+    let year = chrono::Local::now().year();
+    let path = seed_year(year, 1, 111);
+    // 另一个能备份成功的附属库：让恢复前快照这一轮确实产出备份，从而触发轮转。
+    {
+        let aux = paths::data_dir().join("focusflow_aux.db");
+        let conn = Connection::open(&aux).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .unwrap();
+    }
+    let outcome = backup_database(5);
+    assert!(outcome.is_complete(), "夹具前提：首次备份要成功");
+    let stamp = newest_stamp();
+    let set = list_backup_sets()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.stamp == stamp)
+        .unwrap();
+    let year_file = set
+        .dbs
+        .iter()
+        .find(|d| d.unit == year.to_string())
+        .expect("夹具前提：组里有年度库备份")
+        .clone();
+    // 同一天再造 5 组更早的备份（同日只有一个日桶），最旧那组会被挤出 recent。
+    let date = stamp.split('_').next().unwrap().to_string();
+    let mut fabricated: Vec<String> = Vec::new();
+    for i in 1..=5 {
+        let s = format!("{date}_00000{i}000");
+        let name = format!("focusflow_{year}_{date}_00000{i}000.db");
+        std::fs::copy(&year_file.path, paths::backup_dir().join(&name)).unwrap();
+        fabricated.push(s);
+    }
+    let chosen = fabricated[0].clone();
+    assert!(
+        list_backup_sets()
+            .unwrap()
+            .iter()
+            .any(|s| s.stamp == chosen),
+        "夹具前提：选中的那一组要被列出"
+    );
+
+    // 目标年度库路径被目录占住：替换必然失败（与上一条用例同法）。
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(&path).unwrap();
+    let err = restore_set(&chosen).expect_err("目标路径被目录占住时替换必失败");
+    assert!(err.contains("没换成"), "{err}");
+
+    // 关键：这次失败之后，选中的恢复点仍在备份目录里。
+    assert!(
+        list_backup_sets()
+            .unwrap()
+            .iter()
+            .any(|s| s.stamp == chosen),
+        "恢复失败后选中的备份组被恢复前快照的轮转删掉了，无法重试同一份恢复点"
+    );
+
+    // 拿开占位目录后，对同一 stamp 重试必须能成功。
+    let _ = std::fs::remove_dir_all(&path);
+    let report = restore_set(&chosen).expect("同一份备份应当能重试恢复");
+    assert!(report.error.is_none());
+    assert_eq!(read_count(&path, 1), 111, "重试后要恢复成备份里的内容");
+}
+
 /// 0 字节备份、只有 SQLite 头的空壳库、缺 daily_counts 的年度库都不能用来恢复：
 /// quick_check 说 ok 只是页结构没坏，恢复成功却会把当前年度数据换成空库。
 #[test]

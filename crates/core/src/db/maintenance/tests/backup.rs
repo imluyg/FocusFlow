@@ -851,6 +851,7 @@ fn rotate_groups_by_database_not_by_date() {
             monthly: 0,
         },
         false,
+        None,
     );
 
     let remaining: Vec<String> = std::fs::read_dir(paths::backup_dir())
@@ -897,6 +898,7 @@ fn rotate_keeps_lookalike_prefixes_apart() {
             monthly: 0,
         },
         false,
+        None,
     );
 
     let remaining: Vec<String> = std::fs::read_dir(paths::backup_dir())
@@ -1006,6 +1008,7 @@ fn backup_order_ties_break_to_the_filename_stamp() {
             monthly: 0,
         },
         false,
+        None,
     );
     let left: Vec<String> = std::fs::read_dir(paths::backup_dir())
         .unwrap()
@@ -1070,6 +1073,7 @@ fn backup_order_uses_the_filename_stamp_not_a_rewritten_mtime() {
             monthly: 0,
         },
         false,
+        None,
     );
     let left: Vec<String> = std::fs::read_dir(paths::backup_dir())
         .unwrap()
@@ -1084,6 +1088,40 @@ fn backup_order_uses_the_filename_stamp_not_a_rewritten_mtime() {
 }
 
 /// 备份文件名里的日期必须与 [`backup_stamp`] 同源（从**尾部**取两段）。
+/// JSON 快照（别名/归类/记账偏好）同样以文件名时间戳排新旧：同步盘改写旧快照的
+/// mtime 后，轮转不能删掉真正最新的那份，`prev_snapshot` 也不能拿旧内容当基线。
+#[test]
+fn json_snapshot_order_uses_the_filename_stamp_not_a_rewritten_mtime() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("json_snapshot_mtime_rewritten");
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+    let old = paths::backup_dir().join("focusflow_aliases_20261201_120000000.json");
+    let new = paths::backup_dir().join("focusflow_aliases_20261202_120000000.json");
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&new, b"new").unwrap();
+    // 旧那份的 mtime 故意比新那份晚（同步盘/复制/还原会这样）。
+    for (p, secs) in [(&old, 1_700_000_000u64), (&new, 1_600_000_000u64)] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+    assert!(
+        matches!(
+            prev_snapshot(b"old", "focusflow_aliases_"),
+            PrevAlias::Changed
+        ),
+        "最新一份是 20261202，内容与旧份相同也必须是 Changed，不能拿旧份比出 Same"
+    );
+    let mut files = snapshot_files("focusflow_aliases_").unwrap();
+    assert_eq!(files.pop().as_deref(), Some(new.as_path()));
+    rotate_alias_backups(1, false);
+    let left = snapshot_files("focusflow_aliases_").unwrap();
+    assert_eq!(left, vec![new], "轮转必须留下文件名最新的那一份");
+}
+
 /// 回归：旧写法从头部数第 3 段，`focusflow_edge_history_*` 在那里拿到的是 "history"，
 /// 解不开就静默改用 mtime —— 同一个函数里年份库按文件名归桶、多词组名按 mtime 归桶。
 #[test]
@@ -1244,6 +1282,7 @@ fn a_backup_dir_that_cannot_be_listed_says_it_skipped_the_rotation() {
                 monthly: 1,
             },
             false,
+            None,
         )
     });
     assert!(
@@ -1789,6 +1828,7 @@ fn rotation_and_sweep_clean_sidecars() {
             monthly: 0,
         },
         false,
+        None,
     );
     let left: Vec<String> = std::fs::read_dir(paths::backup_dir())
         .unwrap()
@@ -2388,14 +2428,14 @@ fn freeze_skips_rotation_entirely() {
         monthly: 0,
     };
 
-    rotate_backups(policy, true);
+    rotate_backups(policy, true, None);
     assert_eq!(
         std::fs::read_dir(paths::backup_dir()).unwrap().count(),
         10,
         "冻结时不得删除任何备份"
     );
 
-    rotate_backups(policy, false);
+    rotate_backups(policy, false, None);
     assert_eq!(
         std::fs::read_dir(paths::backup_dir()).unwrap().count(),
         2,

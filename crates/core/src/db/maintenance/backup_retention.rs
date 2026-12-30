@@ -192,7 +192,10 @@ pub(crate) fn rotate_suspect_notes() {
 /// 分组键是去掉尾部时间戳的整段库名（见 [`backup_group`]）：`focusflow_2026_…` →
 /// "2026"、`focusflow_edge_history_…` → "edge_history"。此前按第二段分组取到的是日期，
 /// 每天自成一组导致轮转永远删不到旧日期的备份，backup/ 目录无限增长。
-pub(crate) fn rotate_backups(policy: RetentionPolicy, freeze: bool) {
+/// `protected_stamp` 名下的备份一律不删：恢复流程拍恢复前快照时会传正在恢复的那一组，
+/// 那一刻它还在 `backup/` 里，不能被这次快照的轮转挤出去——否则恢复中途失败后
+/// 就没有同一份恢复点可重试了。其余调用方传 `None`。
+pub(crate) fn rotate_backups(policy: RetentionPolicy, freeze: bool, protected_stamp: Option<&str>) {
     rotate_suspect_notes();
     let mut groups: HashMap<String, Vec<std::path::PathBuf>> = HashMap::new();
     let entries = match std::fs::read_dir(paths::backup_dir()) {
@@ -242,7 +245,14 @@ pub(crate) fn rotate_backups(policy: RetentionPolicy, freeze: bool) {
             );
             continue;
         }
-        let keep = select_retained(files, policy);
+        let mut keep = select_retained(files, policy);
+        if let Some(stamp) = protected_stamp {
+            for (i, f) in files.iter().enumerate() {
+                if backup_stamp(f).as_deref() == Some(stamp) {
+                    keep[i] = true;
+                }
+            }
+        }
         // 「删了几份」要数**真的删掉的**那些：原先先按名单算好 N 再去删，
         // 每条 remove_file 的结果都丢掉 ⇒ 删不掉时这句 debug 说的是"删除 N 份"，
         // 而 backup/ 里那几份还站着、名额也被它们占着。

@@ -526,7 +526,9 @@ fn restore_set_expected(
     }
 
     // 4) 恢复前快照。破坏性操作没有退路不可接受；兜不住时把话说回来。
-    let snapshot = snapshot_before_destructive("restore");
+    // 保护正在恢复的这一组：这次快照的轮转不能把它删掉，否则后续哪一份替换失败，
+    // 失败路径清掉暂存副本后就无法用同一份恢复点重试了。
+    let snapshot = snapshot_before_destructive_protecting("restore", stamp);
     tracing::info!(
         "从备份 {stamp} 恢复：{} 份库；{}",
         staged.len(),

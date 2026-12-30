@@ -429,7 +429,30 @@ pub(crate) fn snapshot_before_destructive(op: &str) -> Option<String> {
     let max_backups = crate::config::instance()
         .get_int("database", "max_backups", 5)
         .max(1);
-    let outcome = backup_database(max_backups);
+    snapshot_before_destructive_inner(op, max_backups, None)
+}
+
+/// 与 [`snapshot_before_destructive`] 同一条路，但轮转时**不删** `protect_stamp` 那一组备份。
+///
+/// 恢复流程先拍恢复前快照、再逐份换库；若这份快照的轮转把用户正要恢复的那组旧备份挤掉，
+/// 而随后某个库替换失败（目录占位、杀软/别的句柄挡住），失败路径又会清掉暂存副本——
+/// 用户就再也拿不回同一份恢复点了。恢复期间必须把它钉住。
+pub(crate) fn snapshot_before_destructive_protecting(
+    op: &str,
+    protect_stamp: &str,
+) -> Option<String> {
+    let max_backups = crate::config::instance()
+        .get_int("database", "max_backups", 5)
+        .max(1);
+    snapshot_before_destructive_inner(op, max_backups, Some(protect_stamp))
+}
+
+fn snapshot_before_destructive_inner(
+    op: &str,
+    max_backups: i64,
+    protect_stamp: Option<&str>,
+) -> Option<String> {
+    let outcome = backup_database_inner(max_backups, protect_stamp);
     let note = snapshot_note(op, &outcome);
     match &outcome {
         BackupOutcome::Done { count, failed, .. } => {
@@ -728,6 +751,10 @@ pub(crate) fn fallback_copy_with_checkpoint(
 /// 每份备份都过一遍 quick_check：确认损坏的那份删掉（不占轮转名额），只是这一刻验不了的
 /// 那份改名留档、仍留在 `backup/`，而报告与日志说的是它现在到底在哪儿（见 `verify_backup_file`）。
 pub fn backup_database(max_backups: i64) -> BackupOutcome {
+    backup_database_inner(max_backups, None)
+}
+
+fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> BackupOutcome {
     let _guard = BACKUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // **先把内存里那一批增量逼出去再拷贝**：批是攒着每 ≤10 秒才落一次的，用户点下「立即备份」
     // 通常就发生在刚用过键盘之后，不 flush 的那一份拷贝天生少最近几秒。
@@ -983,11 +1010,11 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
                  建议先排查统计异常，必要时用更早的备份恢复。"
             );
             write_suspect_note(&timestamp, &detail);
-            rotate_backups(policy, true);
+            rotate_backups(policy, true, protect_stamp);
         } else if failed.is_empty() && listing_gaps.is_empty() {
             // 本轮全部通过校验、目录也读得全 —— 上一轮那条异常说明到此为止（见 `clear_suspect_notes`）
             clear_suspect_notes();
-            rotate_backups(policy, false);
+            rotate_backups(policy, false, protect_stamp);
         } else {
             // 本轮有库没备份出去 ⇒ **不**清上一轮的异常说明：它记录的很可能就是同一只
             // 握着句柄的手（杀软实时扫描 / 同步盘），在这一轮把它删掉等于销毁线索，
@@ -999,7 +1026,7 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
                 failed.len(),
                 listing_gaps.len()
             );
-            rotate_backups(policy, false);
+            rotate_backups(policy, false, protect_stamp);
         }
         let count = backed_up.len();
         if failed.is_empty() && listing_gaps.is_empty() {
@@ -1070,16 +1097,38 @@ pub(crate) fn snapshot_files(prefix: &str) -> Result<Vec<std::path::PathBuf>, St
                 .unwrap_or(false)
         })
         .collect();
-    // sort_by_cached_key：key 里带 stat 系统调用，sort_by_key 会按比较次数重复 stat
+    // sort_by_cached_key：key 里带 stat 系统调用，sort_by_key 会按比较次数重复 stat。
+    // 与 .db 同一条尺子（`backup_order_key`）：文件名里的定宽时间戳优先。同步盘、复制、
+    // 恢复会改写 mtime，拿 mtime 当主键会让旧快照被当成最新那份：轮转误删真正最新的、
+    // `prev_snapshot` 拿旧内容比出 `Same` 而跳过本次改动。
     files.sort_by_cached_key(|p| {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         (
+            json_snapshot_stamp(prefix, &name),
             file_mtime(p.as_path()),
-            p.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
+            name,
         )
     });
     Ok(files)
+}
+
+/// JSON 快照文件名里的时间戳（`focusflow_aliases_20261201_120000000.json` →
+/// `20261201_120000000`）。认不出（被手改过名）返回 None，退回 mtime 兜底。
+///
+/// 与 `backup_stamp` 同一口径：从尾部取定宽的日期与时间两段，字典序即时间序。
+fn json_snapshot_stamp(prefix: &str, name: &str) -> Option<String> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".json")?;
+    let (date, time) = rest.split_once('_')?;
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    // 历史文件带毫秒（9 位），早期测试/旧版可能只有秒（6 位）；两者字典序仍与时间一致。
+    if digits(date, 8) && (digits(time, 6) || digits(time, 9)) {
+        Some(format!("{date}_{time}"))
+    } else {
+        None
+    }
 }
 
 /// 上一份别名快照与当前内容的比对结论。

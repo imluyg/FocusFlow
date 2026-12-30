@@ -314,6 +314,69 @@ fn delete_key_today_skips_snapshot_when_nothing_to_delete() {
     );
 }
 
+/// 写线程里还攒着今日按键增量：删除前快照必须先把它们逼进库。
+///
+/// 旧实现先 `BEGIN IMMEDIATE` 再拍快照：写线程被自己的写锁挡住，flush 等满 3 秒报
+/// Missed，快照缺待落库那批；删完提交后写线程才把那批落库，该键今天的记录又「复活」。
+#[test]
+fn delete_key_today_snapshots_pending_writer_batch_before_deleting() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("delkey_pending_writer");
+    queries::invalidate_years_cache();
+    let year = Local::now().year();
+    let now_ts = Local::now().timestamp();
+    let w = crate::db::writer::DbWriter::start(std::time::Duration::from_secs(3600))
+        .expect("测试里写线程必须起得来");
+    crate::db::writer::register_panic_recovery(std::sync::Arc::clone(&w));
+    w.record("A", now_ts);
+    w.flush(true);
+    // 这一批还只在内存里。
+    w.record("A", now_ts + 1);
+    assert!(w.has_pending(), "夹具前提：确实有一批未落库");
+
+    let removed = delete_key_today("A");
+    w.stop_and_wait();
+    assert_eq!(
+        removed, 2,
+        "已落库的一笔与待落库的一笔都该删掉（不能只删到快照前那半）"
+    );
+
+    let live = connection::open_ro(&paths::year_db_path(year)).expect("活库要打得开");
+    let left: i64 = live
+        .query_row(
+            "SELECT COALESCE(SUM(count),0) FROM key_counts WHERE key_name='A'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0, "删除之后再落库不能把该键复活");
+
+    // 快照里必须含待落库那批。
+    let year_tag = format!("focusflow_{year}_");
+    let snap = std::fs::read_dir(paths::backup_dir())
+        .expect("备份目录该在")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .map(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with(&year_tag) && n.ends_with(".db")
+                })
+                .unwrap_or(false)
+        })
+        .expect("这一轮应产出年度库快照");
+    let snap_conn = connection::open_ro(&snap).expect("快照要打得开");
+    let in_snap: i64 = snap_conn
+        .query_row(
+            "SELECT COALESCE(SUM(count),0) FROM key_counts WHERE key_name='A'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(in_snap, 2, "快照必须包含拍快照时还在内存里的那批按键");
+}
+
 /// 钉住一条不变量：`key_log` 的行数**读不出来**时，本轮既不迁移也不删表、返回 0。
 ///
 /// 修的是"两种状态并成一件"（`.unwrap_or(0)` 把"未知"折成"空表"，而紧接着那条

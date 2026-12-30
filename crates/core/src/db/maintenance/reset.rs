@@ -164,11 +164,32 @@ pub fn delete_key_today(key_name: &str) -> i64 {
     }
     let today_dk = queries::day_key_of_date(Local::now().date_naive());
     let path = paths::current_year_db_path();
-    let conn = match connection::open_rw(&path) {
-        Ok(c) => c,
-        // 本函数其余每一步都有 error 日志（删 key_counts / 改 daily / 改 hourly /
-        // 提交失败都说了），唯独这一句把"库根本动不了"折成"今天没这个键"。
-        // 返回值形状要等一个能表达失败的口径（账 36 同族），先至少让它出声。
+    // 快照必须在拿任何写锁之前拍（与 `cleanup_old_data` 同一条纪律）：
+    // `backup_database` 会先等写线程把内存里的增量 flush 进库；若此时已经
+    // BEGIN IMMEDIATE，写线程永远写不进来，flush 等满 3 秒报 Missed，快照就少这批；
+    // 随后删除提交、写线程再把那批落库，该键今天的记录又「复活」了。
+    if crate::db::writer::flush_for_backup() == crate::db::writer::BatchFlush::Missed {
+        tracing::warn!(
+            "delete_key_today：删除前没能把写线程内存里的增量落库（超时或落库失败），本次不删「{key_name}」，请稍后重试"
+        );
+        return 0;
+    }
+    // 锁外只读探测：没有这条记录就不必拍快照（快照只在该值回轮转名额时拍）。
+    let pre_removed: i64 = match connection::open_ro(&path) {
+        Ok(c) => match c.query_row(
+            "SELECT count FROM key_counts WHERE key_name=?1 AND date_key=?2",
+            rusqlite::params![key_name, today_dk],
+            |r| r.get(0),
+        ) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+            Err(e) => {
+                tracing::error!("delete_key_today 探测今日按键失败，本次什么都没删: {e}");
+                return 0;
+            }
+        },
+        // 本函数其余每一步都有 error 日志，唯独这一句原先把"库根本动不了"折成
+        // "今天没这个键"。返回值形状还表达不了失败，先至少让它出声。
         Err(e) => {
             tracing::error!(
                 "删除按键「{key_name}」今日记录时库打不开，本次什么都没删（返回值 0 不代表没这个键）: {e}"
@@ -176,30 +197,53 @@ pub fn delete_key_today(key_name: &str) -> i64 {
             return 0;
         }
     };
-    // 整个「探测有没有得删 → 快照 → 删 + 联动修正」放进一个写事务：
-    // 探测若放在事务外，写入线程随时可能把该按键今天的增量落进来，删掉它的同时
-    // 却没有任何快照兜着（探测时看到 0 行已经省掉了备份）。拿到写锁再探测，
-    // 探测结果就和随后的删除一致了。顺带让 key_counts / daily_counts /
-    // hourly_counts 的三方修正变成原子的 —— 中途失败不会留下 Σhourly ≠ daily。
+    if pre_removed <= 0 {
+        return 0;
+    }
+    if let Some(w) = snapshot_before_destructive("delete_key_today") {
+        // 返回值表达不了「快照不全」，至少进日志：用户要知道这次删除没有完整退路。
+        tracing::warn!("delete_key_today 的执行前快照不完整：{w}");
+    }
+    let conn = match connection::open_rw(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("删除按键「{key_name}」今日记录时写连接打不开，本次什么都没删: {e}");
+            return 0;
+        }
+    };
+    // 整个「探测有没有得删 → 删 + 联动修正」放进一个写事务：顺带让
+    // key_counts / daily_counts / hourly_counts 的三方修正变成原子的 ——
+    // 中途失败不会留下 Σhourly ≠ daily。
     if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
         return 0;
     }
 
-    let removed: i64 = conn
-        .query_row(
-            "SELECT count FROM key_counts WHERE key_name=?1 AND date_key=?2",
-            rusqlite::params![key_name, today_dk],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let removed: i64 = match conn.query_row(
+        "SELECT count FROM key_counts WHERE key_name=?1 AND date_key=?2",
+        rusqlite::params![key_name, today_dk],
+        |r| r.get(0),
+    ) {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+        Err(e) => {
+            tracing::error!("delete_key_today 拿锁后读 key_counts 失败，本次没删: {e}");
+            conn.execute_batch("ROLLBACK").ok();
+            return 0;
+        }
+    };
     if removed <= 0 {
         conn.execute_batch("ROLLBACK").ok();
         return 0;
     }
-    // 到这一步才真的会删东西，快照也只在这种时候才值回它的轮转名额。
-    // 本函数只回一个 i64（删掉的行数），没有地方挂警告；日志那层已经喊过。
-    // 它目前没有生产调用方，等真有界面入口时要一并把这句递上去。
-    let _ = snapshot_before_destructive("delete_key_today");
+    // 快照拍完后到拿锁之间数据又变了（写线程落进新的一批）：这次删的会比快照里的多，
+    // 不能删快照没包住的数据；整笔放弃，留待下一次重试。
+    if removed != pre_removed {
+        tracing::warn!(
+            "今日按键「{key_name}」的计数在快照前后有变化（{pre_removed} → {removed}），本次不删（快照可能没包住新值），稍后重试"
+        );
+        conn.execute_batch("ROLLBACK").ok();
+        return 0;
+    }
     // “没有这一行”与“读不出来”必须分开：前者可以按 0 处理（下面会跳过分摊），
     // 后者当成 0 会把当天的 hourly 全部按 0 重算 —— 一次坏页就抹掉分布。
     let daily_before: i64 = match conn.query_row(
