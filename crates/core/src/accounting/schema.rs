@@ -118,6 +118,12 @@ pub fn init_db() -> anyhow::Result<()> {
             type TEXT NOT NULL DEFAULT 'both',
             subs TEXT NOT NULL DEFAULT '[]'
         );
+        -- 记账自己的初始化标记。默认分类只在新库/旧库首次升级时预置一次，
+        -- 用户删光分类后重启不能凭“表为空”把 13 个默认分类又种回来。
+        CREATE TABLE IF NOT EXISTS accounting_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         -- 排序/按日期筛选走索引（幂等，旧库启动时自动补建）
         CREATE INDEX IF NOT EXISTS idx_expenses_purchase_date ON expenses(purchase_date);",
     )?;
@@ -187,15 +193,33 @@ pub fn init_db() -> anyhow::Result<()> {
         ),
     }
 
-    // 分类表为空时预置默认分类
+    // 默认分类只在**第一次初始化**时预置：旧写法只看“分类表为空”，于是用户
+    // 有意删光所有分类后，下一次启动又把 13 个默认分类种回来。标记写在
+    // `accounting_meta` 里；升级前已有的库没有标记，但表非空，补上标记即可。
+    let defaults_seeded = match conn.query_row(
+        "SELECT value FROM accounting_meta WHERE key='defaults_seeded'",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(v) => v == "1",
+        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Err(e) => return Err(e.into()),
+    };
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM categories", [], |r| r.get(0))
         .unwrap_or(0);
-    if count == 0 {
+    if count == 0 && !defaults_seeded {
         for (name, ctype, subs) in DEFAULT_CATEGORIES {
             insert_category_row(&conn, name, ctype, &subs.join(","), true)
                 .map_err(anyhow::Error::msg)?;
         }
+    }
+    if !defaults_seeded {
+        conn.execute(
+            "INSERT INTO accounting_meta (key, value) VALUES ('defaults_seeded', '1') \
+             ON CONFLICT(key) DO UPDATE SET value='1'",
+            [],
+        )?;
     }
     // 把历史行里没补零的 purchase_date 补齐成这一列的尺子（见函数注释）。
     //

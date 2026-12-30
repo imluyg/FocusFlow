@@ -275,6 +275,31 @@ fn a_legacy_db_with_an_empty_category_table_still_gets_defaults() {
     assert_eq!(missing, 0, "旧库预置的默认分类也要有创建时间");
 }
 
+/// 用户删光分类是明确的选择：重启/再次初始化不能凭“表为空”把默认分类种回来。
+/// 默认值只属于首次初始化（新库或旧库第一次迁移）。
+#[test]
+fn deleting_every_category_stays_empty_after_a_restart() {
+    let _g = guard();
+    let _dir = paths::test_app_dir("acc_delete_all_cats");
+    accounting::init_db().unwrap();
+    let cats = accounting::get_all_categories().0;
+    assert!(!cats.is_empty(), "新库首次初始化应预置默认分类");
+    for c in &cats {
+        let (ok, why) = accounting::delete_category(&c.name);
+        assert!(ok, "删除分类 [{}] 失败: {why}", c.name);
+    }
+    assert!(
+        accounting::get_all_categories().0.is_empty(),
+        "夹具前提：用户已主动删光所有分类"
+    );
+
+    accounting::init_db().unwrap();
+    assert!(
+        accounting::get_all_categories().0.is_empty(),
+        "再次初始化不能把用户删光的默认分类复活"
+    );
+}
+
 /// 重并不许盖掉两次之间用户自己加的子分类。
 ///
 /// 这条迁移的常规路径就是"再来一次"：旧 `subcategories` 表收不掉（别的连接握着它）
