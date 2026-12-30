@@ -662,11 +662,8 @@ pub fn add_category(name: &str, ctype: &str, subs: &[String]) -> i64 {
     // 不再用 `INSERT OR IGNORE` + 事后按名字回读猜 id：
     // `execute` 的返回值说的就是"这一条是不是我插进去的"，`last_insert_rowid()` 免掉
     // 第二次查询 —— 那次回读原先 `unwrap_or(-1)`，读不动时会把**已经建好的分类**报成失败。
-    match conn.execute(
-        "INSERT INTO categories (name, type, subs) VALUES (?1, ?2, ?3)",
-        rusqlite::params![name, ctype, subs_json],
-    ) {
-        Ok(_) => conn.last_insert_rowid(),
+    match schema::insert_category_row(&conn, name, &ctype, &subs_json, false) {
+        Ok(()) => conn.last_insert_rowid(),
         Err(e) => {
             tracing::error!("添加分类失败: {e}");
             -1

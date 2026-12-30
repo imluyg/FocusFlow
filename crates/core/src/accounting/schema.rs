@@ -56,6 +56,43 @@ pub(crate) const DEFAULT_CATEGORIES: &[(&str, &str, &[&str])] = &[
     ("其他", "both", &["其他"]),
 ];
 
+/// 往 `categories` 写一行，兼容 Python 旧库的 `created_at TEXT NOT NULL`。
+///
+/// 旧版结构里 `created_at` 没有默认值，迁移只补了 `subs` 而不改旧列；新库没有这一列。
+/// 旧写法两条 INSERT（新增分类与默认分类预置）都只写 name/type/subs，于是在旧库上
+/// 一条也写不进去：新增分类报 NOT NULL 失败，默认分类的 `INSERT OR IGNORE` 更会把
+/// 失败静默吞掉。这里先问列在不在，在就带上 `datetime('now')`，不在就照旧只写三列；
+/// 列清单读不出来时直接报错，不猜。
+pub(crate) fn insert_category_row(
+    conn: &Connection,
+    name: &str,
+    ctype: &str,
+    subs_json: &str,
+    or_ignore: bool,
+) -> Result<(), String> {
+    let has_created_at =
+        match crate::db::connection::column_presence(conn, "categories", "created_at") {
+            crate::db::connection::Presence::Yes => true,
+            crate::db::connection::Presence::No => false,
+            crate::db::connection::Presence::Unreadable(why) => return Err(why),
+        };
+    let verb = if or_ignore {
+        "INSERT OR IGNORE"
+    } else {
+        "INSERT"
+    };
+    let sql = if has_created_at {
+        format!(
+            "{verb} INTO categories (name, type, subs, created_at) VALUES (?1, ?2, ?3, datetime('now'))"
+        )
+    } else {
+        format!("{verb} INTO categories (name, type, subs) VALUES (?1, ?2, ?3)")
+    };
+    conn.execute(&sql, rusqlite::params![name, ctype, subs_json])
+        .map(|_| ())
+        .map_err(|e| format!("写入 categories 失败: {e}"))
+}
+
 /// 初始化表结构（幂等），分类表为空时预置默认分类。
 /// 兼容旧版（Python 版）结构：旧库 categories 表无 subs 列、子分类在
 /// 独立的 subcategories 表中，此处自动迁移合并。
@@ -156,10 +193,8 @@ pub fn init_db() -> anyhow::Result<()> {
         .unwrap_or(0);
     if count == 0 {
         for (name, ctype, subs) in DEFAULT_CATEGORIES {
-            conn.execute(
-                "INSERT OR IGNORE INTO categories (name, type, subs) VALUES (?1, ?2, ?3)",
-                rusqlite::params![name, ctype, subs.join(",")],
-            )?;
+            insert_category_row(&conn, name, ctype, &subs.join(","), true)
+                .map_err(anyhow::Error::msg)?;
         }
     }
     // 把历史行里没补零的 purchase_date 补齐成这一列的尺子（见函数注释）。

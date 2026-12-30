@@ -214,6 +214,65 @@ fn legacy_db_migration() {
         )
         .unwrap();
     assert_eq!(cnt, 0, "旧 subcategories 表应被移除");
+
+    // 旧库新增分类：旧结构里 created_at 是 NOT NULL 且没有默认值，迁移只补了 subs。
+    // 旧 INSERT 不写 created_at，于是新增分类必失败、返回 -1。
+    let new_id = accounting::add_category("宠物", "expense", &[]);
+    assert!(new_id > 0, "旧库迁移后新增分类应成功");
+    let cats = accounting::get_all_categories().0;
+    assert!(
+        cats.iter().any(|c| c.name == "宠物"),
+        "新增的分类应出现在分类表里"
+    );
+    let created_at: String = conn
+        .query_row(
+            "SELECT created_at FROM categories WHERE name='宠物'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!created_at.is_empty(), "旧库的 created_at 不能为空");
+}
+
+/// 旧库分类表为空时，预置默认分类的 `INSERT OR IGNORE` 不能把 NOT NULL 失败吞掉。
+#[test]
+fn a_legacy_db_with_an_empty_category_table_still_gets_defaults() {
+    let _g = guard();
+    let dir = paths::test_app_dir("acc_mig_empty_cats");
+    let db = dir.path().join("data").join("focusflow_accounting.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                type TEXT NOT NULL DEFAULT 'both',
+                sort_order INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+
+    accounting::init_db().unwrap();
+    let cats = accounting::get_all_categories().0;
+    assert!(
+        !cats.is_empty(),
+        "旧库空分类表应能预置默认分类，而不是被 INSERT OR IGNORE 静默吞掉"
+    );
+    assert!(
+        cats.iter().any(|c| c.name == "食品饮料"),
+        "默认分类应在初始化后出现"
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let missing: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM categories WHERE created_at IS NULL OR created_at = ''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(missing, 0, "旧库预置的默认分类也要有创建时间");
 }
 
 /// 重并不许盖掉两次之间用户自己加的子分类。
