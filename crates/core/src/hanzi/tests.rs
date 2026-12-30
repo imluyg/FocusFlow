@@ -499,6 +499,63 @@ fn key_pressed_during_a_slow_uia_read_is_left_for_the_next_poll() {
     );
 }
 
+/// 输入法提交时可能先撤掉 preedit、下一拍才吐出汉字。清空 preedit 那一拍没有插入字，
+/// 不能把已经按下的提交键（空格等）记进基线，否则下一拍的汉字会因没有新键而漏计。
+#[test]
+fn preedit_clearing_does_not_consume_the_commit_key() {
+    let mut t = ParagraphTracker::new();
+    assert_eq!(
+        t.observe(Some("ni"), Some(true), &sig(1_000, 1, Some(980))),
+        None
+    );
+    assert_eq!(
+        t.observe_at(Some(""), Some(true), &sig(1_100, 2, Some(1_080)), 2),
+        None,
+        "撤掉 preedit 这一拍本身没有汉字可计"
+    );
+    assert_eq!(
+        t.observe_at(Some("你"), Some(true), &sig(1_200, 2, Some(1_080)), 2),
+        Some(1),
+        "提交键不能被 preedit 清空那一拍提前消费掉"
+    );
+
+    // 控件里已有文字、preedit 跟在后面时也一样：只撤掉后缀 preedit，下一拍追加汉字。
+    let mut t = ParagraphTracker::new();
+    assert_eq!(
+        t.observe(Some("今天ni"), Some(true), &sig(1_000, 3, Some(980))),
+        None
+    );
+    assert_eq!(
+        t.observe_at(Some("今天"), Some(true), &sig(1_100, 4, Some(1_080)), 4),
+        None
+    );
+    assert_eq!(
+        t.observe_at(Some("今天你"), Some(true), &sig(1_200, 4, Some(1_080)), 4),
+        Some(1),
+        "只有 preedit 被清掉，已有文字不算变化"
+    );
+}
+
+/// 删除汉字不是 preedit 清空：退格键要照旧消费掉，否则随后同代号的语音插入会
+/// 拿这个旧键当键盘输入的凭据。
+#[test]
+fn han_deletion_still_consumes_the_key_so_voice_is_not_counted() {
+    let mut t = ParagraphTracker::new();
+    assert_eq!(
+        t.observe(Some("你好"), Some(true), &sig(1_000, 5, Some(950))),
+        None
+    );
+    assert_eq!(
+        t.observe(Some("你"), Some(true), &sig(1_300, 6, Some(1_280))),
+        None
+    );
+    assert_eq!(
+        t.observe(Some("你吗"), Some(true), &sig(1_400, 6, Some(1_280))),
+        None,
+        "删除汉字后没有新按键，语音插入不能被算成键盘输入"
+    );
+}
+
 #[test]
 fn tracker_ignores_voice_insert_after_commit_and_counts_after_new_typing() {
     let mut t = ParagraphTracker::new();

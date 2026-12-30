@@ -173,6 +173,9 @@ fn fallback_plausible_same_paragraph(old: &str, diff: &TextDiff<'_>) -> bool {
 ///     文本快照采样时的键入代号；
 ///   * 文本没变的轮次绝不推进基线 —— 否则「先按键、UIA 下一拍才吐出文字」的那次
 ///     上屏会因 `typing_gen == baseline_gen` 被误判成非键盘输入。
+///   * 例外：一段短的、非汉字的 preedit 被清空（例如 `ni` → `""`）时也不推进。
+///     输入法提交时常先撤掉 preedit、下一拍才把汉字写进控件；这一拍没有插入任何字，
+///     若把已经按下的提交键记进基线，下一拍到达的汉字就会因没有新键而被漏计。
 #[derive(Debug, Default, Clone)]
 pub struct ParagraphTracker {
     prev_text: Option<String>,
@@ -249,8 +252,20 @@ impl ParagraphTracker {
             same_paragraph,
             &signals.with_baseline(self.baseline_gen),
         );
+        // 清 preedit 不算一次「这批键已经兑现成文字」的文本变化：提交键产生的汉字
+        // 可能晚一拍才到。只对这一种形态留下未消费的键；删除汉字等其它变化照旧推进
+        // 基线，否则之后到来的语音/粘贴插入会拿旧键当自己的凭据。
+        let preedit_cleared = counted.is_none() && {
+            let diff = diff_text(old_text, new_text);
+            diff.inserted.is_empty()
+                && !diff.removed.is_empty()
+                && count_han(diff.removed) == 0
+                && diff.removed_chars <= MAX_PREEDIT_CHARS
+        };
         self.prev_text = Some(new_text.to_owned());
-        self.baseline_gen = sampled_gen;
+        if !preedit_cleared {
+            self.baseline_gen = sampled_gen;
+        }
         counted
     }
 }
