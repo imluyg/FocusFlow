@@ -449,13 +449,8 @@ impl App {
             self.clip_page.filter.chars().count(),
             edit.0 as isize
         ));
-        self.clip_page.status = Some(if changed && had_checked > 0 {
-            "筛选已变，已取消勾选".to_string()
-        } else if self.clip_page.filter.is_empty() {
-            "筛选已清除".to_string()
-        } else {
-            format!("筛选：{}", self.clip_page.filter)
-        });
+        // 读库失败时 reload 已把原因写进 status；这句筛选回执不能把它盖掉。
+        self.clip_page.apply_search_feedback(changed, had_checked);
         self.refresh_clip_page(hwnd);
     }
 

@@ -438,6 +438,24 @@ impl ClipPage {
         }
     }
 
+    /// 筛选词提交/清除后写给状态条的回执。
+    ///
+    /// 读库失败时 `reload` 已经把原因写进 `status`（历史或收藏任一份读不出来）。
+    /// 这里不许再用「筛选：xxx」/「筛选已清除」把它盖掉：用户需要看到真正的原因，
+    /// 空列表的空态文案只能说「没读出来」，说不出是库被锁还是文件坏了。
+    pub fn apply_search_feedback(&mut self, changed: bool, had_checked: usize) {
+        if self.history_load_failed || self.snippets_load_failed {
+            return;
+        }
+        self.status = Some(if changed && had_checked > 0 {
+            "筛选已变，已取消勾选".to_string()
+        } else if self.filter.is_empty() {
+            "筛选已清除".to_string()
+        } else {
+            format!("筛选：{}", self.filter)
+        });
+    }
+
     /// 列表为空时那句文案：读失败、筛选无命中与"真的还没有"三件事不许混。
     pub fn empty_state_text(mode: Mode, has_filter: bool, load_failed: bool) -> &'static str {
         if load_failed {
@@ -1091,6 +1109,44 @@ mod tests {
     fn preview_flattens_whitespace() {
         assert_eq!(preview_text(" a\n\n b\tc "), "a b c");
         assert_eq!(preview_text("   "), "");
+    }
+
+    /// 提交/清除筛选的回执不能盖掉读库失败的原因（历史或收藏任一份读不出来都一样）。
+    #[test]
+    fn search_feedback_never_overwrites_a_load_failure() {
+        let mut p = ClipPage::new();
+        p.filter = "foo".to_string();
+        p.history_load_failed = true;
+        p.status = Some(format!("{HISTORY_LOAD_ERROR}：database is locked"));
+        p.apply_search_feedback(true, 2);
+        assert_eq!(
+            p.status.as_deref(),
+            Some("读剪贴板库失败：database is locked"),
+            "列表读失败后提交筛选，状态条仍要说清失败原因"
+        );
+
+        let mut p = ClipPage::new();
+        p.filter = String::new();
+        p.snippets_load_failed = true;
+        p.status = Some(format!("{SNIPPETS_LOAD_ERROR}：disk I/O error"));
+        p.apply_search_feedback(false, 0);
+        assert!(
+            p.status
+                .as_deref()
+                .is_some_and(|s| s.starts_with(SNIPPETS_LOAD_ERROR)),
+            "收藏读失败时清除筛选也不能把错误换成「筛选已清除」: {:?}",
+            p.status
+        );
+
+        // 读库正常时，回执照旧；三种分支都得有。
+        let mut p = ClipPage::new();
+        p.apply_search_feedback(false, 0);
+        assert_eq!(p.status.as_deref(), Some("筛选已清除"));
+        p.filter = "abc".to_string();
+        p.apply_search_feedback(true, 2);
+        assert_eq!(p.status.as_deref(), Some("筛选已变，已取消勾选"));
+        p.apply_search_feedback(false, 0);
+        assert_eq!(p.status.as_deref(), Some("筛选：abc"));
     }
 
     #[test]
