@@ -1030,6 +1030,33 @@ fn files_verdict_dedups_and_enforces_limits() {
         files_verdict(&["a".into(), "b".into()], 1),
         FilesVerdict::TooMany
     );
+
+    // 超长路径不能静默丢掉：混在正常路径里要整条拒绝，全部超限也不能折成 Empty。
+    let prefix = "C:\\";
+    let at_limit = format!("{prefix}{}", "a".repeat(MAX_FILE_PATH_CHARS - prefix.len()));
+    assert_eq!(at_limit.chars().count(), MAX_FILE_PATH_CHARS);
+    assert!(
+        matches!(
+            files_verdict(&[at_limit], MAX_FILES_PER_ITEM),
+            FilesVerdict::Ok(v) if v.len() == 1
+        ),
+        "恰好到上限的路径仍应正常收录"
+    );
+    let too_long = format!(
+        "{prefix}{}",
+        "a".repeat(MAX_FILE_PATH_CHARS + 1 - prefix.len())
+    );
+    assert_eq!(too_long.chars().count(), MAX_FILE_PATH_CHARS + 1);
+    assert_eq!(
+        files_verdict(&[too_long.clone(), "D:\\b.txt".into()], MAX_FILES_PER_ITEM),
+        FilesVerdict::TooLong,
+        "混着超长路径时不能把它悄悄删掉、只留下其它文件"
+    );
+    assert_eq!(
+        files_verdict(&[too_long], MAX_FILES_PER_ITEM),
+        FilesVerdict::TooLong,
+        "全部超限时不能变成 Empty 被静默跳过"
+    );
 }
 
 #[test]
@@ -1189,6 +1216,13 @@ fn files_row_shows_label_and_copy_round_trips_paths() {
     assert!(split.alive.is_empty());
     assert_eq!(split.absent.len(), 2, "确认没有的只有这两条");
     assert!(split.unreadable.is_empty(), "C:\\ 下不存在 ≠ 问不出来");
+
+    let too_long = format!("C:\\{}", "a".repeat(MAX_FILE_PATH_CHARS));
+    assert_eq!(
+        ingest_files(&[too_long], "explorer.exe", now_ms()).unwrap(),
+        IngestOutcome::Skipped(SkipReason::TooLarge),
+        "直接入库时超长路径也不许退成 Empty 静默跳过"
+    );
 }
 
 /// 三态判据：`Ok` 是在、`NotFound` 是确认没有、其余错误是「问不出来」。

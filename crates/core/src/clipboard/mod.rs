@@ -58,6 +58,7 @@ pub const THUMB_MAX_SIDE: u32 = 160;
 /// 一条记录最多带多少个文件路径。再多就只是"路径列表"，收进历史也没有粘贴价值。
 pub const MAX_FILES_PER_ITEM: usize = 20;
 /// 单条路径的字符上限。Windows 长路径上限 32767，这里按"够用且不让一条记录吃掉整库"取。
+/// 超限的路径不能被静默过滤掉：整条复制跳过，并在界面上说明原因。
 pub const MAX_FILE_PATH_CHARS: usize = 1024;
 
 /// 默认排除的进程（密码管理器）。格式标记（`CanIncludeInClipboardHistory=0` 那三项）
@@ -583,14 +584,19 @@ pub enum FilesVerdict {
     Ok(Vec<String>),
     Empty,
     TooMany,
+    /// 至少有一条非空路径超过 [`MAX_FILE_PATH_CHARS`]：不能静默丢弃后照常收录其余文件。
+    TooLong,
 }
 
 pub fn files_verdict(paths: &[String], max_files: usize) -> FilesVerdict {
     let mut out: Vec<String> = Vec::new();
     for p in paths {
         let p = p.trim();
-        if p.is_empty() || p.chars().count() > MAX_FILE_PATH_CHARS {
+        if p.is_empty() {
             continue;
+        }
+        if p.chars().count() > MAX_FILE_PATH_CHARS {
+            return FilesVerdict::TooLong;
         }
         if !out.iter().any(|q| q.eq_ignore_ascii_case(p)) {
             out.push(p.to_string());
@@ -631,8 +637,12 @@ pub fn ingest_files(
     source_app: &str,
     copied_at_ms: i64,
 ) -> Result<IngestOutcome, String> {
-    let FilesVerdict::Ok(paths) = files_verdict(paths, MAX_FILES_PER_ITEM) else {
-        return Ok(IngestOutcome::Skipped(SkipReason::Empty));
+    let paths = match files_verdict(paths, MAX_FILES_PER_ITEM) {
+        FilesVerdict::Ok(paths) => paths,
+        FilesVerdict::TooLong => return Ok(IngestOutcome::Skipped(SkipReason::TooLarge)),
+        FilesVerdict::Empty | FilesVerdict::TooMany => {
+            return Ok(IngestOutcome::Skipped(SkipReason::Empty));
+        }
     };
     let json = serde_json::to_string(&paths).map_err(|e| format!("文件路径序列化失败：{e}"))?;
     let content = files_label(&paths);

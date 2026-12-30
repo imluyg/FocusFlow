@@ -641,6 +641,17 @@ fn capture_opened(cfg: &CaptureConfig) {
             let paths = match super::files_verdict(&paths, super::MAX_FILES_PER_ITEM) {
                 super::FilesVerdict::Ok(paths) => paths,
                 super::FilesVerdict::Empty => return,
+                super::FilesVerdict::TooLong => {
+                    tracing::info!(
+                        "剪贴板里有超过 {} 个字符的文件路径，整条跳过",
+                        super::MAX_FILE_PATH_CHARS
+                    );
+                    super::note_capture_issue(format!(
+                        "复制了超过 {} 个字符的文件路径，整条跳过",
+                        super::MAX_FILE_PATH_CHARS
+                    ));
+                    return;
+                }
                 super::FilesVerdict::TooMany => {
                     tracing::info!(
                         "剪贴板里有超过 {} 个文件，整条跳过",
