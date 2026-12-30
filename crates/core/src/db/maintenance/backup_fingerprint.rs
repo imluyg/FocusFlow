@@ -1,8 +1,8 @@
 //! 备份体量/来源指纹与“哪一份是最新”（从 `db/maintenance/backup.rs` 抽出，逻辑未改）。
 //!
 //! 指纹只用于“异常体检”：与上一份备份比总量与天数，骤降可能是丢数据、暴增可能是重复计数；
-//! 来源指纹让“这一年自上次备份后没变过”能被判出来。排序尺子（mtime 打平看文件名）
-//! 与轮转共用同一把。
+//! 来源指纹让“这一年自上次备份后没变过”能被判出来。排序尺子（文件名时间戳优先、
+//! mtime 兜底）与轮转共用同一把。
 use super::*;
 
 /// 备份体量指纹（只对含统计表的年度库有意义）。
@@ -113,15 +113,17 @@ pub(crate) fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
 }
 
-/// 备份「谁新谁旧」的键：mtime，**打平时按文件名**。
+/// 备份「谁新谁旧」的键：**文件名里的定宽时间戳优先**，mtime 只在文件名解不出时兜底。
 ///
-/// mtime 单独用不够：一次备份要给多个库写文件、同一秒内还能跑两轮备份，而 FAT/同步盘
-/// 的粒度是 2 秒 —— 打平之后顺序就由目录读取顺序决定，`select_retained` 的契约
-/// （「files 必须已按新→旧排序」）当场失效，于是**最新那份恢复点被删掉、旧的留下**，
-/// 且日志只说「删除 N 份旧备份」。`alias_backups` 早就为同一件事加了文件名次键
-/// （那里的注释写的正是这条后果），`.db` 的这两处排序是漏下的另一半。
-pub(crate) fn backup_order_key(path: &Path) -> (Option<std::time::SystemTime>, String) {
+/// 不能拿 mtime 当主键：同步盘、复制、恢复都会改写它，时钟校正也会让后写的备份 mtime
+/// 更早。mtime 一乱，旧备份会被当成最新那份占满 recent 名额，真正最新的恢复点反而被
+/// 轮转删掉；`newest_backup_of_group` 也会拿旧文件做体检基线。文件名里的时间戳是生成
+/// 那一刻写下的，不受这些影响。同一时间戳再按 mtime、文件名排，保证全序。
+pub(crate) fn backup_order_key(
+    path: &Path,
+) -> (Option<String>, Option<std::time::SystemTime>, String) {
     (
+        backup_stamp(path),
         file_mtime(path),
         path.file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -293,7 +295,7 @@ pub(crate) fn newest_backup_of_group(group: &str) -> Result<Option<std::path::Pa
                 .unwrap_or(false)
         })
         .collect();
-    // 与轮转共用一把尺子：mtime 打平时靠文件名认最新
+    // 与轮转共用一把尺子：文件名时间戳优先、mtime 兜底
     sort_backups_newest_first(&mut files);
     Ok(files.first().cloned())
 }

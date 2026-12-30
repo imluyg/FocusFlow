@@ -656,6 +656,73 @@ impl BackupOutcome {
     }
 }
 
+/// 兜底整文件复制是否覆盖了源库的全部已提交数据：checkpoint 成功，或源库根本没有非空 WAL。
+///
+/// `wal_checkpoint(TRUNCATE)` 被别的读快照挡住时返回 false；此刻只复制主库会漏掉 WAL 里
+/// 已提交的尾部。缺了尾部的备份哪怕 quick_check 通过也不是完整快照，不能报成功。
+pub(crate) fn fallback_copy_covers_source(checkpointed: bool, wal: &Path) -> bool {
+    if checkpointed {
+        return true;
+    }
+    match std::fs::metadata(wal) {
+        Ok(m) => m.len() == 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// 在线备份失败后的兜底：先 checkpoint，再整文件复制主库并校验。
+/// 返回 `(是否完整成功, 验证不了而留下的路径)`。
+fn fallback_copy_backup(
+    src: &Path,
+    dst: &Path,
+    src_fp: Option<(i64, i128)>,
+) -> (bool, Option<std::path::PathBuf>) {
+    let mut checkpointed = false;
+    if let Ok(conn) = connection::open_rw(src) {
+        checkpointed = wal_checkpoint_truncate(&conn);
+        drop(conn);
+    }
+    fallback_copy_with_checkpoint(src, dst, src_fp, checkpointed)
+}
+
+/// [`fallback_copy_backup`] 的判定核：把 checkpoint 结局作为入参，免去测试里
+/// 必须真的制造首路在线备份失败的麻烦。
+pub(crate) fn fallback_copy_with_checkpoint(
+    src: &Path,
+    dst: &Path,
+    src_fp: Option<(i64, i128)>,
+    checkpointed: bool,
+) -> (bool, Option<std::path::PathBuf>) {
+    let mut ok = false;
+    let mut kept = None;
+    let [wal, _shm] = sidecar_paths(src);
+    if !fallback_copy_covers_source(checkpointed, &wal) {
+        tracing::error!(
+            "兜底备份放弃：WAL 未能并回主库（{} 仍非空），只复制主文件会缺 WAL 里已提交的数据",
+            wal.display()
+        );
+        return (false, None);
+    }
+    if std::fs::copy(src, dst).is_ok() {
+        // 只有 checkpoint 成功时 -wal 才算全部并回主文件，整文件复制才是完整快照。
+        // 没盖源库指纹就保守地落到「下次重备份」，不会漏。
+        if checkpointed {
+            write_source_fingerprint(dst, src_fp);
+        }
+        finalize_backup(dst);
+        match verify_backup_file(dst) {
+            BackupCheck::Passed => ok = true,
+            BackupCheck::Removed => ok = false,
+            BackupCheck::StillThere(p) => {
+                ok = false;
+                kept = Some(p);
+            }
+        }
+    }
+    (ok, kept)
+}
+
 /// 备份所有年度数据库与附属数据库到 backup/ 目录，返回首个备份路径。
 ///
 /// 每份备份都过一遍 quick_check：确认损坏的那份删掉（不占轮转名额），只是这一刻验不了的
@@ -780,30 +847,9 @@ pub fn backup_database(max_backups: i64) -> BackupOutcome {
             }
             // 兜底：checkpoint 后直接复制主文件（复制的是变化中的文件，可能撕裂，
             // 必须校验，避免坏备份顶掉轮转中的好备份）
-            let mut checkpointed = false;
-            if let Ok(conn) = connection::open_rw(&src) {
-                checkpointed = wal_checkpoint_truncate(&conn);
-                drop(conn);
-            }
-            if std::fs::copy(&src, &dst).is_ok() {
-                // 只有 checkpoint 成功时 -wal 才算全部并回主文件，整文件复制才是
-                // 完整快照。BUSY 时复制到的是旧的主文件，此时不能盖源库指纹：
-                // 那等于宣称"这份备份已等于源库"，而主文件的 size/mtime 要等下次
-                // checkpoint 才变化，期间的增量会被 year_db_needs_backup 一路跳过。
-                // 不盖指纹正好落回它自己的约定 —— 指纹缺失就保守重备份。
-                if checkpointed {
-                    write_source_fingerprint(&dst, src_fp);
-                }
-                finalize_backup(&dst);
-                match verify_backup_file(&dst) {
-                    BackupCheck::Passed => ok = true,
-                    BackupCheck::Removed => ok = false,
-                    BackupCheck::StillThere(p) => {
-                        ok = false;
-                        kept = Some(p);
-                    }
-                }
-            }
+            let (fallback_ok, fallback_kept) = fallback_copy_backup(&src, &dst, src_fp);
+            ok = fallback_ok;
+            kept = fallback_kept;
         }
         if ok {
             // 异常体检：与上一份备份比总量/天数（只对当前年份库有意义）

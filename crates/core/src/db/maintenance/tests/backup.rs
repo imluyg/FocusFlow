@@ -1019,6 +1019,70 @@ fn backup_order_ties_break_to_the_filename_stamp() {
     );
 }
 
+/// 同步盘/复制/时钟校正会把旧备份的 mtime 改得比新备份晚。排序以文件名时间戳为准，
+/// 否则 recent 名额被旧的占满，真正最新的恢复点会被轮转删掉、体检也拿旧文件当基线。
+#[test]
+fn backup_order_uses_the_filename_stamp_not_a_rewritten_mtime() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("rotate_mtime_rewritten");
+    std::fs::create_dir_all(paths::backup_dir()).unwrap();
+
+    let names: Vec<String> = (1..=6)
+        .map(|i| format!("focusflow_2026_2026090{i}_100000.db"))
+        .collect();
+    let newest = &names[5];
+    // 最新那份的 mtime 故意最早；前五份旧的 mtime 都更晚。
+    for (i, name) in names.iter().enumerate() {
+        let p = paths::backup_dir().join(name);
+        std::fs::write(&p, b"x").unwrap();
+        let t = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(if i == 5 { 1_600_000_000 } else { 1_700_000_000 });
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+    assert!(
+        file_mtime(&paths::backup_dir().join(newest))
+            < file_mtime(&paths::backup_dir().join(&names[0])),
+        "夹具前提：最新文件名那份的 mtime 反而更早"
+    );
+
+    let mut files: Vec<_> = names.iter().map(|n| paths::backup_dir().join(n)).collect();
+    sort_backups_newest_first(&mut files);
+    assert_eq!(
+        files[0].file_name().unwrap().to_string_lossy(),
+        newest.as_str(),
+        "排序必须看文件名时间戳，不能看被改写的 mtime"
+    );
+    let picked = newest_backup_of_group("2026")
+        .expect("备份目录读得动")
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+    assert_eq!(picked.as_deref(), Some(newest.as_str()));
+
+    rotate_backups(
+        RetentionPolicy {
+            recent: 1,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+        },
+        false,
+    );
+    let left: Vec<String> = std::fs::read_dir(paths::backup_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        left,
+        vec![newest.clone()],
+        "轮转不能因为旧备份被同步盘改了 mtime 就删掉最新的恢复点"
+    );
+}
+
 /// 备份文件名里的日期必须与 [`backup_stamp`] 同源（从**尾部**取两段）。
 /// 回归：旧写法从头部数第 3 段，`focusflow_edge_history_*` 在那里拿到的是 "history"，
 /// 解不开就静默改用 mtime —— 同一个函数里年份库按文件名归桶、多词组名按 mtime 归桶。
@@ -2554,6 +2618,64 @@ fn a_blocked_wal_checkpoint_is_not_reported_as_success() {
         "读者走了之后必须能真正把 WAL 并回主库"
     );
     drop(writer);
+}
+
+/// checkpoint 没并回 WAL 时，兜底整文件复制只能判失败：WAL 里已提交的行不在主文件里，
+/// 只复制主库再 quick_check 通过也不能当完整备份（否则破坏性操作会拿它当退路）。
+#[test]
+fn a_fallback_copy_with_a_non_empty_wal_tail_is_not_complete() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let tmp = crate::paths::test_app_dir("wal_fallback_tail");
+    let db = tmp.path().join("y.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\
+         CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    let [wal, _shm] = sidecar_paths(&db);
+    assert!(
+        std::fs::metadata(&wal)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false),
+        "夹具前提：已提交的那一行还只在 WAL 里"
+    );
+    assert!(
+        !fallback_copy_covers_source(false, &wal),
+        "WAL 非空且没并回主库，兜底复制不完整"
+    );
+
+    // 模拟「在线备份失败 + checkpoint 被挡」：不完整副本必须整体判失败、不留在备份目录里。
+    let dst = tmp.path().join("fallback.db");
+    let (ok, kept) = fallback_copy_with_checkpoint(&db, &dst, None, false);
+    assert!(!ok, "WAL 非空却只复制主文件，不能报完整成功");
+    assert!(kept.is_none());
+    assert!(!dst.exists(), "不完整的兜底副本不能留在目录里");
+
+    // 反向腿：checkpoint 成功（WAL 已并回主库）后整文件复制是完整快照，行读得回来。
+    assert!(wal_checkpoint_truncate(&conn), "没有读者挡着时必须能并回");
+    let (ok, kept) = fallback_copy_with_checkpoint(&db, &dst, None, true);
+    assert!(ok && kept.is_none(), "checkpoint 成功后兜底复制应完整成功");
+    let copied = Connection::open(&dst).unwrap();
+    let n: i64 = copied
+        .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1, "备份里必须有 WAL 里那一行");
+    drop(copied);
+    drop(conn);
+
+    // 没有 WAL 尾巴（缺失/0 字节）时，即使 checkpoint 标志是 false 也不算缺数据。
+    let missing = tmp.path().join("missing-wal");
+    assert!(fallback_copy_covers_source(false, &missing));
+    let empty = tmp.path().join("empty-wal");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(fallback_copy_covers_source(false, &empty));
+    std::fs::write(&empty, b"tail").unwrap();
+    assert!(!fallback_copy_covers_source(false, &empty));
+    assert!(
+        fallback_copy_covers_source(true, &empty),
+        "checkpoint 成功就不再依赖 WAL 文件是否清空"
+    );
 }
 
 /// 两个探测必须分得清「读不出来」与「没有行」。
