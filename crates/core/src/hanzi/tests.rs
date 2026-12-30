@@ -1692,6 +1692,54 @@ fn store_metadata_failures_are_not_read_as_missing_or_zero() {
     drop(lock);
 }
 
+/// 库路径被一个目录（或其它非普通文件）占着，不是「库还没生成」：
+/// 读接口必须报错而不是回「暂无统计」，清理/探测不得回 0 行/false 让 `--reset`、
+/// 清理与面板把「读不动」说成「没有数据」，更不能删除/覆盖占着这个名字的目录。
+#[test]
+fn store_path_occupied_by_a_directory_is_not_read_as_missing_or_zero() {
+    use super::store::{
+        clear_all, clear_before, db_path, has_rows_before, query_period, query_totals, record_count,
+    };
+
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("hanzi_store_dir_occupied");
+    let path = db_path();
+    std::fs::create_dir_all(&path).expect("把库路径占成一个目录");
+
+    for (what, result) in [
+        (
+            "query_totals",
+            query_totals(&path, None, "2026-12-19").map(|_| ()),
+        ),
+        (
+            "query_period",
+            query_period(&path, None, "2026-12-19", 10).map(|_| ()),
+        ),
+        (
+            "has_rows_before",
+            has_rows_before(&path, "2026-12-01").map(|_| ()),
+        ),
+        (
+            "clear_before",
+            clear_before(&path, "2026-12-01").map(|_| ()),
+        ),
+        ("clear_all", clear_all(&path).map(|_| ())),
+    ] {
+        let err = result.expect_err(&format!(
+            "{what} 把「占着库路径的不是数据库文件」当成了「还没有统计」"
+        ));
+        assert!(
+            err.to_string().contains("不是一个普通文件"),
+            "{what} 的错误要说清卡在路径形状这一步: {err}"
+        );
+    }
+
+    // 写入同样不能成功；关键是占名的目录原样保留。
+    assert!(record_count(&path, "2026-12-19", 9, "chrome.exe", 1).is_err());
+    assert!(path.is_dir(), "探测/清理不得删掉或替换占着库名的目录");
+    crate::db::connection::clear_aux_cache();
+}
+
 #[test]
 fn capture_health_keeps_zero_honest_and_names_each_skip_reason() {
     use crate::hanzi::{CaptureHealth, CaptureSkip, CaptureStatus};

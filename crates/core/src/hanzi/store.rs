@@ -298,9 +298,16 @@ fn table_missing_confirmed(conn: &Connection) -> anyhow::Result<bool> {
 /// 汉字统计库是不是**确认不存在**。`Path::is_file()` 把权限/IO/路径错误全折成
 /// `false`，调用方于是把「库这次读不动」当成「没建过/0 行」，清理还会报成功。
 /// 只有 `NotFound` 算不存在；其它错误交回调用方点名。
+/// 名字被非普通文件（目录等）占住时也不算「库还没生成」——`Ok(meta)` 只看
+/// `is_file()` 会把目录当成不存在，读接口接着回「暂无统计」、清理回 0 行，
+/// 而占着这个名字的目录本身又不该被替换或删掉，所以必须报错。
 fn missing_confirmed(path: &Path) -> anyhow::Result<bool> {
     match std::fs::metadata(path) {
-        Ok(meta) => Ok(!meta.is_file()),
+        Ok(meta) if meta.is_file() => Ok(false),
+        Ok(_) => Err(anyhow::anyhow!(
+            "{} 不是一个普通文件（占着这个名字的不是汉字统计数据库）",
+            path.display()
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(e) => Err(anyhow::anyhow!(
             "{} 的文件状态读不出来（{e}）",
