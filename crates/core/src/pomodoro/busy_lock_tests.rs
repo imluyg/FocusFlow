@@ -186,6 +186,52 @@ fn a_backward_clock_jump_reanchors_instead_of_freezing_the_timer() {
     );
 }
 
+/// 回拨后的第一拍会把锚点重设到当下，但状态里的 `running_since` 还留在未来；
+/// 后续 `tick_step` 不能每拍都取未来的 running_since 作 base，否则返回 0 秒要等墙钟
+/// 追回旧起点才恢复 —— 倒计时等于冻结。
+#[test]
+fn backward_clock_jump_does_not_leave_running_since_freezing_future_ticks() {
+    use chrono::{Duration as ChronoDuration, TimeZone};
+    let started = Local
+        .with_ymd_and_hms(2026, 9, 23, 10, 0, 0)
+        .single()
+        .expect("合法本地时刻");
+    let rolled = started - ChronoDuration::minutes(30);
+
+    // 回拨瞬间的那一拍：不计时，锚点跟到回拨后的当下（与已有用例一致）。
+    let (delta, anchor) = tick_step(started, Some(started), rolled);
+    assert_eq!(delta, 0, "回拨不把已走的进度吐回去");
+    assert_eq!(anchor, rolled, "锚点跟到回拨后的当下");
+
+    // 下一拍 running_since 仍是回拨前的未来时刻；锚点已回到过去，必须恢复整数。
+    let next = rolled + ChronoDuration::seconds(1);
+    let (delta, anchor) = tick_step(anchor, Some(started), next);
+    assert_eq!(
+        delta, 1,
+        "回拨后的下一拍就要恢复计时，不能被仍然在未来的 running_since 压成 0"
+    );
+    assert_eq!(anchor, next, "恢复后锚点按已计入的整秒前进");
+
+    // 即使仍处于 running_since 的“未来”区间，后续每一拍也要继续计时。
+    let later = next + ChronoDuration::seconds(2);
+    let (delta, anchor) = tick_step(anchor, Some(started), later);
+    assert_eq!(delta, 2, "墙钟回拨后的时间仍要一秒一秒计入");
+    assert_eq!(anchor, later);
+
+    // 审计给出的直接形态：锚点在回拨后的 09:50，起点仍是回拨前的 10:00，
+    // 09:50:01 这一拍应计入 1 秒。
+    let old_anchor = Local
+        .with_ymd_and_hms(2026, 9, 23, 9, 50, 0)
+        .single()
+        .expect("合法本地时刻");
+    let (delta, _) = tick_step(
+        old_anchor,
+        Some(started),
+        old_anchor + ChronoDuration::seconds(1),
+    );
+    assert_eq!(delta, 1);
+}
+
 /// 墙钟**向前**凭空跳，不能给本段造出没走过的时间。
 ///
 /// 上面那条钉住了回拨方向，正方向只考虑了"合盖睡过去"这一种，可同一个 delta 也

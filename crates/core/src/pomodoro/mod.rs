@@ -983,7 +983,16 @@ fn tick_step(
     // 计时段只能从“本段真正开始/继续”之后算起：开始前的空闲、暂停，
     // 或同拍内停止再开始之间的空白段都不属于这段计时。运行中若零头
     // 使锚点晚于起点，仍以锚点为准（保留未满一秒的零头，交给下一拍）。
-    let base = since.max(last_tick);
+    //
+    // 时钟被往回拨时，`running_since` 会留在未来：不能拿它一直压着锚点，
+    // 否则每拍 base 都是那个未来时刻、delta 恒为 0，倒计时要冻结到墙钟追回去。
+    // 这一拍只按上一拍锚点算（此刻 last_tick 若也在未来，next_tick_anchor 会把
+    // 锚点重设到当下），下一拍起便以回拨后的新锚点正常计时。
+    let base = if since > now_wall {
+        last_tick
+    } else {
+        since.max(last_tick)
+    };
     let delta = tick_delta_seconds(&base, &now_wall);
     let anchor = next_tick_anchor(base, now_wall, delta, true);
     (delta, anchor)
