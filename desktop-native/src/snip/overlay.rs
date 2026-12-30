@@ -644,7 +644,8 @@ pub fn key_action(vk: usize, ctrl: bool, shift: bool, in_adjust: bool) -> KeyAct
     match vk {
         0x1B => KeyAct::Cancel,
         0x08 if !ctrl => KeyAct::Undo,
-        0x5A if ctrl && !shift => KeyAct::Undo,
+        0x5A if ctrl && shift => KeyAct::Redo,
+        0x5A if ctrl => KeyAct::Undo,
         0x59 if ctrl => KeyAct::Redo,
         0x2E => KeyAct::DeleteSelected,
         0x0D if in_adjust => KeyAct::Commit,

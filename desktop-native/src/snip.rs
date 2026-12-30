@@ -4926,11 +4926,17 @@ mod tests {
         // 光按 S（没 Ctrl）不是"保存"：在选区里打字时会误交
         assert_eq!(key_action(0x53, false, false, true), KeyAct::Nothing);
         assert_eq!(key_action(0x50, false, false, true), KeyAct::Pin);
-        // 撤销三条：Backspace、Ctrl+Z；重做 Ctrl+Y
+        // 撤销：Backspace、Ctrl+Z；重做：Ctrl+Y、Ctrl+Shift+Z（Windows 上常见的第二套重做手势）
         assert_eq!(key_action(0x08, false, false, true), KeyAct::Undo);
         assert_eq!(key_action(0x5A, true, false, true), KeyAct::Undo);
         assert_eq!(key_action(0x5A, false, false, true), KeyAct::Nothing);
         assert_eq!(key_action(0x59, true, false, true), KeyAct::Redo);
+        assert_eq!(key_action(0x5A, true, true, true), KeyAct::Redo);
+        assert_eq!(
+            key_action(0x5A, true, true, false),
+            KeyAct::Redo,
+            "未定选区时重做与 Ctrl+Y 同口径，不凭空依赖 in_adjust"
+        );
         // Delete = 删选中的那一笔（没选中时 on_key 自己不动作）
         assert_eq!(key_action(0x2E, false, false, true), KeyAct::DeleteSelected);
         // 方向键：搬 1 像素，Shift 改大小
