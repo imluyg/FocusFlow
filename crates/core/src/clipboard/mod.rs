@@ -74,8 +74,9 @@ pub use guard::{
 };
 // 只有本模块和 win/测试用：win 按 super::xxx 取，走的就是这条私有 use。
 use guard::{
-    capture_is_cleared, capture_start_mark, clear_watcher_fault, current_clipboard_sequence,
-    next_capture_order, record_clear_capture_start, record_clear_sequence, update_capture_notice,
+    capture_is_cleared, capture_start_mark, clear_gate, clear_watcher_fault,
+    current_clipboard_sequence, next_capture_order, record_clear_capture_start,
+    record_clear_sequence, update_capture_notice,
 };
 
 /// 后台重试的节拍：3 次、每次 500 ms（合计 ≤1.5 s）。监听线程**不**睡这一段，
@@ -929,6 +930,9 @@ pub fn delete(id: i64) -> Result<bool, String> {
 
 /// 清空历史，保留固定项。交回删了几条。
 pub fn clear_unpinned() -> Result<usize, String> {
+    // 与采集入库共用一把闸：取名单 → 取界 → 删行 → 落界之间不允许有清空前的采集件
+    // 写进来，否则它不在 `ids` 里，清空结束后仍留在历史上。
+    let _gate = clear_gate().lock().unwrap_or_else(|e| e.into_inner());
     let conn = open().map_err(|e| format!("打开剪贴板库失败：{e}"))?;
     let ids: Vec<i64> = {
         let mut stmt = conn

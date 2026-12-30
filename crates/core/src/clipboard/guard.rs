@@ -112,6 +112,16 @@ pub(super) fn capture_start_mark() -> u64 {
     next_capture_order()
 }
 
+/// 清空历史与采集入库之间的互斥闸。
+///
+/// 清空要原子地完成「取待删名单 → 取序号/采集界 → 删行 → 落界」；采集入库要原子地完成
+/// 「看清空界 → 判重 → 写库」。两者交错时，清空前采集的一笔可能在清空的 SELECT 之后
+/// 才写进去——它不在删行名单里，清空结束后仍留在历史上（用户点了清空却漏一条）。
+pub(super) fn clear_gate() -> &'static Mutex<()> {
+    static GATE: OnceLock<Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| Mutex::new(()))
+}
+
 pub(super) fn record_clear_capture_start(boundary: u64) {
     CLEARED_CAPTURE_START.fetch_max(boundary, Ordering::Release);
 }

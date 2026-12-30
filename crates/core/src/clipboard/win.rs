@@ -88,6 +88,12 @@ pub enum Captured {
 
 impl Captured {
     pub fn ingest(&self) -> Result<super::IngestOutcome, String> {
+        // 与 clear_unpinned 共用一把闸：清空的「取名单 → 取界 → 删行 → 落界」和这里的
+        // 「看清空界 → 写库」不能交错，否则清空前采集的一笔可能在清空的 SELECT 之后
+        // 入库，不在删行名单里，清空结束后仍留在历史上。
+        let _gate = super::guard::clear_gate()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // 两条都按"清空"处理，各自的由来见 `super::capture_is_cleared` 的注释。
         let sequence = self.clipboard_sequence();
         let cleared = super::capture_is_cleared(
