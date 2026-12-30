@@ -444,6 +444,9 @@ pub struct Snapshot {
     /// 归类文件这一轮读不出来/损坏时的那句话：界面必须看得见（"没归类"与"归类没读到"
     /// 在屏上长得一模一样）。
     pub app_cats_note: Option<String>,
+    /// 当前周期三类 + 未归类的**完整**拆分（在应用榜截断到前 100 之前算好）。
+    /// 「三类 + 未归类 = 应用总时长」按的是全部应用行，不是面板只列出来的那 100 行。
+    pub app_split: focusflow_core::app_categories::Split,
     pub devices: Vec<DevRow>,
     /// 设备侧这一轮读回来的总次数 —— `devices` 那些行的分母。
     ///
@@ -515,38 +518,44 @@ impl Snapshot {
     }
 
     /// 当前周期的三桶 + 未归类（Top 各 3 个）。判据在 core（`Split::adds_up`），
-    /// 这里只把"这一屏的那一份应用行"交过去，不另算一遍总数。
+    /// 拆分是在应用榜截断**之前**按全部应用行算好的，这里原样交回。
     pub fn category_split(&self) -> focusflow_core::app_categories::Split {
-        focusflow_core::app_categories::split(&self.apps, &self.app_cats, 3)
+        self.app_split.clone()
     }
 }
 
-/// 一拍 `load()` 面对的"世界状态"指纹：数据代次 + 周期 + 本地日期。
+/// 一拍 `load()` 面对的"世界状态"指纹：数据代次 + 周期 + 本地日期 + 今日档的当前小时。
 ///
-/// 三个都必须一致才许复用上一份 `Snapshot`：代次管「有没有新按键/新落库」，周期管
+/// 四个都必须一致才许复用上一份 `Snapshot`：代次管「有没有新按键/新落库」，周期管
 /// 「用户是不是换了窗口」，日期管「跨没跨零点」—— 跨零点时今日缓存、日历、日均全要
-/// 重算，而这三样都不在写线程的代次里。
+/// 重算，而这三样都不在写线程的代次里。今日档的「较昨同期」按已走完的整点切片，
+/// 小时前进时即使没有任何新输入，那个百分比也要变 —— 所以小时也进指纹（别的周期恒 0，
+/// 免得每小时白重查一遍）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotKey {
     pub data_gen: u64,
     pub period: i64,
     /// 本地日期的天数序号（`num_days_from_ce`）：只用来判"是不是同一天"。
     pub day: i32,
+    /// 今日档（period == -1）的本地小时；其他周期不看小时，固定为 0。
+    pub hour: u32,
 }
 
 impl SnapshotKey {
     /// 现在这一刻的指纹。日期取本地时区，与写线程的"今日"缓存同一把尺子。
     pub(crate) fn now(data_gen: u64, period: i64) -> Self {
-        use chrono::Datelike as _;
+        use chrono::{Datelike as _, Timelike as _};
+        let now = chrono::Local::now();
         Self {
             data_gen,
             period,
-            day: chrono::Local::now().date_naive().num_days_from_ce(),
+            day: now.date_naive().num_days_from_ce(),
+            hour: if period == -1 { now.hour() } else { 0 },
         }
     }
 }
 
-/// 这一拍能不能直接复用上一份快照：三项指纹**同时**相等才许。
+/// 这一拍能不能直接复用上一份快照：四项指纹**同时**相等才许。
 ///
 /// 任何一项拿不到（还没查过）或变了都必须重查：宁可多跑一拍，不许让屏上的数字停在旧值
 /// 上 —— 「数字不更新」不会有任何东西报警，而多一拍查询只是几十毫秒。
@@ -708,6 +717,17 @@ pub fn rank_break(rows: &HashMap<String, i64>, total: i64) -> RankBreak {
         mouse_total,
         keyboard_total: total - mouse_total,
     }
+}
+
+/// 当前周期**全部**应用（未截断）的三分类拆分。
+///
+/// 面板上的应用榜只列前 100 行，但「三类 + 未归类 = 应用总时长」里的应用总时长是全部
+/// 应用的合计：第 101 名以后的应用同样属于某个分类，不能因为榜截断了就从占比里消失。
+pub(crate) fn app_category_split(
+    apps: &[(String, i64)],
+    table: &focusflow_core::app_categories::Table,
+) -> focusflow_core::app_categories::Split {
+    focusflow_core::app_categories::split(apps, table, 3)
 }
 
 /// 只有悬浮窗一个读者时那一拍该问的东西 —— 与 [`load`] 差在查询面，不差在口径。
@@ -896,6 +916,10 @@ pub fn load(period: i64) -> Snapshot {
     let app_read = queries::app_stats_totals(days, None);
     let mut apps: Vec<(String, i64)> = app_read.rows.into_iter().collect();
     apps.sort_by(|a, b| focusflow_core::format::cmp_rank_desc(&a.0, &a.1, &b.0, &b.1));
+    let app_cats = focusflow_core::app_categories::load();
+    // 分类占比吃**截断前**的全量应用行：第 101 名以后的应用同样要进对应的类，
+    // 否则「三类 + 未归类 = 应用总时长」在应用数超过 100 的窗口里就不成立。
+    let app_split = app_category_split(&apps, &app_cats.table);
     let app_rows_total = apps.len();
     apps.truncate(100);
 
@@ -947,7 +971,6 @@ pub fn load(period: i64) -> Snapshot {
     // `queries::PANEL_READ_DOMAINS` 里已经写好答案）。全历史「最高单日」那几条的形状是
     // 「年份: 原因」、不带域名 ⇒ 屏上按域名过滤的那几格接不到它（`main.rs::gap_years`
     // 是按域名字样挑的），它只进导出里那句全句（`main.rs::gap_line` 念整串）。
-    let app_cats = focusflow_core::app_categories::load();
     let mut gaps: Vec<String> = Vec::new();
     gaps.extend(stats.unreadable);
     let app_unreadable = !app_read.unreadable.is_empty();
@@ -985,6 +1008,7 @@ pub fn load(period: i64) -> Snapshot {
         app_unreadable,
         app_cats: app_cats.table,
         app_cats_note: app_cats.note,
+        app_split,
         devices,
         device_total: device_read.total,
         device_registry,
@@ -1034,21 +1058,22 @@ mod readout_rulers_tests {
         assert_eq!(avg_of(824, None, 412), 2, "总计档：824 除 412");
     }
 
-    /// 未落库增量与库值必须配对读：写线程在两次读之间落库完成时不能把同一批算两遍。
-    /// 「较上期」在今日档只数已经走完的整点：今天这一小时只过了一半，算进来就会让
-    /// 复用上一份快照的三个条件必须同时成立：代次、周期、日期，少任何一个都不许省这一拍。
+    /// 复用上一份快照的四个条件必须同时成立：代次、周期、日期、今日档的当前小时，
+    /// 少任何一个都不许省这一拍。
     ///
     /// 反向腿比正向腿更重要：漏掉代次 ⇒ 新按键不显示；漏掉周期 ⇒ 切了药丸数字不动；
-    /// 漏掉日期 ⇒ 跨零点后今日/日历/日均停在昨天。复用省下的只是一拍几十毫秒，
-    /// 而上面三种症状都不会有任何东西报警。
+    /// 漏掉日期 ⇒ 跨零点后今日/日历/日均停在昨天；漏掉小时 ⇒ 今日档的「较昨同期」
+    /// 在没有新输入时冻在上一小时的口径上。复用省下的只是一拍几十毫秒，
+    /// 而上面几种症状都不会有任何东西报警。
     #[test]
     fn a_snapshot_is_reused_only_when_the_world_stands_still() {
         let base = SnapshotKey {
             data_gen: 7,
             period: 30,
             day: 100,
+            hour: 0,
         };
-        assert!(can_reuse_snapshot(Some(base), base), "三项全等才许复用");
+        assert!(can_reuse_snapshot(Some(base), base), "四项全等才许复用");
         for changed in [
             SnapshotKey {
                 data_gen: 8,
@@ -1056,6 +1081,7 @@ mod readout_rulers_tests {
             },
             SnapshotKey { period: 7, ..base },
             SnapshotKey { day: 101, ..base },
+            SnapshotKey { hour: 9, ..base },
         ] {
             assert!(
                 !can_reuse_snapshot(Some(base), changed),
@@ -1066,6 +1092,65 @@ mod readout_rulers_tests {
             !can_reuse_snapshot(None, base),
             "还没真查过就没有可复用的快照（否则第一拍什么都不画）"
         );
+
+        // 今日档：同样的代次/周期/日期，小时前进一格，较昨同期的分母分子就变了。
+        let today_at_9 = SnapshotKey {
+            data_gen: 7,
+            period: -1,
+            day: 100,
+            hour: 9,
+        };
+        let today_at_10 = SnapshotKey {
+            hour: 10,
+            ..today_at_9
+        };
+        assert!(
+            !can_reuse_snapshot(Some(today_at_9), today_at_10),
+            "今日档跨过整点后必须重算，否则「较昨同期」还会停在 9 点的口径"
+        );
+        assert_eq!(
+            SnapshotKey::now(3, 30).hour,
+            0,
+            "非今日周期不看小时，免得每小时白重查一遍"
+        );
+    }
+
+    /// 应用榜只列前 100 行，但专注页的三类占比必须按**全部**应用算：
+    /// 否则第 101 名以后的应用会从「三类 + 未归类 = 应用总时长」里消失。
+    #[test]
+    fn the_category_split_counts_apps_beyond_the_displayed_top_hundred() {
+        use focusflow_core::app_categories::{split, Category};
+        let _lock = focusflow_core::paths::test_app_dir_lock();
+        let _dir = focusflow_core::paths::test_app_dir("data_focus_split_all");
+        focusflow_core::app_categories::set("app100.exe", Category::Productive).expect("写归类");
+        let table = focusflow_core::app_categories::load().table;
+
+        // 前 100 名各 10 秒；第 101 名 1 秒且已归类为「专注」。
+        let mut full: Vec<(String, i64)> =
+            (0..100).map(|i| (format!("app{i:03}.exe"), 10)).collect();
+        full.push(("app100.exe".to_string(), 1));
+        full.sort_by(|a, b| focusflow_core::format::cmp_rank_desc(&a.0, &a.1, &b.0, &b.1));
+
+        let split_all = app_category_split(&full, &table);
+        assert_eq!(split_all.total_secs, 1001, "第 101 名那一秒不能丢");
+        assert_eq!(
+            split_all.by_category[0], 1,
+            "榜外的 app100.exe 也要归入专注"
+        );
+        assert_eq!(split_all.unclassified, 1000);
+        assert!(split_all.adds_up(), "三类 + 未归类必须等于全部应用时长");
+
+        // 反向腿：按旧的截断后清单去切，榜外那一行确实会消失 —— 这条就是本回归防的形状。
+        let shown = &full[..100];
+        assert_eq!(split(shown, &table, 3).total_secs, 1000);
+
+        // 面板读的是截断前算好的那一份，不随 apps 截断缩水。
+        let snap = Snapshot {
+            apps: shown.to_vec(),
+            app_split: split_all.clone(),
+            ..Default::default()
+        };
+        assert_eq!(snap.category_split(), split_all);
     }
 
     /// 「较上期」在今日档只数已经走完的整点：今天这一小时只过了一半，算进来就会让
