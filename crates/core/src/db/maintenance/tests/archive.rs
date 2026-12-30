@@ -450,6 +450,61 @@ fn a_committed_archive_batch_is_reconciled_without_double_counting() {
     assert!(!range_has_rows(&connection::open_ro(&source_path).unwrap(), from, to).unwrap());
 }
 
+/// 源库已经扣过、目标库批次标记却没删掉时，重试不能再扣一遍：
+/// 快照之后源库同一区间新写入的数据会被第二次扣减直接删掉。
+#[test]
+fn a_retried_pending_batch_does_not_deduct_new_source_rows_twice() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("archive_reconcile_twice");
+    let source_year = 2025;
+    let target_year = 2024;
+    let from = queries::day_key_of_date(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap());
+    let to = queries::day_key_of_date(NaiveDate::from_ymd_opt(2025, 1, 1).unwrap());
+    let source_path = paths::year_db_path(source_year);
+    let target_path = paths::year_db_path(target_year);
+    let batch = stage_committed_archive(source_year, target_year, from, to, (7, 700));
+    // 目标库已提交后，源库同一区间又新写了 3 条。
+    connection::open_rw(&source_path)
+        .unwrap()
+        .execute(
+            "UPDATE daily_counts SET count=count+3 WHERE date_key=?1",
+            [from],
+        )
+        .unwrap();
+    // 第一次对账成功扣掉 7；随后目标库批次标记没能删掉（崩溃/写失败）。
+    let moved = reconcile_archive_source(&source_path, &batch, target_year).expect("首次对账");
+    assert_eq!(moved, batch.row_count());
+    assert_eq!(sum_of_day(source_path.clone(), from), 3);
+
+    // 重试同一批：只该把剩下的 3 条留给下一批，不能再扣一次。
+    assert!(archive_year_range(target_year, source_year, from, to));
+    assert_eq!(
+        sum_of_day(source_path.clone(), from),
+        3,
+        "已经扣过的批次不能把快照之后新增的 3 条再扣掉"
+    );
+    assert_eq!(
+        sum_of_day(target_path.clone(), from),
+        7,
+        "重试不能把旧批次再加一遍"
+    );
+    assert!(
+        read_archive_batch(&connection::open_rw(&target_path).unwrap(), &batch.key())
+            .unwrap()
+            .is_none(),
+        "收尾完成后目标库批次标记要删掉"
+    );
+
+    // 下一批再把剩下的 3 条搬走，证明新增数据没有丢。
+    assert!(archive_year_range(target_year, source_year, from, to));
+    assert_eq!(
+        sum_of_day(target_path, from),
+        10,
+        "下一批只应追加剩下的 3 条"
+    );
+    assert_eq!(sum_of_day(source_path, from), 0);
+}
+
 #[test]
 fn reset_finishes_a_pending_archive_batch_before_clearing_it() {
     let _lock = crate::paths::test_app_dir_lock();

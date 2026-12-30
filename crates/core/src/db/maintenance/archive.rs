@@ -361,13 +361,76 @@ pub(crate) fn clear_archive_batch(conn: &Connection, batch: &ArchiveBatch) -> an
     Ok(())
 }
 
+/// 源库对账标记的键：一批数据有没有真的从源库扣过，只认这一把尺子。
+///
+/// 标记与扣减写在同一个源库事务里，所以不会出现「扣了但没记住」或「记住了但没扣」。
+/// 键里带目标年份，同一区间即便被归档去不同目标库也互不冒充。
+fn source_reconciled_key(target_year: i32, batch: &ArchiveBatch) -> String {
+    format!(
+        "archive_source_reconciled_v1:{target_year}:{}:{}:{}",
+        batch.source_year, batch.dk_from, batch.dk_to
+    )
+}
+
+/// 批次内容的指纹：同区间清完标记后还会有下一批（剩下的新数据），不能只按区间判重。
+fn archive_batch_fingerprint(batch: &ArchiveBatch) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let json = serde_json::to_vec(batch)?;
+    Ok(Sha256::digest(&json)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// 目标库批次标记删掉后，顺手把源库的对账标记也删掉。
+///
+/// 这是尽力而为的清理：删不掉只留下一条小记录，下一批数据指纹不同仍会正常扣减；
+/// 不能因为这一步失败就把已经完成的归档报成失败。
+fn clear_source_reconciled_marker(
+    source_path: &Path,
+    target_year: i32,
+    batch: &ArchiveBatch,
+) -> anyhow::Result<()> {
+    match crate::data_location::probe_open(source_path) {
+        connection::Presence::No => return Ok(()),
+        connection::Presence::Unreadable(reason) => {
+            anyhow::bail!("源库问不出在不在: {reason}");
+        }
+        connection::Presence::Yes => {}
+    }
+    let conn = connection::open_rw(source_path)?;
+    let fingerprint = archive_batch_fingerprint(batch)?;
+    conn.execute(
+        "DELETE FROM meta WHERE key=?1 AND value=?2",
+        rusqlite::params![source_reconciled_key(target_year, batch), fingerprint],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn reconcile_archive_source(
     source_path: &Path,
     batch: &ArchiveBatch,
+    target_year: i32,
 ) -> anyhow::Result<usize> {
+    let marker_key = source_reconciled_key(target_year, batch);
+    let fingerprint = archive_batch_fingerprint(batch)?;
     let conn = connection::open_rw(source_path)?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<usize> {
+        // 标记要跟扣减同生共死：老源库可能还没建 meta 表，先补上。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
+        )?;
+        let applied: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key=?1", [&marker_key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if applied.as_deref() == Some(fingerprint.as_str()) {
+            // 上一次已经把这一批从源库扣掉了，只是目标库里的批次标记还没删掉。
+            // 不能再扣一遍：快照之后新写进源库的数据会被一并扣光。
+            return Ok(0);
+        }
         for (dk, count, seconds) in &batch.daily {
             conn.execute(
                 "UPDATE daily_counts SET count=MAX(0, count-?1), seconds=MAX(0, seconds-?2) WHERE date_key=?3",
@@ -421,15 +484,22 @@ pub(crate) fn reconcile_archive_source(
             conn.execute("UPDATE device_key_counts SET count=MAX(0, count-?1) WHERE date_key=?2 AND device_id=?3 AND key_name=?4", rusqlite::params![count, dk, device_id, key])?;
             conn.execute("DELETE FROM device_key_counts WHERE date_key=?1 AND device_id=?2 AND key_name=?3 AND count<=0", rusqlite::params![dk, device_id, key])?;
         }
-        Ok(())
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![marker_key, fingerprint],
+        )?;
+        Ok(batch.row_count())
     })();
-    if result.is_ok() {
-        conn.execute_batch("COMMIT;")?;
-    } else {
-        let _ = conn.execute_batch("ROLLBACK;");
+    match result {
+        Ok(n) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
     }
-    result?;
-    Ok(batch.row_count())
 }
 
 /// 将 `source_year` 库中 `[dk_from, dk_to)` 的数据迁移到 `target_year` 库。
@@ -593,7 +663,7 @@ pub fn archive_year_range(target_year: i32, source_year: i32, dk_from: i64, dk_t
         tracing::error!("年度归档失败（{target_year} 年 <- {source_year} 年库）: {e}");
         return false;
     }
-    let moved = match reconcile_archive_source(&source_path, &batch) {
+    let moved = match reconcile_archive_source(&source_path, &batch, target_year) {
         Ok(moved) => moved,
         Err(e) => {
             tracing::error!(
@@ -602,10 +672,17 @@ pub fn archive_year_range(target_year: i32, source_year: i32, dk_from: i64, dk_t
             return false;
         }
     };
-    if let Err(e) =
-        connection::open_rw(&target_path).and_then(|conn| clear_archive_batch(&conn, &batch))
-    {
-        tracing::warn!("年度归档源库已清理，但目标库批次标记没删掉（{e}）：下次会幂等重试");
+    match connection::open_rw(&target_path).and_then(|conn| clear_archive_batch(&conn, &batch)) {
+        Ok(()) => {
+            if let Err(e) = clear_source_reconciled_marker(&source_path, target_year, &batch) {
+                tracing::warn!(
+                    "年度归档已完成，但源库对账标记没删掉（{e}）：下次同批重试仍会跳过扣减"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!("年度归档源库已清理，但目标库批次标记没删掉（{e}）：下次会幂等重试");
+        }
     }
     tracing::info!(
         "归档完成：{target_year} 年 {moved} 行已迁移到 {}（源 {source_year} 年库）",
@@ -1003,7 +1080,7 @@ pub(crate) fn finish_pending_archive_batches(target_year: i32) -> anyhow::Result
         match crate::data_location::probe_open(&source_path) {
             connection::Presence::No => {}
             connection::Presence::Yes => {
-                reconcile_archive_source(&source_path, &batch)?;
+                reconcile_archive_source(&source_path, &batch, target_year)?;
                 reconciled = true;
             }
             connection::Presence::Unreadable(reason) => {
@@ -1016,6 +1093,9 @@ pub(crate) fn finish_pending_archive_batches(target_year: i32) -> anyhow::Result
             mark_expected_year_shrink();
         }
         clear_archive_batch(&conn, &batch)?;
+        if let Err(e) = clear_source_reconciled_marker(&source_path, target_year, &batch) {
+            tracing::warn!("归档批次已收尾，但源库对账标记没删掉（{e}）：同批重试仍会跳过扣减");
+        }
     }
     Ok(())
 }
