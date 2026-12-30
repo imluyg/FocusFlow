@@ -73,6 +73,84 @@ fn one_unknown_word_does_not_poison_the_whole_file() {
     assert_eq!(loaded.table.get("bad.exe"), None);
 }
 
+/// 手改写错的分类词只影响该条：下一次给别的应用归类、取消归类或清空全部时，
+/// 不能把这一行从文件里静默删掉（用户还得靠它发现拼写错误）。
+#[test]
+fn an_unrecognized_category_survives_unrelated_writes() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let (_tmp, path) = setup("appcats_unknown_keep");
+    seed(
+        &path,
+        r#"{"code.exe":"productive","bad.exe":"focus","chat.exe":"distracting"}"#,
+    );
+    set("code.exe", Category::Neutral).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("bad.exe") && text.contains("focus"),
+        "一次无关的归类写回把认不出的那一行删掉了: {text}"
+    );
+    let loaded = load();
+    assert_eq!(loaded.table.len(), 2);
+    assert!(
+        loaded.note.is_none(),
+        "坏一条不该报成整份损坏: {:?}",
+        loaded.note
+    );
+
+    // 明确给这个应用一个归类：覆盖原来的错词，只留一份。
+    set("bad.exe", Category::Productive).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("focus"), "明确归类后不该还留着错词: {text}");
+    assert_eq!(load().table.get("bad.exe"), Some(Category::Productive));
+
+    // 手改再塞一条错词，clear_app 明确取消它：这一行该被删掉，且算确有删除。
+    let inject = |extra: (&str, &str)| {
+        let mut raw: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw.insert(extra.0.into(), serde_json::json!(extra.1));
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+    };
+    inject(("typo.exe", "focus"));
+    assert!(clear_app("typo.exe").unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("typo.exe"),
+        "取消归类后不该还留着这一行: {text}"
+    );
+    // 清空全部会把认不出的原词也一起清掉。
+    inject(("typo.exe", "focus"));
+    clear_all().unwrap();
+    let after: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(after.is_empty(), "清空全部后文件应只剩空表: {after:?}");
+}
+
+/// 坏文件原文已成功留档后点「清空全部归类」：文件应换成合法空表，
+/// 而不是什么都不写、之后就继续报损坏。
+#[test]
+fn clear_all_heals_a_corrupt_file_whose_text_was_archived() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let (_tmp, path) = setup("appcats_corrupt_clear_all");
+    seed(&path, "{not json at all");
+    assert!(load().note.is_some());
+    assert_eq!(clear_all().unwrap(), 0);
+    let after = std::fs::read_to_string(&path).unwrap();
+    let parsed: Result<BTreeMap<String, String>, _> = serde_json::from_str(&after);
+    assert!(
+        parsed.is_ok_and(|m| m.is_empty()),
+        "清空全部之后坏文件应被合法空表替换: {after}"
+    );
+    assert!(
+        load().note.is_none(),
+        "修好后不该还报文件损坏: {:?}",
+        load().note
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.with_extension("json.bad")).unwrap(),
+        "{not json at all",
+        "原文仍留在 .json.bad 里"
+    );
+}
 /// 损坏的文件：原文另存 `.json.bad`、这一轮空表 + 一条可见提示；下一次写入能从空表开始。
 #[test]
 fn a_corrupt_file_is_kept_as_bad_and_reported() {

@@ -100,8 +100,8 @@ pub fn file_path() -> PathBuf {
 /// 读取归类表。文件不存在是正常状态（返回空表、无提示）。
 pub fn load() -> Loaded {
     match try_read(&file_path()) {
-        Read::Good(map) => Loaded {
-            table: Table { map },
+        Read::Good(good) => Loaded {
+            table: Table { map: good.map },
             note: None,
         },
         Read::Broken { saved: true } => Loaded {
@@ -138,15 +138,17 @@ pub fn set(app: &str, category: Category) -> anyhow::Result<usize> {
     let app = normalize_app(app)?;
     let _serial = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = file_path();
-    let mut map = match try_read(&path) {
-        Read::Good(m) => m,
-        Read::Broken { saved: true } => BTreeMap::new(),
+    let mut good = match try_read(&path) {
+        Read::Good(g) => g,
+        Read::Broken { saved: true } => Good::default(),
         Read::Broken { saved: false } => return Err(broken_unsaved_err(&path)),
         Read::Unreadable => return Err(unreadable_err(&path)),
     };
-    map.insert(app, category);
-    write_map(&map)?;
-    Ok(map.len())
+    // 这次给了明确归类：文件里原来那个认不出的词被覆盖掉，不能两份都留着。
+    good.unknown.remove(&app);
+    good.map.insert(app, category);
+    write_good(&good)?;
+    Ok(good.map.len())
 }
 
 /// 取消某个应用的归类；返回是否确有删除。
@@ -154,15 +156,15 @@ pub fn clear_app(app: &str) -> anyhow::Result<bool> {
     let app = normalize_app(app)?;
     let _serial = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = file_path();
-    let mut map = match try_read(&path) {
-        Read::Good(m) => m,
-        Read::Broken { saved: true } => BTreeMap::new(),
+    let mut good = match try_read(&path) {
+        Read::Good(g) => g,
+        Read::Broken { saved: true } => Good::default(),
         Read::Broken { saved: false } => return Err(broken_unsaved_err(&path)),
         Read::Unreadable => return Err(unreadable_err(&path)),
     };
-    let removed = map.remove(&app).is_some();
+    let removed = good.map.remove(&app).is_some() | good.unknown.remove(&app).is_some();
     if removed {
-        write_map(&map)?;
+        write_good(&good)?;
     }
     Ok(removed)
 }
@@ -171,14 +173,19 @@ pub fn clear_app(app: &str) -> anyhow::Result<bool> {
 pub fn clear_all() -> anyhow::Result<usize> {
     let _serial = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = file_path();
-    let map = match try_read(&path) {
-        Read::Good(m) => m,
-        Read::Broken { saved: true } => BTreeMap::new(),
+    let good = match try_read(&path) {
+        Read::Good(g) => g,
+        // 原文已经完整留档在 `.json.bad`：用户点了清空，就把坏文件换成合法空表。
+        // 旧写法在这里当空表直接返回，坏文件原样留着，之后每次启动继续报损坏。
+        Read::Broken { saved: true } => {
+            write_map(&BTreeMap::new())?;
+            return Ok(0);
+        }
         Read::Broken { saved: false } => return Err(broken_unsaved_err(&path)),
         Read::Unreadable => return Err(unreadable_err(&path)),
     };
-    let n = map.len();
-    if n > 0 {
+    let n = good.map.len();
+    if n > 0 || !good.unknown.is_empty() {
         write_map(&BTreeMap::new())?;
     }
     Ok(n)
@@ -214,8 +221,20 @@ fn broken_unsaved_err(path: &std::path::Path) -> anyhow::Error {
     )
 }
 
+/// 读到的一整份：认得的三类归 `map`，认出是条目但归类词不认识的放进 `unknown` 原样留着。
+///
+/// 为什么不在读时直接扔掉 `unknown`：这个文件在文档里写明“可直接手改”。手改敲错一个词
+/// （如 `focus`）时那一项被跳过、应用显示未归类，可用户之后在界面上给**别的**应用归类
+/// 触发整表写回，旧的 `map` 里没有这一项 —— 于是写回把它从文件里静默删掉了，用户连改
+/// 错字的机会都没有。留到下一次针对该应用的明确归类（或清空全部）为止。
+#[derive(Debug, Default)]
+struct Good {
+    map: BTreeMap<String, Category>,
+    unknown: BTreeMap<String, String>,
+}
+
 enum Read {
-    Good(BTreeMap<String, Category>),
+    Good(Good),
     /// 解析失败。`saved` = 原文已经确实存进 `.json.bad`（含此前已存过同一份内容）；
     /// `false` = 另存失败，原文只剩原文件这一份，整表写回一律拒绝。
     Broken {
@@ -227,7 +246,7 @@ enum Read {
 fn try_read(path: &std::path::Path) -> Read {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Good(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Good(Good::default()),
         Err(e) => {
             tracing::error!("读取应用归类文件失败（内容可能完好），本次不据此覆盖: {e}");
             return Read::Unreadable;
@@ -239,7 +258,7 @@ fn try_read(path: &std::path::Path) -> Read {
     let parsed: Result<BTreeMap<String, String>, _> = serde_json::from_slice(json);
     match parsed {
         Ok(raw) => {
-            let mut map = BTreeMap::new();
+            let mut good = Good::default();
             for (app, cat) in raw {
                 let app = app.trim();
                 if app.is_empty() {
@@ -247,16 +266,20 @@ fn try_read(path: &std::path::Path) -> Read {
                 }
                 match Category::parse(&cat) {
                     Some(c) => {
-                        map.insert(app.to_string(), c);
+                        good.unknown.remove(app);
+                        good.map.insert(app.to_string(), c);
                     }
                     // 不认识的归类字符串只跳过该条，不整份作废：手改文件时敲错一个词
-                    // 不该让其余几十条归类一起消失。
+                    // 不该让其余几十条归类一起消失；原词留着，下一次写回不能把它删掉。
                     None => {
-                        tracing::warn!("应用归类文件里 {app} 的归类「{cat}」认不出，已跳过该条")
+                        tracing::warn!("应用归类文件里 {app} 的归类「{cat}」认不出，已跳过该条");
+                        if !good.map.contains_key(app) {
+                            good.unknown.insert(app.to_string(), cat);
+                        }
                     }
                 }
             }
-            Read::Good(map)
+            Read::Good(good)
         }
         Err(e) => {
             tracing::error!("应用归类文件解析失败，尝试把原文另存为 .json.bad: {e}");
@@ -348,14 +371,29 @@ pub fn split(apps: &[(String, i64)], table: &Table, top: usize) -> Split {
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 fn write_map(map: &BTreeMap<String, Category>) -> anyhow::Result<()> {
+    write_entries(map, &BTreeMap::new())
+}
+
+/// 整表写回：认得的归类写标准词，认不出的原词原样带回（见 [`Good`]）。
+fn write_good(good: &Good) -> anyhow::Result<()> {
+    write_entries(&good.map, &good.unknown)
+}
+
+fn write_entries(
+    map: &BTreeMap<String, Category>,
+    unknown: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
     let path = file_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let raw: BTreeMap<&str, &str> = map
+    let mut raw: BTreeMap<String, String> = unknown
         .iter()
-        .map(|(app, cat)| (app.as_str(), cat.as_str()))
+        .map(|(app, cat)| (app.clone(), cat.clone()))
         .collect();
+    for (app, cat) in map {
+        raw.insert(app.clone(), cat.as_str().to_string());
+    }
     let json = serde_json::to_string_pretty(&raw)?;
     crate::config::atomic_write(&path, &json)
         .map_err(|e| anyhow::anyhow!("应用归类文件原子替换失败: {e:#}"))
