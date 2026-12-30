@@ -2122,6 +2122,29 @@ fn idle_ticks_keep_the_ime_delta_and_attribution_until_a_read_tick() {
     );
 }
 
+/// 开机不足 10 秒时 `Instant::now() - Duration` 会下溢 panic（release 是 panic=abort，
+/// 开机自启会直接崩进程）。采集线程的首拍「该读」必须用 Option 表达，不能伪造过去的时刻。
+/// 同族告诫见 listener/mod.rs、app_stats.rs 与 db/queries/years.rs。
+#[test]
+fn capture_main_never_fabricates_a_past_instant_at_startup() {
+    let src = include_str!("capture.rs").replace("\r\n", "\n");
+    let code: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .collect();
+    assert!(
+        !code
+            .iter()
+            .any(|l| l.contains("Instant::now() -") || l.contains("Instant::now()-")),
+        "capture.rs 不允许从 Instant::now() 减去 Duration：开机时间不足时会下溢 panic"
+    );
+    assert!(
+        src.contains("let mut last_read_at: Option<Instant> = None;"),
+        "首拍读取状态要用 None，而不是 Instant::now() - 10s"
+    );
+}
+
 // ---------- 空闲等待：输入叫醒与超时兜底（Windows 事件原语） ----------
 
 #[cfg(windows)]

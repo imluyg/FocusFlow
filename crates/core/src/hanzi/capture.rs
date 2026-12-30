@@ -295,7 +295,10 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
     let mut tracker = ParagraphTracker::new();
     let mut prev_elem: Option<IUIAutomationElement> = None;
     let mut prev_para: Option<IUIAutomationTextRange> = None;
-    let mut last_read_at = Instant::now() - Duration::from_secs(10);
+    // None = 还没读过焦点文本（首拍就要读）。不能写成 `Instant::now() - 10s`：
+    // 开机不足 10 秒时 Instant 减法下溢 panic（release 是 panic=abort，开机自启会直接崩）。
+    // 同族告诫见 listener/mod.rs、app_stats.rs 与 db/queries/years.rs。
+    let mut last_read_at: Option<Instant> = None;
     let mut last_clipboard_seq = unsafe { GetClipboardSequenceNumber() };
     let mut last_clipboard_change_ms: Option<u64> = None;
     let mut last_hwnd: isize = 0;
@@ -360,8 +363,9 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
 
         // 空闲拍 500ms 一次，但只有到 read_due 才查焦点/读文本，其余只刷心跳。
         // 被键入/剪贴板事件叫醒时 active 已经为真；被暂停/恢复叫醒会先走上面的暂停分支。
-        let read_due =
-            active || last_read_at.elapsed() >= Duration::from_millis(IDLE_TEXT_REFRESH_MS);
+        let read_due = active
+            || last_read_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(IDLE_TEXT_REFRESH_MS));
         // 水杉统计库每拍都轮询（含不需要读 UIA 的空闲拍），只有落在 NoPattern 分支的值才会被采用。
         // 空闲拍没有读焦点，不能替增量改归属：归属状态与增量都留到下一次读拍再定性，
         // 由「连续两个读取拍都停在同一个不支持应用」那条闸决定采不采用。
@@ -402,7 +406,7 @@ fn capture_main(paused: PauseFlag, stop: Arc<AtomicBool>, path: std::path::PathB
             tracker.reset(&active_sig);
             prev_para = None;
         }
-        last_read_at = Instant::now();
+        last_read_at = Some(Instant::now());
 
         // 密码框：不读文本、不计数。IsPassword 自己查失败时也必须按密码框处理（失败关闭），
         // 不能把「问不出来」当成「不是密码框」继续去读。
