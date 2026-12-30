@@ -301,13 +301,10 @@ fn chrome_day_range(target_date: NaiveDate) -> Option<(i64, i64)> {
     Some((datetime_to_chrome(&day_start), datetime_to_chrome(&day_end)))
 }
 
-/// 某日本地零点。DST 跳变的空档里该时刻不存在，回退取该日最早可用映射。
+/// 某日本地零点。DST 跳变的空档里该时刻不存在，回退取该日最早可用映射
+/// （见 `crate::local_time::local_day_start_in`：旧写法 `.earliest()` 对 `None` 仍是 None）。
 fn local_midnight(day: NaiveDate) -> Option<chrono::DateTime<Local>> {
-    let naive = day.and_hms_opt(0, 0, 0)?;
-    match Local.from_local_datetime(&naive).single() {
-        Some(dt) => Some(dt),
-        None => Local.from_local_datetime(&naive).earliest(),
-    }
+    crate::local_time::local_day_start_in(&Local, day)
 }
 
 pub fn edge_db_path() -> PathBuf {

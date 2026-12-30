@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Days, Local, TimeZone};
+use chrono::{Datelike, Days, Local};
 use rusqlite::Connection;
 
 use crate::db::connection;
@@ -1435,23 +1435,18 @@ pub fn now_ts() -> i64 {
 
 /// 本地日期转当日起始 Unix 秒（本地时区）。
 ///
-/// DST 空档（如春令时 0:00-1:00 不存在）时 `.single()` 返回 None，
-/// 回退取最早可用映射，绝不让统计路径 panic。
+/// DST 空档（如春令时 0:00-1:00 不存在）时取该日第一个真实存在的瞬间
+/// （跳变后的 01:00），不能退回 `naive.and_utc()`：那会错开数小时。
 fn local_day_start_ts(date: chrono::NaiveDate) -> i64 {
-    let naive = match date.and_hms_opt(0, 0, 0) {
-        Some(t) => t,
-        None => return 0,
-    };
-    match Local.from_local_datetime(&naive).single() {
+    match crate::local_time::local_day_start_in(&Local, date) {
         Some(dt) => dt.timestamp(),
-        // DST 空档取最早映射；仍失败则按 UTC 零点近似并记日志
-        None => match Local.from_local_datetime(&naive).earliest() {
-            Some(dt) => dt.timestamp(),
-            None => {
-                tracing::warn!("本地时区转换失败，跳过该日起始时间: {date}");
-                naive.and_utc().timestamp()
+        None => {
+            tracing::warn!("本地时区转换失败，跳过该日起始时间: {date}");
+            match date.and_hms_opt(0, 0, 0) {
+                Some(naive) => naive.and_utc().timestamp(),
+                None => 0,
             }
-        },
+        }
     }
 }
 
