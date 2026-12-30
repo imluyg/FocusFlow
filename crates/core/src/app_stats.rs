@@ -125,8 +125,11 @@ pub(crate) fn window_process_name(hwnd: isize) -> Option<String> {
     if pid == std::process::id() {
         return None;
     }
-    // 缓存未命中时 `pid_to_name` 自己会重建快照；这里不必每复制一次都全量重建。
-    collect::pid_to_name(pid, false)
+    // 必须带 `force_refresh`：PID 会被系统回收后分配给新进程，30 秒缓存里的
+    // 同一个 PID 可能已经是另一个进程。来源名同时是剪贴板 `exclude` 隐私闸的
+    // 判据，旧名字会把本应排除的新进程放进去。复制不是高频事件，现查一次快照
+    // 的代价远小于隐私保险丝被绕过。
+    collect::pid_to_name(pid, true)
 }
 
 /// 窗口所属进程的 PID。剪贴板模块用它区分"所有者是我们自己"与"认不出来"：
@@ -727,6 +730,22 @@ mod tests {
             "窗口换了、PID 被复用后必须改用新进程名"
         );
         assert_eq!(calls, 1, "换窗那一腿必须真的重建一次快照");
+    }
+
+    /// 剪贴板来源查询必须强制重建快照：它没有“换窗”这个信号可依托，来源名又直接
+    /// 决定 `exclude` 隐私闸放不放行；沿用 30 秒缓存会把复用同一 PID 的新进程当成
+    /// 旧进程，旧名不在排除名单时，新进程的剪贴板就被收进来了。
+    #[test]
+    fn clipboard_source_lookup_forces_a_fresh_process_snapshot() {
+        let src = include_str!("app_stats.rs").replace("\r\n", "\n");
+        let start = src
+            .find("pub(crate) fn window_process_name(")
+            .expect("window_process_name 不见了");
+        let body = &src[start..start + src[start..].find("\n}").expect("函数体没收尾")];
+        assert!(
+            body.contains("collect::pid_to_name(pid, true)"),
+            "剪贴板来源查询不能走缓存：PID 复用后旧进程名会让排除名单失效"
+        );
     }
 
     /// PID 持续查不到（受保护进程、窗口所属进程刚退出）时，"未命中立即重建"也要节流。
