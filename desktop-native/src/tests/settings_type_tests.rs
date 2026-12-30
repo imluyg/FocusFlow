@@ -356,6 +356,109 @@ fn other_inputs_cancel_the_clear_categories_arming() {
     }
 }
 
+/// 改搜索词会换掉整个设置列表：按旧列表下标记的选中行、悬停行与键盘焦点都必须清掉，
+/// 否则高亮落到新列表另一条设置上，回车还会改到用户没选中的那一项。
+#[test]
+fn changing_the_settings_search_clears_row_selection_and_keyboard_focus() {
+    let prod = crate::src_scan_util::prod_src();
+    let at = prod
+        .find("EditChangedRoute::SettingsSearch =>")
+        .expect("设置搜索分支不见了");
+    let tail = &prod[at..];
+    let end = tail
+        .find("EditChangedRoute::ClipSearch =>")
+        .expect("剪贴板搜索分支不见了");
+    let body = &tail[..end];
+    let changed = body
+        .find("if app.search != text {")
+        .expect("搜索词没有变化检测");
+    let updates = &body[changed..];
+    for needle in [
+        "app.scroll = 0;",
+        "app.sel = None;",
+        "app.hover = None;",
+        "app.kbd_focus = None;",
+    ] {
+        assert!(
+            updates.contains(needle),
+            "改搜索词没有清掉按旧下标记的状态：缺 {needle}"
+        );
+    }
+}
+
+/// 剪贴板收藏的“重命名”也是行内 EDIT：滚轮先把列表滚走的话，编辑框会停在旧行上，
+/// Enter 却还按原 snippet id 改名。滚轮和滑块拖动都必须先提交并收起这一笔。
+#[test]
+fn wheel_and_scrollbar_drag_commit_an_open_inline_edit_before_scrolling() {
+    let prod = crate::src_scan_util::prod_src();
+    let at = prod
+        .find("WM_MOUSEWHEEL =>")
+        .expect("WM_MOUSEWHEEL 分支不见了");
+    let tail = &prod[at..];
+    let end = tail.find("WM_SETFOCUS =>").expect("WM_SETFOCUS 分支不见了");
+    let wheel = &tail[..end];
+    let clip = wheel
+        .find("if app.view == V_CLIPBOARD {")
+        .expect("剪贴板页滚轮分支不见了");
+    let clip_body = &wheel[clip..];
+    let commit = clip_body
+        .find("app.finish_edit(hwnd, true);")
+        .expect("剪贴板页滚轮前没有收掉行内编辑");
+    let scroll = clip_body.find("scroll_by(").expect("剪贴板滚轮不再滚列表");
+    assert!(
+        commit < scroll,
+        "必须先提交并收起收藏行内重命名，再滚动列表"
+    );
+
+    let at = prod
+        .find("pub(crate) fn begin_scroll_drag(&mut self, hwnd: HWND, px: f32, py: f32)")
+        .expect("begin_scroll_drag 不见了");
+    let body = &prod[at..at
+        + prod[at..]
+            .find("\n    }")
+            .expect("begin_scroll_drag 没收尾")];
+    let commit = body
+        .find("self.finish_edit(hwnd, true);")
+        .expect("拖滚动条前没有收掉行内编辑");
+    let start = body
+        .find("self.scroll_drag = Some(")
+        .expect("拖动状态没有写入");
+    assert!(
+        commit < start,
+        "拖滑块这一下不走 on_click，必须自己收掉行内编辑"
+    );
+}
+
+/// 设置页的自绘确认框是模态：滚轮不能透过遮罩滚背后的设置列表。
+#[test]
+fn settings_confirmation_modal_swallows_mouse_wheel() {
+    let prod = crate::src_scan_util::prod_src();
+    let at = prod
+        .find("WM_MOUSEWHEEL =>")
+        .expect("WM_MOUSEWHEEL 分支不见了");
+    let tail = &prod[at..];
+    let end = tail.find("WM_SETFOCUS =>").expect("WM_SETFOCUS 分支不见了");
+    let wheel = &tail[..end];
+    let gate = wheel
+        .find("if app.detail.is_some()")
+        .expect("滚轮的模态闸不见了");
+    let gate_tail = &wheel[gate..];
+    let gate_end = gate_tail
+        .find("return LRESULT(0);")
+        .expect("滚轮模态闸没收尾");
+    let gate_body = &gate_tail[..gate_end];
+    for flag in [
+        "app.cleanup_confirm",
+        "app.shot_cleanup.is_some()",
+        "app.restore_confirm.is_some()",
+    ] {
+        assert!(
+            gate_body.contains(flag),
+            "确认框打开时滚轮应被吞掉：缺 {flag}"
+        );
+    }
+}
+
 /// 行内编辑框只靠 Enter/Esc/点击外部收尾（宿主失焦不提交）。右键、标题栏点击和
 /// 从别的窗口切回主窗都会把焦点从编辑宿主拿走；这三条路必须像左键一样先提交并收起，
 /// 否则 EDIT 留在屏上却收不到键盘输入，Esc/Enter 也被 edit_target 挡住。

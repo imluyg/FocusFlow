@@ -1020,6 +1020,12 @@ pub(crate) unsafe extern "system" fn wndproc(
                         if app.search != text {
                             app.search = text;
                             app.scroll = 0;
+                            // 行选择与键盘焦点都是按**旧筛选结果**的下标记的。
+                            // 不改字只清滚动的话，同一个下标会落到新列表里另一条设置上：
+                            // 屏幕上亮错行，回车还会写到用户根本没选的那一项。
+                            app.sel = None;
+                            app.hover = None;
+                            app.kbd_focus = None;
                             unsafe {
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             }
@@ -1100,6 +1106,11 @@ pub(crate) unsafe extern "system" fn wndproc(
                 app.cats_clear_armed = false;
                 // 剪贴板管理页自己有列表：滚轮先给它，别被下面那条"非排行/设置页"的闸吞掉。
                 if app.view == V_CLIPBOARD {
+                    // 收藏页也可能开着行内重命名：滚轮滚走列表前先把这一笔提交掉，
+                    // 否则编辑框留在旧行上、回车仍改原 snippet，而屏幕上的行已经换了。
+                    if app.edit_target.is_some() {
+                        app.finish_edit(hwnd, true);
+                    }
                     let (cw, ch) = app.client_dip(hwnd);
                     let rows = clipboard_page::layout_for(cw, ch).rows;
                     app.clip_page
@@ -1112,6 +1123,10 @@ pub(crate) unsafe extern "system" fn wndproc(
                 // 弹窗打开时滚动归弹窗（它自己没内容可滚，直接吞掉）；
                 // 分析/插件的图表页没有可滚动的列表。
                 if app.detail.is_some()
+                    || app.cat_menu.is_some()
+                    || app.cleanup_confirm
+                    || app.shot_cleanup.is_some()
+                    || app.restore_confirm.is_some()
                     || !matches!(
                         app.view,
                         V_KEYS..=V_DEVICES | V_HANZI | V_PLUGINS | V_SETTINGS

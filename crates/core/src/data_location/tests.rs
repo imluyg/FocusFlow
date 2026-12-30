@@ -210,6 +210,59 @@ fn unusable_data_home_falls_back_to_app_dir() {
     assert!(paths::data_dir().is_dir());
 }
 
+/// 已存在但拒绝写入的目录：`create_dir_all` 仍回 Ok，不能据此就把它当成可用数据目录。
+/// 放行的话库/备份/截图全在主进程里写入失败，用户只看到历史不见了。
+#[cfg(windows)]
+#[test]
+fn an_existing_but_unwritable_data_home_falls_back_to_app_dir() {
+    let _lock = paths::test_app_dir_lock();
+    let app = paths::test_app_dir("dh_fallback_acl");
+    let blocked = app.path().join("blocked");
+    std::fs::create_dir_all(&blocked).unwrap();
+    struct AclGuard(std::path::PathBuf);
+    impl Drop for AclGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .args(["/remove:d", "*S-1-1-0"])
+                .output();
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .arg("/reset")
+                .output();
+        }
+    }
+    let _acl = AclGuard(blocked.clone());
+    let applied = std::process::Command::new("icacls")
+        .arg(&blocked)
+        .args(["/deny", "*S-1-1-0:(OI)(CI)(W)"])
+        .output();
+    if !applied.as_ref().is_ok_and(|o| o.status.success()) {
+        eprintln!("icacls 不可用，跳过（夹具做不出不可写目录）");
+        return;
+    }
+    // 前提：目录确实存在，但往里建文件会被拒。设不上就跳过，不让空跑骗人。
+    if std::fs::write(blocked.join("precondition.tmp"), b"x").is_ok() {
+        eprintln!("无法在临时目录上拒绝写入，跳过（ACL 可能被继承覆盖）");
+        return;
+    }
+    assert!(
+        std::fs::create_dir_all(&blocked).is_ok(),
+        "前提：目录已存在时 create_dir_all 本身回 Ok（这正是旧实现的盲点）"
+    );
+    configure_data_home(app.path(), &blocked.to_string_lossy());
+    assert_eq!(
+        paths::data_home(),
+        app.path().to_path_buf(),
+        "已存在但写不进去的数据目录必须回落，不能等库写失败才发现"
+    );
+    assert!(
+        paths::data_home_fallback_notice().is_some_and(|n| n.contains("不可用")),
+        "回落事实要能递给启动状态行，不能只有日志"
+    );
+    assert!(paths::data_dir().starts_with(app.path()));
+}
+
 #[test]
 fn copy_data_tree_moves_data_and_backup_but_not_program_files() {
     let _lock = paths::test_app_dir_lock();
@@ -824,6 +877,14 @@ fn validate_new_data_home_rejects_bad_choices_up_front() {
     write_file(&next.join("data/keep.db"), "k");
     assert!(validate_new_data_home(&src, &next).is_ok());
 
+    // 目标里 `data`/`backup` 若只是同名**普通文件**，不是搬运自己的目录：
+    // 放行的话真正复制时 create_dir_all/read_dir 会失败，数据仍留在旧目录。
+    let data_is_file = src.join("data_is_file");
+    write_file(&data_is_file.join("data"), "这是别的文件，不是目录");
+    let err =
+        validate_new_data_home(&src, &data_is_file).expect_err("同名普通文件必须当陌生内容拒绝");
+    assert!(err.contains("data"), "要说出撞上的名字: {err}");
+
     // src 真的被用上了：换一个源，同一个目标就不再是"套在自己里面"
     let elsewhere = src.join("elsewhere");
     write_file(&elsewhere.join("data/x.db"), "y");
@@ -852,10 +913,17 @@ fn an_unreadable_destination_is_not_reported_as_empty() {
         "空目录本来就该放行"
     );
     assert!(
-        strangers_verdict(Ok(vec!["data".to_string(), "backup".to_string()]), dst).is_ok(),
+        strangers_verdict(
+            Ok(vec![
+                ("data".to_string(), true),
+                ("backup".to_string(), true)
+            ]),
+            dst
+        )
+        .is_ok(),
         "data/backup 是搬运自己的产物，不该算无关内容"
     );
-    let many: Vec<String> = (0..9).map(|i| format!("z{i:0>2}")).collect();
+    let many: Vec<(String, bool)> = (0..9).map(|i| (format!("z{i:0>2}"), true)).collect();
     let msg = strangers_verdict(Ok(many), dst).expect_err("有陌生内容必须拒");
     assert!(
         !msg.contains("z06"),
@@ -874,11 +942,20 @@ fn an_unreadable_destination_is_not_reported_as_empty() {
 fn windows_spelling_of_data_and_backup_is_not_a_stranger() {
     let dst = std::path::Path::new("E:/wherever");
     assert!(
-        strangers_verdict(Ok(vec!["Data".to_string(), "BACKUP".to_string()]), dst).is_ok(),
+        strangers_verdict(
+            Ok(vec![
+                ("Data".to_string(), true),
+                ("BACKUP".to_string(), true)
+            ]),
+            dst
+        )
+        .is_ok(),
         "Windows 的 Data/BACKUP 就是 data/backup"
     );
     // 不能放宽成"名字像就放行"：data2 仍是陌生内容。
-    assert!(strangers_verdict(Ok(vec!["data2".to_string()]), dst).is_err());
+    assert!(strangers_verdict(Ok(vec![("data2".to_string(), true)]), dst).is_err());
+    // 同名文件不是子目录：即便叫 data/backup，也必须当陌生内容拒绝。
+    assert!(strangers_verdict(Ok(vec![("data".to_string(), false)]), dst).is_err());
 }
 
 /// 接线腿：校验必须把 `read_dir` 的**结果**交给判据，不许再把失败折成空名单。

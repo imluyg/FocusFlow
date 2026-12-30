@@ -494,7 +494,7 @@ fn resolve_data_home_for(app: &Path) -> PathBuf {
     // 而写 `..\Data` 这种相对形式的人也该有个明确的基准，不能取决于起始位置
     // （app_dir 的注释里就是为了防这个才在 release 下取 exe 目录的）。
     let candidate = expand_configured_dir(&configured, app);
-    match std::fs::create_dir_all(&candidate) {
+    match prepare_data_home(&candidate) {
         Ok(()) => candidate,
         Err(e) => {
             // 配置指向的目录用不了（移动盘没插、OneDrive 占位、权限不足、同名普通文件）
@@ -517,6 +517,37 @@ fn resolve_data_home_for(app: &Path) -> PathBuf {
             app.to_path_buf()
         }
     }
+}
+
+/// 确认配置的数据目录不仅存在，而且真的能往里落文件。
+///
+/// `create_dir_all` 对**已经存在**的目录直接回 `Ok`：即使 ACL 拒绝写入、目录只读、
+/// 或它其实是个同名普通文件被上层分支漏掉，也不会报错。只凭这一句接受目录，
+/// 后面的年度库/备份/截图全都会写失败，而用户只会看到「历史怎么没了」。
+/// 建一个唯一名字的临时文件来试写，成功即删；失败按不可用走回落与提示。
+fn prepare_data_home(candidate: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(candidate)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = candidate.join(format!(
+        ".focusflow-writable-probe-{}-{nonce}",
+        std::process::id()
+    ));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    drop(file);
+    if let Err(e) = std::fs::remove_file(&probe) {
+        // 删不掉不影响此目录能否使用；只是别静默留下一个看似用户文件的探针。
+        tracing::warn!(
+            "数据目录可写探测文件删不掉（{}）: {e} —— 目录仍按可用处理，可手动清理",
+            probe.display()
+        );
+    }
+    Ok(())
 }
 
 /// 本次进程有没有发生「配置的数据目录不可用、回落到程序目录」；有就说清换到了哪、为什么。

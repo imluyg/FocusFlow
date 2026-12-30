@@ -325,6 +325,11 @@ impl App {
         if !hit(thumb, x, y) {
             return false;
         }
+        // 按下滑块不会走 on_click，所以 on_click 开头那句“点外面先收掉行内编辑”
+        // 在这里也要做：否则列表被拖走，编辑框悬在旧行上，回车还改原目标。
+        if self.edit_target.is_some() {
+            self.finish_edit(hwnd, true);
+        }
         self.scroll_drag = Some(ScrollDrag {
             lane,
             track,

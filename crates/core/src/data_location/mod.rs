@@ -69,8 +69,16 @@ pub fn validate_new_data_home(src: &Path, dst: &Path) -> Result<(), String> {
     // 而且事后很难分清哪份是谁的。
     // 单个条目读不动也一并算"看不清这个目录"：那正是会漏掉一个陌生名字的地方。
     let listing = std::fs::read_dir(dst).and_then(|it| {
-        it.map(|entry| entry.map(|e| e.file_name().to_string_lossy().to_string()))
-            .collect::<Result<Vec<String>, std::io::Error>>()
+        it.map(|entry| {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            // 同名普通文件不是迁移子目录：后面 create_dir_all/read_dir 会在它上面失败，
+            // 而这里若只看名字就会放行，直到重启迁移时才留下半成品。
+            // 用跟随链接的 metadata：指向目录的 junction/符号链接仍是可用的子目录。
+            let is_dir = std::fs::metadata(entry.path())?.is_dir();
+            Ok((name, is_dir))
+        })
+        .collect::<Result<Vec<(String, bool)>, std::io::Error>>()
     });
     strangers_verdict(listing, dst)
 }
@@ -83,7 +91,7 @@ pub fn validate_new_data_home(src: &Path, dst: &Path) -> Result<(), String> {
 /// 而界面只会显示"已经安排好了"。刚 `create_dir_all` 成功、下一步就列不出来，
 /// 是受限 ACL、被杀软握着、或那个位置被同步盘换成了别的东西的真实形态 ⇒ 保守做法是停下来问。
 fn strangers_verdict(
-    listing: Result<Vec<String>, std::io::Error>,
+    listing: Result<Vec<(String, bool)>, std::io::Error>,
     dst: &Path,
 ) -> Result<(), String> {
     let names = match listing {
@@ -97,7 +105,8 @@ fn strangers_verdict(
     };
     let mut strangers: Vec<String> = names
         .into_iter()
-        .filter(|name| !is_migration_subdir(name))
+        .filter(|(name, is_dir)| !(is_migration_subdir(name) && *is_dir))
+        .map(|(name, _)| name)
         .collect();
     if strangers.is_empty() {
         return Ok(());
