@@ -285,6 +285,10 @@ impl App {
                             && data::can_reuse_snapshot(last_snap_key, key_now)
                         {
                             // 不查库、也不推卡片：这一拍的世界与前一份快照同一份。
+                            // 但配置刷新不能跟着省：暂停/空闲时没有新输入，下一拍若永远
+                            // 复用，设置页改的 `[listener] *`（以及外部改的 config.ini）
+                            // 就永远不会被 listener 重新读到。
+                            collect::refresh_config();
                             // 仍然推进节流钟，否则下一片的"距上次查询"会把这一拍算进去。
                             last_query = std::time::Instant::now();
                             continue;

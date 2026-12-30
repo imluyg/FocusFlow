@@ -281,6 +281,9 @@ impl App {
         // 不会把刚画上的新值盖回一拍。
         self.snap_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // 设置页里改的 `[listener] *` 写着"改完立即生效"：这里当场让 listener 重拍
+        // 原子配置，不等下一拍 WM_REFRESH（暂停/空闲时快照复用根本不会发那条消息）。
+        collect::refresh_config();
         let next = data::load(self.period.load(std::sync::atomic::Ordering::Relaxed));
         publish_floating(&next);
         // 数据变了（或刚改了设置），让卡片马上重画一帧，不用等它那一秒。

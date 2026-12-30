@@ -185,4 +185,22 @@ fn the_idle_tick_reuses_the_snapshot_before_querying_and_only_when_collecting() 
         flat.contains("last_snap_key=Some(key_now);"),
         "成功那一拍没更新指纹：下一拍会把刚查到的这一份又当成\"从没查过\""
     );
+
+    // 复用那一拍跳过的不只是查询，还有非复用路径事后经 WM_REFRESH 做的配置刷新。
+    // 暂停/空闲时 data_gen 不变，若复用分支不直接 refresh_config，设置页改的
+    // `[listener] *` 会一直停在旧原子快照上，直到下一次按键才生效。
+    let reuse_branch = &flat[reuse..load];
+    assert!(
+        reuse_branch.contains("collect::refresh_config();"),
+        "复用分支跳过了 WM_REFRESH 却不直接 refresh_config：[listener]* 改完不生效"
+    );
+    let msrc = include_str!("../app_misc.rs").replace("\r\n", "\n");
+    let mflat: String = msrc.chars().filter(|c| !c.is_whitespace()).collect();
+    let refresh_now = mflat
+        .find("pub(crate)fnrefresh_now(&mutself){")
+        .expect("refresh_now 不见了");
+    assert!(
+        mflat[refresh_now..refresh_now + 800].contains("collect::refresh_config();"),
+        "设置页改 [listener]* 后只重读快照、不刷新 listener 原子配置：界面显示已改、实际仍按旧过滤"
+    );
 }
