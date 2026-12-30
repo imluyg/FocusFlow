@@ -1501,6 +1501,62 @@ fn streaks_count_calendar_days_and_allow_today_to_be_empty_so_far() {
     assert_eq!(streaks(d("2027-01-01"), &days), (3, 3));
 }
 
+/// 库文件存在但 `hanzi_counts` 表还没建出来（空壳库/零字节备份/建表中途失败/手工 DROP）：
+/// 读接口应把它当作「还没有统计」而不是读库失败；写入要先补表再记账，
+/// 不能因为采集线程复用的旧连接一直报 no such table 而从此采不到。
+#[test]
+fn store_without_table_reads_as_empty_and_recovers_on_write() {
+    use super::store::{db_path, has_rows_before, query_period, query_totals, record_count};
+
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("hanzi_store_no_table");
+    let path = db_path();
+    std::fs::create_dir_all(path.parent().unwrap()).expect("建 data 目录");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("建一个能打开的空壳库");
+        conn.execute("CREATE TABLE unrelated(x INTEGER)", [])
+            .expect("先放一张别的表，文件存在但不含 hanzi_counts");
+    }
+    assert!(path.is_file(), "前提：库文件确实存在");
+
+    assert_eq!(
+        query_totals(&path, None, "2026-12-19").unwrap(),
+        None,
+        "缺表不是读库失败，应与库尚未生成一样视为暂无统计"
+    );
+    assert_eq!(
+        query_period(&path, None, "2026-12-19", 10).unwrap(),
+        None,
+        "周期统计同理"
+    );
+    assert!(!has_rows_before(&path, "2026-12-01").unwrap());
+
+    // 写入是第一次落数据：要自己补回表并成功记下。
+    record_count(&path, "2026-12-19", 9, "chrome.exe", 3).unwrap();
+    assert_eq!(
+        query_totals(&path, None, "2026-12-19").unwrap(),
+        Some((3, 1))
+    );
+
+    // 复用连接期间表被另一个连接删掉（被手工清过/被空壳库替换）。
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DROP TABLE hanzi_counts", []).unwrap();
+    }
+    assert_eq!(
+        query_totals(&path, None, "2026-12-19").unwrap(),
+        None,
+        "表被删后读取仍按暂无统计处理"
+    );
+    record_count(&path, "2026-12-20", 10, "wechat.exe", 4).unwrap();
+    assert_eq!(
+        query_totals(&path, Some("2026-12-20"), "2026-12-20").unwrap(),
+        Some((4, 1)),
+        "旧连接上缺表也要补表重试，采集才能恢复"
+    );
+    crate::db::connection::clear_aux_cache();
+}
+
 #[test]
 fn store_clear_before_and_clear_all_respect_the_boundary_and_keep_the_file() {
     use super::store::{

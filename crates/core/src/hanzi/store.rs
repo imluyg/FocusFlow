@@ -59,20 +59,14 @@ pub fn ensure_schema(path: &Path) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)
 }
 
-/// 给一个 `(本地日期 YYYY-MM-DD, 小时 0–23)` 记 `count` 个上屏汉字，立即提交。
-///
-/// 同一天/同一小时/同一应用的多次计数是累加。调用方保证 `count > 0`。
-pub fn record_count(
-    path: &Path,
+/// 把一行计数累加进调用方已经准备好的连接；表必须已经存在。
+fn insert_count(
+    conn: &Connection,
     day: &str,
     hour: u32,
     app: &str,
     count: u64,
 ) -> rusqlite::Result<()> {
-    if count == 0 {
-        return Ok(());
-    }
-    let conn = aux_conn(path, configure)?;
     conn.execute(
         "INSERT INTO hanzi_counts (day, hour, app, count) VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT(day, hour, app) DO UPDATE SET count = hanzi_counts.count + excluded.count",
@@ -84,6 +78,39 @@ pub fn record_count(
         ],
     )?;
     Ok(())
+}
+
+/// 给一个 `(本地日期 YYYY-MM-DD, 小时 0–23)` 记 `count` 个上屏汉字，立即提交。
+///
+/// 同一天/同一小时/同一应用的多次计数是累加。调用方保证 `count > 0`。
+/// 库文件在运行中被换成缺表的空壳时，这里会补建 `hanzi_counts` 后重试一次。
+pub fn record_count(
+    path: &Path,
+    day: &str,
+    hour: u32,
+    app: &str,
+    count: u64,
+) -> rusqlite::Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let conn = aux_conn(path, configure)?;
+    match insert_count(&conn, day, hour, app, count) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            // 采集线程会复用连接：库文件在运行中被换成一个缺表的空壳（或被手工清过）时，
+            // 连接本身不会自己补表。只有确认缺表才补建并重试；约束/磁盘/只读等真实错误
+            // 原样交回，不能靠重试把失败拖成成功。
+            if crate::db::connection::table_presence(&conn, "hanzi_counts")
+                == crate::db::connection::Presence::No
+            {
+                conn.execute_batch(SCHEMA)?;
+                insert_count(&conn, day, hour, app, count)
+            } else {
+                Err(first)
+            }
+        }
+    }
 }
 
 /// 清理接口共用的一步：库文件存在就借连接、补表（文件在但表被手工删过也能恢复），
@@ -165,6 +192,9 @@ pub fn query_totals(
         return Ok(None);
     }
     let conn = aux_conn(path, configure)?;
+    if table_missing_confirmed(&conn)? {
+        return Ok(None);
+    }
     let from = from_day.unwrap_or("");
     let row = conn.query_row(
         "SELECT COALESCE(SUM(count), 0), COUNT(DISTINCT day) FROM hanzi_counts \
@@ -187,6 +217,9 @@ pub fn query_period(
         return Ok(None);
     }
     let conn = aux_conn(path, configure)?;
+    if table_missing_confirmed(&conn)? {
+        return Ok(None);
+    }
     let from = from_day.unwrap_or("");
     let (total, active_days) = conn.query_row(
         "SELECT COALESCE(SUM(count), 0), COUNT(DISTINCT day) FROM hanzi_counts \
@@ -249,6 +282,17 @@ pub fn query_period(
         by_app,
         by_hour,
     }))
+}
+
+/// 库文件在、但 `hanzi_counts` 这张表还没有（空壳库、恢复的零字节备份、建表中途失败、
+/// 手工 DROP）：这不是读库失败，而是「还没有任何统计」。确认缺表返回 `true`；
+/// 表在返回 `false`；查询本身读不出来则把原因交回，不能折成空统计。
+fn table_missing_confirmed(conn: &Connection) -> anyhow::Result<bool> {
+    match crate::db::connection::table_presence(conn, "hanzi_counts") {
+        crate::db::connection::Presence::Yes => Ok(false),
+        crate::db::connection::Presence::No => Ok(true),
+        crate::db::connection::Presence::Unreadable(why) => Err(anyhow::anyhow!(why)),
+    }
 }
 
 /// 汉字统计库是不是**确认不存在**。`Path::is_file()` 把权限/IO/路径错误全折成
