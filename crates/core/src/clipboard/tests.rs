@@ -85,7 +85,7 @@ fn the_unicode_precheck_works_in_units() {
     assert_eq!(
         text_read_verdict(1, 6),
         TextReadVerdict::Ok,
-        "只有一个 NUL 的空串：读出来之后按空串跳过"
+        "只有一个 NUL 的空串：读出来之后按空文本继续尝试图片/文件"
     );
     assert_eq!(
         text_read_verdict(3, 6),

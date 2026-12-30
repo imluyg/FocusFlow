@@ -665,6 +665,19 @@ fn capture_opened(cfg: &CaptureConfig) {
     }
 }
 
+/// 文本这一路读到的结果能不能作为本次采集的唯一内容。
+///
+/// 返回 `None` 表示这条文本没有可用内容（读不出来、空串或纯空白），调用方必须继续
+/// 尝试后面的 PNG/DIB/Bitmap/文件格式；超限仍要返回 `Some(TextTooLarge)` 直接了结，
+/// 不能把一份超长文本落成图片（Excel 一类复制同时带文本与 DIB）。
+fn text_read_as_clip(reading: TextRead) -> Option<RawClip> {
+    match reading {
+        TextRead::Text(text) if !text.trim().is_empty() => Some(RawClip::Text(text)),
+        TextRead::TooLarge { units } => Some(RawClip::TextTooLarge { units }),
+        TextRead::Text(_) | TextRead::Unreadable => None,
+    }
+}
+
 /// 锁已持有：读序号、隐私格式、所有权，以及**一份**内容（文本 > 图片 > 文件）。
 /// 读取顺序就是优先级：Excel 单元格这类同时带文本与 DIB 的按文本收，不会一条变两条。
 unsafe fn read_locked() -> Option<(RawClip, HWND)> {
@@ -691,15 +704,10 @@ unsafe fn read_locked() -> Option<(RawClip, HWND)> {
         return None;
     }
     if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
-        match read_unicode_text() {
-            TextRead::Text(text) => return Some((RawClip::Text(text), owner)),
-            // 超限是"这一条文本"的结论，不是"读不出来"：立刻了结，别再落到
-            // 图片/文件那几路（Excel 一类复制同时带文本与 DIB，会把文字记成图）。
-            TextRead::TooLarge { units } => {
-                return Some((RawClip::TextTooLarge { units }, owner));
-            }
-            // 文本格式在、内容却读不出来：继续按图片/文件试，不因一次坏文本丢掉这次更新。
-            TextRead::Unreadable => {}
+        // 空串/纯空白文本与"读不出来"同路：继续按图片/文件试，别让一个空文本格式
+        // 挡住同一份剪贴板里真正的图片或文件。只有超限文本会在这里直接了结。
+        if let Some(clip) = text_read_as_clip(read_unicode_text()) {
+            return Some((clip, owner));
         }
     }
     let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
@@ -1014,4 +1022,27 @@ unsafe fn write_text_locked(wide: &[u16], bytes: usize) -> Result<(), WriteError
         return Err(WriteError::ClearedButFailed(format!("写入剪贴板失败：{e}")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 空串或纯空白 CF_UNICODETEXT 不是一条内容，必须让读取方继续尝试图片/文件格式；
+    /// 否则应用复制图片时顺手放一个空文本格式，整笔采集会被静默吞掉。超限文本相反，
+    /// 仍要直接了结，不能把一份过长文本落成图片。
+    #[test]
+    fn blank_unicode_text_falls_through_instead_of_blocking_other_formats() {
+        assert!(text_read_as_clip(TextRead::Text(String::new())).is_none());
+        assert!(text_read_as_clip(TextRead::Text(" \n\t ".to_string())).is_none());
+        assert!(text_read_as_clip(TextRead::Unreadable).is_none());
+        assert!(matches!(
+            text_read_as_clip(TextRead::Text("真实文本".to_string())),
+            Some(RawClip::Text(t)) if t == "真实文本"
+        ));
+        assert!(matches!(
+            text_read_as_clip(TextRead::TooLarge { units: 99 }),
+            Some(RawClip::TextTooLarge { units: 99 })
+        ));
+    }
 }
