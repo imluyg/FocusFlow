@@ -907,3 +907,98 @@ fn unreadable_hanzi_db_is_reported_as_incomplete_with_a_reason() {
     );
     crate::db::connection::clear_aux_cache();
 }
+
+/// 清理拍快照时写线程手里还攒着一批没落库的增量。
+///
+/// 旧实现先 `BEGIN IMMEDIATE` 占住写锁，再在锁里调 `snapshot_before_destructive`：
+/// `backup_database` 的 flush 永远等不到写线程回音，3 秒后报 Missed，快照里也少那批。
+/// 快照必须挪到拿锁之前；写线程的增量要真的进快照，且清理回执不能再带「少了最近一批」。
+#[test]
+fn cleanup_snapshot_with_a_pending_writer_batch_stays_complete() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("cleanup_pending_writer");
+    queries::invalidate_years_cache();
+
+    let year = Local::now().year();
+    let now_ts = Local::now().timestamp();
+    let old_dk = queries::day_key_of_date(Local::now().date_naive() - chrono::Days::new(400));
+
+    let w = crate::db::writer::DbWriter::start(std::time::Duration::from_secs(3600))
+        .expect("测试里写线程必须起得来");
+    crate::db::writer::register_panic_recovery(std::sync::Arc::clone(&w));
+    // 先落一批，把年度库与表结构建出来。
+    w.record("已落库", now_ts);
+    w.flush(true);
+    {
+        let conn = connection::open_rw(&paths::year_db_path(year)).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts(date_key, count) VALUES (?1, 3)",
+            [old_dk],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    // 这一批还只在内存里：清理的兜底快照必须把它一起带上。
+    w.record("待落库", now_ts + 1);
+
+    let report = cleanup_old_data(1);
+    w.stop_and_wait();
+    assert!(!report.incomplete(), "清理应正常完成: {report:?}");
+    assert_eq!(report.deleted, 1, "夹具前提：那行过期的应当被删掉");
+    assert!(
+        report.snapshot_warning.is_none(),
+        "快照不该少最近一批（写线程的 flush 被清理自己的写锁挡住）: {:?}",
+        report.snapshot_warning
+    );
+
+    let year_tag = format!("focusflow_{year}_");
+    let snap = std::fs::read_dir(paths::backup_dir())
+        .expect("备份目录该在")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .map(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with(&year_tag) && n.ends_with(".db")
+                })
+                .unwrap_or(false)
+        })
+        .expect("这一轮应产出年度库快照");
+    let snap_conn = connection::open_ro(&snap).expect("快照要打得开");
+    let in_snap: i64 = snap_conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM key_counts WHERE key_name = ?1",
+            ["待落库"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(in_snap > 0, "快照里必须含拍快照时还在内存里的那批按键");
+    let old_in_snap: i64 = snap_conn
+        .query_row(
+            "SELECT count FROM daily_counts WHERE date_key = ?1",
+            [old_dk],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_in_snap, 3, "快照要拍在删除过期行之前");
+
+    let live = connection::open_ro(&paths::year_db_path(year)).expect("活库要打得开");
+    let old_left: i64 = live
+        .query_row(
+            "SELECT count FROM daily_counts WHERE date_key = ?1",
+            [old_dk],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    assert_eq!(old_left, 0, "过期行应在快照之后被删掉");
+    let landed: i64 = live
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM key_counts WHERE key_name = ?1",
+            ["待落库"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(landed > 0, "备份前的 flush 必须把待落库那批真正写进年度库");
+}

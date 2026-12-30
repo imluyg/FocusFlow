@@ -182,6 +182,55 @@ fn stale_key_log_count(conn: &Connection, cutoff_dk: i64) -> anyhow::Result<i64>
     }
 }
 
+/// 过期行的指纹：各表过期行数与数值列之和，外加暂存明细的条数/时间戳和。
+///
+/// 清理的快照现在是**拿写锁之前**拍的（拿着写锁拍会让写线程的 flush 进不来，3 秒后
+/// 误报「快照少最近一批」，快照本身也不含那批）。拿锁后必须重新问一遍：若与快照前的
+/// 指纹不同，说明快照之后又写进了新的过期行/增量，那些数据不在快照里，本年度就
+/// 不能删 —— 宁可报未完成留给下一轮，也不能删掉没有退路的数据。
+fn stale_fingerprint(conn: &Connection, cutoff_dk: i64) -> anyhow::Result<Vec<i64>> {
+    let mut fp: Vec<i64> = Vec::new();
+    for table in DATA_TABLES {
+        let cols = value_cols(table);
+        let sums = cols
+            .iter()
+            .map(|c| format!("COALESCE(SUM({c}),0)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT COUNT(*), {sums} FROM {table} WHERE date_key < ?1");
+        let mut stmt = conn.prepare(&sql)?;
+        let row = stmt.query_row([cutoff_dk], |r| {
+            let mut vals = Vec::with_capacity(cols.len() + 1);
+            for i in 0..=cols.len() {
+                vals.push(r.get::<_, i64>(i)?);
+            }
+            Ok(vals)
+        })?;
+        fp.extend(row);
+    }
+    match connection::table_presence(conn, "key_log") {
+        connection::Presence::No => {
+            fp.push(0);
+            fp.push(0);
+        }
+        connection::Presence::Unreadable(why) => {
+            anyhow::bail!("问不出暂存表 key_log 是否存在: {why}");
+        }
+        connection::Presence::Yes => {
+            let (n, ts): (i64, i64) = conn.query_row(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM(timestamp),0) FROM key_log WHERE {KEY_LOG_LOCAL_DAY_KEY} < ?1"
+                ),
+                [cutoff_dk],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            fp.push(n);
+            fp.push(ts);
+        }
+    }
+    Ok(fp)
+}
+
 /// 这个年度库里是不是已经没有任何数据行了：六张聚合表 + 待聚合的暂存明细 key_log。
 ///
 /// key_log 里还有明细时不能当作空库去清导入指纹：那些明细下一次启动会聚合成数据，
@@ -222,14 +271,24 @@ pub fn cleanup_old_data(keep_days: i64) -> CleanupReport {
     let cutoff_day = queries::day_key_to_date(cutoff_dk).map(|d| d.format("%Y-%m-%d").to_string());
     // 读数要说"删到哪天"，那一天就是这里算出来的这一枚序号：把它交给报告，别让读的那处再算一遍
     report.cutoff_key = cutoff_dk;
-    // 快照只在「确实有过期行要删」的那一年、且在本轮任何 DELETE 之前做一次：
+    // 快照只在「确实有过期行要删」时、且在本轮任何 DELETE 之前做一次：
     // backup_database 本来就覆盖全部年度库与附属库，所以这一次快照足以兜住
-    // 之后所有年份的删除。反过来，先抢在循环外无条件备份会让「其实没什么可删」
-    // 的清理白写一套快照，挤掉 max_backups 的近期名额。
-    let mut snapshotted = false;
+    // 之后所有年份的删除。反过来，先无条件备份会让「其实没什么可删」的清理
+    // 白写一套快照，挤掉 max_backups 的近期名额。
+    //
+    // **快照必须在拿任何写锁之前拍**：`backup_database` 会先等写线程把内存里的
+    // 增量 flush 进库；若此时清理已经 BEGIN IMMEDIATE，写线程永远写不进来，
+    // flush 只能等满 3 秒报 Missed，快照也少掉那一批。因此先只读探测一遍记下
+    // 过期行指纹，再拍快照；下面拿到写锁后重新核对，指纹变了就放弃该年度。
+    struct YearPlan {
+        year: i32,
+        pre_fingerprint: Option<Vec<i64>>,
+    }
     let Some(years) = years_or_record(&mut report) else {
         return report;
     };
+    let mut plans: Vec<YearPlan> = Vec::new();
+    let mut need_snapshot = false;
     for year in years {
         let path = paths::year_db_path(year);
         // 探测之前先补齐表结构：`min_stale_date_key` 要遍历 DATA_TABLES 全部六张表，
@@ -251,9 +310,69 @@ pub fn cleanup_old_data(keep_days: i64) -> CleanupReport {
             report.failed_years.push(year);
             continue;
         }
-        // 探测必须发生在 BEGIN IMMEDIATE 之后：事务外先查后删之间，写入线程仍可
-        // 把过期增量落进库，那一行就会被「无快照删除」掉。拿到写锁后再探测，
-        // 探测结果与随后的 DELETE 之间就不可能有别人插队。
+        let stale = match min_stale_date_key(&conn, cutoff_dk) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("{year} 年库探测失败，本年度未清理: {e}");
+                report.failed_years.push(year);
+                continue;
+            }
+        };
+        let stale_keylog = match stale_key_log_count(&conn, cutoff_dk) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!("{year} 年暂存明细探测失败，本年度未清理: {e}");
+                report.failed_years.push(year);
+                continue;
+            }
+        };
+        let pre_fingerprint = if stale.is_some() || stale_keylog > 0 {
+            match stale_fingerprint(&conn, cutoff_dk) {
+                Ok(fp) => {
+                    need_snapshot = true;
+                    Some(fp)
+                }
+                Err(e) => {
+                    tracing::error!("{year} 年库算不出过期数据指纹，本年度未清理: {e}");
+                    report.failed_years.push(year);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        plans.push(YearPlan {
+            year,
+            pre_fingerprint,
+        });
+    }
+    if need_snapshot {
+        if let Some(w) = snapshot_before_destructive("cleanup_old_data") {
+            // 只记第一次：后面的年份共用这一轮快照，重复贴同一句只会淹没结论
+            if report.snapshot_warning.is_none() {
+                report.snapshot_warning = Some(w);
+            }
+        }
+    }
+    let snapshotted = need_snapshot;
+    for plan in plans {
+        let year = plan.year;
+        let path = paths::year_db_path(year);
+        let conn = match connection::open_rw(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("{year} 年库打不开，本年度未清理: {e}");
+                report.failed_years.push(year);
+                continue;
+            }
+        };
+        if let Err(e) = connection::ensure_schema(&conn, year) {
+            tracing::error!("{year} 年库补表结构失败，本年度未清理: {e}");
+            report.failed_years.push(year);
+            continue;
+        }
+        // 探测必须发生在 BEGIN IMMEDIATE 之后：快照与拿锁之间写入线程仍可能
+        // 落进过期增量。拿到写锁后再探测并与快照前的指纹核对，变了就不删。
         if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE") {
             tracing::error!("{year} 年库拿不到写锁，本年度未清理: {e}");
             report.failed_years.push(year);
@@ -283,14 +402,22 @@ pub fn cleanup_old_data(keep_days: i64) -> CleanupReport {
             }
         };
         if stale.is_some() || stale_keylog > 0 {
-            if !snapshotted {
-                if let Some(w) = snapshot_before_destructive("cleanup_old_data") {
-                    // 只记第一次：后面的年份共用这一轮快照，重复贴同一句只会淹没结论
-                    if report.snapshot_warning.is_none() {
-                        report.snapshot_warning = Some(w);
-                    }
+            let fp_now = match stale_fingerprint(&conn, cutoff_dk) {
+                Ok(fp) => fp,
+                Err(e) => {
+                    tracing::error!("{year} 年库算不出过期数据指纹，本年度未清理: {e}");
+                    let _ = conn.execute_batch("ROLLBACK");
+                    report.failed_years.push(year);
+                    continue;
                 }
-                snapshotted = true;
+            };
+            if plan.pre_fingerprint.as_deref() != Some(fp_now.as_slice()) {
+                tracing::error!(
+                    "{year} 年库的过期数据在快照之后又有写入或变化，本年度不清理（不能删掉快照里没有的数据），留待下一轮"
+                );
+                let _ = conn.execute_batch("ROLLBACK");
+                report.failed_years.push(year);
+                continue;
             }
             if stale.is_some() {
                 for table in DATA_TABLES {
