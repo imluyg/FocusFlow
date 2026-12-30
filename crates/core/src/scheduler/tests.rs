@@ -1012,6 +1012,42 @@ fn a_backward_clock_jump_does_not_refire_todays_task() {
     );
 }
 
+/// daily 的 last_run 可能是改系统时区前写下的带偏移 RFC3339。判断"今天跑过没有"
+/// 必须先把绝对时刻换算到当前本地时区再取日期；直接拿记录时区的墙上日期与今天比，
+/// 两个偏移下的日期不可比，会跳过当天或跨日重跑。
+#[test]
+fn daily_last_run_date_is_converted_to_current_local_timezone() {
+    use chrono::{FixedOffset, Utc};
+    let now = Local.with_ymd_and_hms(2026, 10, 2, 9, 0, 0).unwrap();
+    let last_utc = Utc.with_ymd_and_hms(2026, 10, 1, 10, 30, 0).unwrap();
+    let last_local = last_utc.with_timezone(&Local);
+    // 选一个与当前本地偏移不同的偏移来写同一条绝对时刻：旧实现会拿这个偏移的
+    // 墙上日期去和当前日期比，必错。
+    let local_off = last_local.offset().local_minus_utc();
+    let off_secs = if local_off == 14 * 3600 {
+        -12 * 3600
+    } else {
+        14 * 3600
+    };
+    let offset = FixedOffset::east_opt(off_secs).expect("合法固定偏移");
+    let stamp = last_utc.with_timezone(&offset).to_rfc3339();
+    assert_eq!(
+        last_run_wall_time(&stamp),
+        Some(last_local.naive_local()),
+        "带偏移的 last_run 要换算到当前本地时区的墙上时间"
+    );
+    let t = ScheduledTask {
+        last_run: Some(stamp),
+        ..daily_task("09:00")
+    };
+    let expected_run = last_local.date_naive() < now.date_naive();
+    assert_eq!(
+        matches!(run_check(&t, &now), RunDecision::Run),
+        expected_run,
+        "daily 应只比较换算到当前本地时区后的日期"
+    );
+}
+
 /// interval 跨过午夜后仍要看配置的间隔，不能因为日期变了就立刻再跑。
 ///
 /// 复现：全天窗口 `00:00-23:59|60`，上一次 10-01 23:30 运行；到 10-02 00:00 实际只过了

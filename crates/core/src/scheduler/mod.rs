@@ -662,13 +662,17 @@ fn parse_clock_number(s: &str) -> Option<i64> {
     digits_only(s)
 }
 
-/// 一条 `last_run` 所记录的本地墙上时间。
+/// 一条 `last_run` 在**当前本地时区**下的墙上时间。
 ///
-/// 新写入是带本地偏移的 RFC3339（能回绝对时刻）；旧库里是定长 `%Y-%m-%d %H:%M:%S`。
+/// 新写入是带偏移的 RFC3339（能回绝对时刻）；旧库里是定长 `%Y-%m-%d %H:%M:%S`。
 /// daily 只问日期、once 只问有没有跑过，两处都要能读新旧两种格式。
+///
+/// 带偏移的记录必须先换算到当前 `Local` 再取日期，不能直接用记录时区的墙上时间：
+/// 用户改系统时区或夏令时切换后，两个偏移下的日期不可比 —— 拿旧偏移的日期和
+/// 今天比，会让 daily 任务误判"今天已经跑过"（跳过当天）或"跨日了"（多跑一次）。
 fn last_run_wall_time(raw: &str) -> Option<NaiveDateTime> {
     if let Ok(at) = DateTime::parse_from_rfc3339(raw) {
-        return Some(at.naive_local());
+        return Some(at.with_timezone(&Local).naive_local());
     }
     NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S").ok()
 }
