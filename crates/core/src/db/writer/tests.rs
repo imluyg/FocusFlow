@@ -39,9 +39,11 @@ fn the_today_totals_sql_has_exactly_one_copy() {
     src.push_str(&include_str!("recovery.rs").replace("\r\n", "\n"));
     let prod = &src[..];
     for needle in [
-        "COALESCE(SUM(count), 0)",
-        "COALESCE(SUM(seconds), 0)",
+        "COALESCE(SUM({count}), 0)",
+        "COALESCE(SUM({seconds}), 0)",
         "FROM daily_counts WHERE date_key",
+        "count = queries::POSITIVE_COUNT",
+        "seconds = queries::POSITIVE_SECONDS",
     ] {
         assert_eq!(
             prod.matches(needle).count(),

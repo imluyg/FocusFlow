@@ -1205,6 +1205,8 @@ pub fn touch_snippet(id: i64) -> Result<(), String> {
 pub fn stats(window_days: i64) -> Result<ClipStats, String> {
     let window_days = window_days.clamp(1, 3650);
     let conn = open().map_err(|e| format!("打开剪贴板库失败：{e}"))?;
+    // clipboard_daily 没有非负约束：手改/坏导入留下的负数行不能抵小统计，也不能进来源榜。
+    let positive_count = "CASE WHEN count > 0 THEN count ELSE 0 END";
     let today_date = chrono::Local::now().date_naive();
     let today = today_date.format("%Y-%m-%d").to_string();
     // "最近 N 天"是**日历日**，含今天：今天 + 往前 N-1 天。用 `- N` 会多算一天
@@ -1214,7 +1216,7 @@ pub fn stats(window_days: i64) -> Result<ClipStats, String> {
     let ledger_since = window_since_day(today_date, LEDGER_DAYS);
     let today_count: i64 = conn
         .query_row(
-            "SELECT COALESCE(SUM(count), 0) FROM clipboard_daily WHERE day=?1",
+            &format!("SELECT COALESCE(SUM({positive_count}), 0) FROM clipboard_daily WHERE day=?1"),
             [&today],
             |r| r.get(0),
         )
@@ -1223,7 +1225,10 @@ pub fn stats(window_days: i64) -> Result<ClipStats, String> {
     // 台账行；只写 `day>=since` 的话它们会永远算进「最近 N 天」，而且到了那天还会再算一遍。
     let window_count: i64 = conn
         .query_row(
-            "SELECT COALESCE(SUM(count), 0) FROM clipboard_daily WHERE day>=?1 AND day<=?2",
+            &format!(
+                "SELECT COALESCE(SUM({positive_count}), 0) FROM clipboard_daily \
+                 WHERE day>=?1 AND day<=?2"
+            ),
             [&since, &today],
             |r| r.get(0),
         )
@@ -1232,7 +1237,10 @@ pub fn stats(window_days: i64) -> Result<ClipStats, String> {
     // 仍在表里，但标签说的是近一年。
     let total_copies: i64 = conn
         .query_row(
-            "SELECT COALESCE(SUM(count), 0) FROM clipboard_daily WHERE day>=?1 AND day<=?2",
+            &format!(
+                "SELECT COALESCE(SUM({positive_count}), 0) FROM clipboard_daily \
+                 WHERE day>=?1 AND day<=?2"
+            ),
             [&ledger_since, &today],
             |r| r.get(0),
         )
@@ -1248,11 +1256,13 @@ pub fn stats(window_days: i64) -> Result<ClipStats, String> {
         )
         .map_err(|e| format!("读剪贴板统计失败：{e}"))?;
     let per_app = {
+        let sql = format!(
+            "SELECT source_app, SUM({positive_count}) AS cnt FROM clipboard_daily \
+             WHERE day>=?1 AND day<=?2 GROUP BY source_app HAVING cnt > 0 \
+             ORDER BY cnt DESC LIMIT 5"
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT source_app, SUM(count) FROM clipboard_daily
-                 WHERE day>=?1 AND day<=?2 GROUP BY source_app ORDER BY 2 DESC LIMIT 5",
-            )
+            .prepare(&sql)
             .map_err(|e| format!("读剪贴板来源失败：{e}"))?;
         let rows = stmt
             .query_map([&since, &today], |r| {

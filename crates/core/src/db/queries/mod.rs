@@ -38,6 +38,17 @@ pub use years::{
 /// `gui.default_period` 现在都没有读点了），不设上界时 `NaiveDate - Days` 越界会 panic。
 pub const MAX_QUERY_DAYS: i64 = 36_500;
 
+/// 聚合表里次数列逐行钳到 0 的 SQL 表达式。
+///
+/// `daily_counts` / `hourly_counts` / `key_counts` / `device_key_counts` 与
+/// `device_counts` 一样没有非负约束：手改、坏导入或旧备份可能留下 0/负数行。
+/// 与 `app_usage.seconds`、`device_counts.count` 已有的钳零口径一致——负数不能抵掉
+/// 别的日子/别的键，钳成 0 的行也不进榜。
+pub(super) const POSITIVE_COUNT: &str = "CASE WHEN count > 0 THEN count ELSE 0 END";
+
+/// 同上，`daily_counts.seconds` 的活跃秒数列。
+pub(super) const POSITIVE_SECONDS: &str = "CASE WHEN seconds > 0 THEN seconds ELSE 0 END";
+
 /// 把外部传入的天数收敛到可安全参与日期运算的区间 `1..=MAX_QUERY_DAYS`。
 pub fn clamp_query_days(days: i64) -> i64 {
     days.clamp(1, MAX_QUERY_DAYS)
@@ -202,14 +213,16 @@ fn query_today_count_checked() -> (i64, Option<String>) {
             // 没有这张表＝这个库还没有任何统计（首启 / 刚建库）：0 是答案，不是失败
             connection::Presence::No => YearRead::NoTable,
             connection::Presence::Unreadable(why) => YearRead::Unreadable(why),
-            connection::Presence::Yes => match conn.query_row(
-                "SELECT COALESCE(SUM(count), 0) FROM daily_counts WHERE date_key = ?1",
-                [dk],
-                |r| r.get::<_, i64>(0),
-            ) {
-                Ok(v) => YearRead::Read(v),
-                Err(e) => YearRead::Unreadable(format!("查询失败: {e}")),
-            },
+            connection::Presence::Yes => {
+                let sql = format!(
+                    "SELECT COALESCE(SUM({POSITIVE_COUNT}), 0) FROM daily_counts \
+                     WHERE date_key = ?1"
+                );
+                match conn.query_row(&sql, [dk], |r| r.get::<_, i64>(0)) {
+                    Ok(v) => YearRead::Read(v),
+                    Err(e) => YearRead::Unreadable(format!("查询失败: {e}")),
+                }
+            }
         }
     });
     let shape = |why: String| format!("{year} 年库今日计数读不出来: {why}");
@@ -516,11 +529,10 @@ fn daily_total_in_conn(conn: &Connection, cond: &str, params: &[i64]) -> YearRea
         connection::Presence::Yes => {}
     }
     let where_clause = where_clause_of(cond);
-    match conn.query_row(
-        &format!("SELECT COALESCE(SUM(count), 0) FROM daily_counts{where_clause}"),
-        rusqlite::params_from_iter(params.iter()),
-        |r| r.get::<_, i64>(0),
-    ) {
+    let sql = format!("SELECT COALESCE(SUM({POSITIVE_COUNT}), 0) FROM daily_counts{where_clause}");
+    match conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+        r.get::<_, i64>(0)
+    }) {
         Ok(v) => YearRead::Read(v),
         Err(e) => YearRead::Unreadable(format!("汇总这一窗口的次数时读不出来: {e}")),
     }
@@ -560,16 +572,21 @@ fn query_stats_in_conn(
         YearRead::Unreadable(why) => return YearRead::Unreadable(why),
     };
     let where_clause = where_clause_of(cond);
-    let (agg, group_clause, order) = if group {
-        (
-            "SUM(count) as cnt",
-            " GROUP BY key_name",
-            "ORDER BY cnt DESC",
-        )
+    let select_expr = if group {
+        format!("SUM({POSITIVE_COUNT})")
     } else {
-        ("count", "", "ORDER BY count DESC")
+        POSITIVE_COUNT.to_string()
     };
-    let sql = format!("SELECT key_name, {agg} FROM key_counts{where_clause}{group_clause} {order}");
+    let group_clause = if group {
+        format!(" GROUP BY key_name HAVING {select_expr} > 0")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT key_name, {select_expr} AS cnt FROM key_counts{where_clause}{group_clause} \
+         ORDER BY cnt DESC"
+    );
+    // 单日那一支（无 GROUP BY）没有 HAVING：钳成 0 的键在 Rust 侧滤掉，不进榜也不占名次。
     let map: HashMap<String, i64> = {
         let mapper = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
         let rows = match conn.prepare(&sql) {
@@ -581,7 +598,7 @@ fn query_stats_in_conn(
             Err(e) => Err(e),
         };
         match rows {
-            Ok(list) => list.into_iter().collect(),
+            Ok(list) => list.into_iter().filter(|(_, count)| *count > 0).collect(),
             Err(e) => {
                 tracing::error!("key_counts 查询失败 ({sql}): {e}");
                 return YearRead::Unreadable(format!("键名榜读不出来: {e}"));

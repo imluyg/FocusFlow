@@ -445,7 +445,9 @@ pub(super) fn device_key_rows(
             }
             let n = ids.len();
             let sql = format!(
-                "SELECT key_name, SUM(count) FROM device_key_counts WHERE device_id IN ({}) AND date_key >= ?{} AND date_key <= ?{} GROUP BY key_name",
+                "SELECT key_name, SUM({POSITIVE_COUNT}) AS cnt FROM device_key_counts \
+                 WHERE device_id IN ({}) AND date_key >= ?{} AND date_key <= ?{} \
+                 GROUP BY key_name HAVING cnt > 0",
                 in_placeholders(n),
                 n + 1,
                 n + 2
@@ -475,7 +477,8 @@ pub(super) fn device_key_rows(
             Ok(YearRead::NoTable) => {}
             Ok(YearRead::Read(list)) => {
                 for (name, n) in list {
-                    *merged.entry(name).or_insert(0) += n;
+                    // SQL 已逐行钳零；这里再兜一次，负面行不能抵掉其他年份的有效键。
+                    *merged.entry(name).or_insert(0) += n.max(0);
                 }
             }
         }

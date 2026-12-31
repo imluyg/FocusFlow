@@ -1649,6 +1649,42 @@ fn the_total_copies_line_names_the_one_year_ledger_not_a_lifetime_total() {
     );
 }
 
+/// clipboard_daily 没有非负约束：手改/坏导入留下的负数行不能抵小今日/窗口/近一年统计，
+/// 也不能自己占住来源榜（与 app_usage、device_counts 的钳零口径一致）。
+#[test]
+fn negative_ledger_rows_do_not_cancel_valid_copy_counts() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("clip_negative_ledger");
+    init_db().unwrap();
+    ingest("今天的一次复制", "explorer.exe", now_ms()).unwrap();
+    let today = chrono::Local::now()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+    {
+        let conn = open().unwrap();
+        conn.execute(
+            "INSERT INTO clipboard_daily(day, source_app, count) VALUES (?1, 'good.exe', 3)",
+            [&today],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO clipboard_daily(day, source_app, count) VALUES (?1, 'bad.exe', -9)",
+            [&today],
+        )
+        .unwrap();
+    }
+    let s = stats(7).unwrap();
+    assert_eq!(s.today, 4, "今日 = 1 + 3，负数行按 0: {s:?}");
+    assert_eq!(s.window_count, 4);
+    assert_eq!(s.total_copies, 4);
+    assert_eq!(
+        s.per_app,
+        vec![("good.exe".to_string(), 3), ("explorer.exe".to_string(), 1)],
+        "只有负数行的来源不能进榜，有效来源也不该被抵小"
+    );
+}
+
 /// 未来日期的台账行（墙钟曾在错误的年份上待过一阵）不许算进任何「最近 N 天」。
 ///
 /// `day >= since` 对未来行永远成立；没有上界时它们会永久撑大窗口，直到那个日期

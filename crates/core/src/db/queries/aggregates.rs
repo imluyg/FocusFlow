@@ -77,13 +77,11 @@ pub(super) fn query_daily_window_in_conn(
         connection::Presence::Unreadable(why) => return YearRead::Unreadable(why),
         connection::Presence::Yes => {}
     }
-    read_pairs(
-        conn,
-        "SELECT date_key, count FROM daily_counts WHERE date_key >= ?1 AND date_key <= ?2",
-        start_dk,
-        end_dk,
-        "每日计数读不出来",
-    )
+    let sql = format!(
+        "SELECT date_key, {POSITIVE_COUNT} AS cnt FROM daily_counts \
+         WHERE date_key >= ?1 AND date_key <= ?2"
+    );
+    read_pairs(conn, &sql, start_dk, end_dk, "每日计数读不出来")
 }
 
 /// 单库读窗口内的每小时合计 `(hour, SUM(count))`。
@@ -97,14 +95,11 @@ pub(super) fn query_hourly_window_in_conn(
         connection::Presence::Unreadable(why) => return YearRead::Unreadable(why),
         connection::Presence::Yes => {}
     }
-    read_pairs(
-        conn,
-        "SELECT hour, SUM(count) FROM hourly_counts \
-         WHERE date_key >= ?1 AND date_key <= ?2 GROUP BY hour",
-        start_dk,
-        end_dk,
-        "每小时计数读不出来",
-    )
+    let sql = format!(
+        "SELECT hour, SUM({POSITIVE_COUNT}) AS cnt FROM hourly_counts \
+         WHERE date_key >= ?1 AND date_key <= ?2 GROUP BY hour HAVING cnt > 0"
+    );
+    read_pairs(conn, &sql, start_dk, end_dk, "每小时计数读不出来")
 }
 
 /// 单库读窗口内的 `(date_key, hour, SUM(count))`：节奏网格要**按天**保留小时，
@@ -122,8 +117,10 @@ pub(super) fn query_hourly_grid_in_conn(
         connection::Presence::Unreadable(why) => return YearRead::Unreadable(why),
         connection::Presence::Yes => {}
     }
-    let sql = "SELECT date_key, hour, SUM(count) FROM hourly_counts \
-               WHERE date_key >= ?1 AND date_key <= ?2 GROUP BY date_key, hour";
+    let sql = format!(
+        "SELECT date_key, hour, SUM({POSITIVE_COUNT}) AS cnt FROM hourly_counts \
+         WHERE date_key >= ?1 AND date_key <= ?2 GROUP BY date_key, hour HAVING cnt > 0"
+    );
     let mapper = |r: &rusqlite::Row<'_>| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -131,7 +128,7 @@ pub(super) fn query_hourly_grid_in_conn(
             r.get::<_, i64>(2)?,
         ))
     };
-    let rows = match conn.prepare(sql) {
+    let rows = match conn.prepare(&sql) {
         Ok(mut stmt) => stmt
             .query_map(rusqlite::params![start_dk, end_dk], mapper)
             .and_then(|rows| rows.collect::<Result<Vec<_>, rusqlite::Error>>()),
@@ -162,13 +159,11 @@ pub(super) fn query_daily_seconds_window_in_conn(
         connection::Presence::Unreadable(why) => return YearRead::Unreadable(why),
         connection::Presence::Yes => {}
     }
-    read_pairs(
-        conn,
-        "SELECT date_key, seconds FROM daily_counts WHERE date_key >= ?1 AND date_key <= ?2",
-        start_dk,
-        end_dk,
-        "每日活跃秒数读不出来",
-    )
+    let sql = format!(
+        "SELECT date_key, {POSITIVE_SECONDS} AS sec FROM daily_counts \
+         WHERE date_key >= ?1 AND date_key <= ?2"
+    );
+    read_pairs(conn, &sql, start_dk, end_dk, "每日活跃秒数读不出来")
 }
 
 /// 一趟窗口读回来的缺读：`(哪一年, 那句点名的话)`。
@@ -291,7 +286,8 @@ fn read_daily_pair_of(
     };
     for (dk, c) in pairs {
         if let Some(e) = daily_map.get_mut(&dk) {
-            *e += c;
+            // 钳零在 SQL 里已经做了；这里再兜一次，任何新的读数入口都不能把负数带回序列。
+            *e += c.max(0);
         }
     }
 
@@ -513,6 +509,8 @@ pub fn hourly_stats_totals(target_date: Option<chrono::NaiveDate>) -> HourlyTota
             for (h, c) in list {
                 // 越界的小时值历史上真存过，这一问是承重的（与窗口那一问同一道闸）
                 if (0..24).contains(&h) {
+                    // 负数行只可能来自手改/坏导入/旧备份：与窗口那一问同一把钳零尺子。
+                    let c = c.max(0);
                     hours[h as usize] += c;
                     rhythm[wd][h as usize] += c;
                 }

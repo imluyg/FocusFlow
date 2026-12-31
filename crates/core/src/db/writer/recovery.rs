@@ -283,12 +283,15 @@ pub(super) fn today_landed_totals(today_dk: i64) -> Option<(i64, i64)> {
             return None;
         }
     };
-    match conn.query_row(
-        "SELECT COALESCE(SUM(count), 0), COALESCE(SUM(seconds), 0) \
+    let sql = format!(
+        "SELECT COALESCE(SUM({count}), 0), COALESCE(SUM({seconds}), 0) \
          FROM daily_counts WHERE date_key = ?1",
-        [today_dk],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-    ) {
+        count = queries::POSITIVE_COUNT,
+        seconds = queries::POSITIVE_SECONDS
+    );
+    match conn.query_row(&sql, [today_dk], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    }) {
         Ok(v) => Some(v),
         Err(e) => {
             tracing::error!("今日库值读不出来（date_key={today_dk}）: {e}");
