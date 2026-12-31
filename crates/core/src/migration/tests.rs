@@ -1381,6 +1381,92 @@ fn reimporting_only_new_active_seconds_does_not_double_the_key_counts() {
     );
 }
 
+/// 旧版本写下的导入标记（只有大小+mtime，没有 content_hash）命中「源没变」时，
+/// 仍必须先把活跃时长按 MAX 并进来：旧版本那一轮可能还没把时长搬进已有年库。
+/// 旧实现先早退再合并，升级后重导同一份源，那段活跃时长永远补不回来。
+#[test]
+fn a_legacy_marker_skip_still_merges_active_seconds() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("legacy_marker_active_seconds");
+    let year = 2023i32;
+    let src_dir = _dir.path().join("old");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join(format!("focusflow_{year}.db"));
+    {
+        let c = Connection::open(&src).unwrap();
+        c.execute_batch(
+            "CREATE TABLE key_log (key_name TEXT NOT NULL, timestamp INTEGER NOT NULL);
+             CREATE TABLE active_seconds (date_key INTEGER PRIMARY KEY, seconds INTEGER NOT NULL);",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO key_log (key_name, timestamp) VALUES ('A', 1700000000)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO active_seconds (date_key, seconds) VALUES (20000, 42)",
+            [],
+        )
+        .unwrap();
+    }
+    let dst = paths::year_db_path(year);
+    let meta = std::fs::metadata(&src).unwrap();
+    let mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    {
+        let c = connection::open_rw(&dst).unwrap();
+        connection::ensure_schema(&c, year).unwrap();
+        c.execute(
+            "INSERT INTO daily_counts (date_key, count, seconds) VALUES (20000, 5, 0)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('imported_src_size', ?1)",
+            [meta.len().to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('imported_src_mtime', ?1)",
+            [mtime.to_string()],
+        )
+        .unwrap();
+    }
+    assert!(
+        read_import_marker(&dst)
+            .unwrap()
+            .unwrap()
+            .content_hash
+            .is_none(),
+        "夹具应是一个没有内容哈希的旧版标记"
+    );
+    let summary = import_legacy_data(&src_dir);
+    assert!(summary.errors.is_empty(), "导入报错: {summary:?}");
+    assert!(
+        summary.skipped.iter().any(|s| s.contains("按兼容口径跳过")),
+        "夹具应命中旧标记「大小+mtime 相同」的早退分支，实得 {:?}",
+        summary.skipped
+    );
+    let (count, seconds): (i64, i64) = connection::open_ro(&dst)
+        .unwrap()
+        .query_row(
+            "SELECT count, seconds FROM daily_counts WHERE date_key = 20000",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (count, seconds),
+        (5, 42),
+        "旧标记跳过只该跳过明细重聚合，仍要把活跃时长按 MAX 并进来"
+    );
+}
+
 /// 整库复制后旧明细聚合失败（例如时间戳换算不出本地日期）：不能报导入成功并
 /// 留下一个带标记的年度库 —— 那样后续每次重导都会被“内容完全相同”挡住，
 /// 用户既看到成功又永远拿不到那年的按键数。

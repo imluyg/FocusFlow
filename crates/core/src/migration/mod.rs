@@ -472,6 +472,14 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
     let src_conn = Connection::open(&src_path)?;
     let content_hash = logical_content_hash(&src_conn)?;
     let kl_hash = logical_key_log_hash(&src_conn)?;
+    let dst_conn = connection::open_rw(&dst_path)?;
+    connection::ensure_schema(&dst_conn, year)?;
+    // 活跃时长必须在所有「源没变就跳过」的早退**之前**并：这一步与明细无关，
+    // 且 MAX 合并幂等。旧版本写下的标记没有 imported_src_content_hash（只有大小+mtime），
+    // 而那个版本在「已有同年库」分支可能还没搬活跃时长；若先早退再合并，升级后重导
+    // 同一份源也永远补不回那段时间。源库只剩聚合表时也要走到这一步（故放在下面
+    // key_log 检查之前）。
+    merge_active_seconds_from_src(&src_conn, &dst_conn)?;
     if let Some(previous) = marker.as_ref().and_then(|m| m.content_hash.as_deref()) {
         if previous == content_hash {
             let note = format!("{year} 年源库的逻辑内容与上次导入完全相同：跳过，本次没有新数据");
@@ -504,13 +512,6 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
             return Ok(0);
         }
     }
-
-    let dst_conn = connection::open_rw(&dst_path)?;
-    connection::ensure_schema(&dst_conn, year)?;
-
-    // 活跃时长必须在检查 key_log 之前先并：这一步与明细无关，而源库有可能
-    // 早就只剩聚合表（暂存明细聚合完就被丢弃），那种库走不到下面那段。
-    merge_active_seconds_from_src(&src_conn, &dst_conn)?;
 
     // 源库 key_log 的内容指纹：没有这张表、或旧版 `ensure_schema` 留下的空表，都是
     // "只剩聚合表"、没有明细可导。空表必须与无表一视同仁（count==0 过滤掉 ⇒ None）：
