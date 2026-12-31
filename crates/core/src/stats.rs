@@ -33,7 +33,7 @@ pub struct GoalStatus {
     /// 连续达标天数。今天还没达标时，从昨天往回数——否则每天零点一到
     /// 连续记录就会清零，用户会看到「连了 20 天突然变 0」。
     pub streak: i64,
-    /// 回看窗口内的最长连续纪录
+    /// 输入序列覆盖范围内的最长连续纪录（与 `streak` 同一日期轴口径，不会小于它）
     pub best: i64,
     /// 最近 7 天（旧→新）：(日期, 次数, 是否达标)
     pub days: Vec<(String, i64, bool)>,
@@ -85,21 +85,35 @@ pub fn goal_status(
         day -= chrono::Duration::days(1);
     }
 
-    // 最长纪录：与 streak 一样在**日期轴**上数，不能直接遍历 rows。零活动的那天
-    // 压根没有 daily_counts 行，按行遍历等于把缺失的间隔当成连续 ——
-    // 9/1 和 9/3 各达标一次会被数成「连续 2 天」，而 streak 用日期轴算出来的是 1，
-    // 两个口径互相打架（设置页显示的"最长"因此可能比真实值大）。
+    // 最长纪录：与 streak 一样在**日期轴**上数，零活动的那天没有行，缺口必须断开。
+    // 旧实现只扫固定 GOAL_LOOKBACK_DAYS 窗口：调用方给出的序列一旦长过窗口，
+    // 就会算出「刚连续 400 天、最长纪录却只有 370 天」的自相矛盾。现在按 map 里
+    // 出现的日期排序，只认 count_of 查得中的规范键、且不超过今天；相邻自然日才接上。
     let mut best = 0i64;
     let mut run = 0i64;
-    let mut d = today_d - chrono::Duration::days(GOAL_LOOKBACK_DAYS - 1);
-    while d <= today_d {
-        if count_of(d) >= goal {
-            run += 1;
+    let mut prev: Option<NaiveDate> = None;
+    let mut dates: Vec<(NaiveDate, i64)> = map
+        .iter()
+        .filter_map(|(key, count)| {
+            let date = NaiveDate::parse_from_str(key, "%Y-%m-%d").ok()?;
+            // 与 count_of 同一口径：只有补零规范写法才查得中，非规范键不能算进最长纪录。
+            (date.format("%Y-%m-%d").to_string() == *key && date <= today_d)
+                .then_some((date, *count))
+        })
+        .collect();
+    dates.sort_unstable_by_key(|(date, _)| *date);
+    for (date, count) in dates {
+        if count >= goal {
+            run = if prev.is_some_and(|p| date == p + chrono::Duration::days(1)) {
+                run + 1
+            } else {
+                1
+            };
             best = best.max(run);
         } else {
             run = 0;
         }
-        d += chrono::Duration::days(1);
+        prev = Some(date);
     }
 
     let days = (0..7i64)
@@ -288,6 +302,30 @@ mod tests {
         assert!(sloppy.today_met);
         assert_eq!(sloppy.streak, 1);
         assert_eq!(sloppy.best, 1);
+    }
+
+    /// 输入序列超过 370 天时，「最长连续」必须与 streak 同一口径：不能出现刚连续
+    /// 达标 400 天、最长纪录却停在 370 天的自相矛盾（旧实现 best 只扫固定窗口）。
+    #[test]
+    fn longest_run_covers_history_longer_than_the_lookback_window() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 9, 21).unwrap();
+        let day = |back: i64| {
+            (today - chrono::Duration::days(back))
+                .format("%Y-%m-%d")
+                .to_string()
+        };
+        let rows: Vec<(String, i64)> = (0..400).rev().map(|b| (day(b), 25_000)).collect();
+        let s = goal_status(20_000, &rows, "2026-09-21", 0);
+        assert_eq!(s.streak, 400);
+        assert_eq!(s.best, 400, "连续 400 天时最长纪录不能停在 370");
+        assert!(s.best >= s.streak);
+
+        // 今天还没达标、此前 371 天连续达成：streak 从昨天回溯，best 也得数到同一段。
+        let earlier: Vec<(String, i64)> = (1..=371).rev().map(|b| (day(b), 25_000)).collect();
+        let s = goal_status(20_000, &earlier, "2026-09-21", 0);
+        assert!(!s.today_met);
+        assert_eq!(s.streak, 371);
+        assert_eq!(s.best, 371, "今天未达标也不该把昨天的 371 天连续截成 369");
     }
 
     /// 周报锚点：永远是「上一个完整周」，且同一周内天天算出同一个区间。
