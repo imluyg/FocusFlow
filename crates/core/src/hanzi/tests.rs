@@ -4,8 +4,8 @@ use super::diff::diff_text;
 use super::gate::{typed_han_in_change, KeySignals, ParagraphTracker, TYPING_FRESH_MS};
 use super::han::{count_han, is_han};
 use super::input::{
-    classify_press, modifiers_from_down, PressEffect, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN,
-    PASTE_GUARD_MS,
+    classify_press, modifiers_from_down, note_press, snapshot, PressEffect, MOD_ALT, MOD_CTRL,
+    MOD_SHIFT, MOD_WIN, PASTE_GUARD_MS,
 };
 use rdev::Key;
 
@@ -130,6 +130,7 @@ fn fresh_signals() -> KeySignals {
         now_ms: 10_000,
         last_typing_key_ms: Some(9_900),
         last_typing_was_backspace: false,
+        last_non_typing_key_ms: None,
         typing_gen: 6,
         baseline_gen: 5,
         paste_until_ms: 0,
@@ -274,6 +275,7 @@ fn voice_has_no_new_typing_generation_even_if_last_key_is_fresh() {
         now_ms: 10_000,
         last_typing_key_ms: Some(9_990),
         last_typing_was_backspace: false,
+        last_non_typing_key_ms: None,
         typing_gen: 6,
         baseline_gen: 6,
         paste_until_ms: 0,
@@ -295,6 +297,7 @@ fn voice_has_no_new_typing_generation_even_if_last_key_is_fresh() {
         now_ms: 10_000,
         last_typing_key_ms: Some(10_000 - TYPING_FRESH_MS - 1),
         last_typing_was_backspace: false,
+        last_non_typing_key_ms: None,
         typing_gen: 9,
         baseline_gen: 5,
         paste_until_ms: 0,
@@ -407,6 +410,7 @@ fn sig(now_ms: u64, typing_gen: u64, last_typing_key_ms: Option<u64>) -> KeySign
         now_ms,
         last_typing_key_ms,
         last_typing_was_backspace: false,
+        last_non_typing_key_ms: None,
         typing_gen,
         baseline_gen: 0,
         paste_until_ms: 0,
@@ -599,6 +603,56 @@ fn deleting_plain_text_with_backspace_then_voice_is_not_counted() {
     );
 }
 
+/// Delete / Ctrl+X 这类非键入的删除键删掉短的非汉字文本：文本形状与输入法撤掉
+/// preedit 一模一样，但它们不是提交键，不能留下未消费的旧基线。只认退格那个布尔
+/// 标志时，随后 1.5 秒内没有新按键的语音/粘贴插入会拿上一次普通键入当凭据被误计。
+#[test]
+fn deleting_plain_text_with_delete_or_cut_then_voice_is_not_counted() {
+    for (case, editing_ms) in [("Delete", 1_050u64), ("Ctrl+X 剪切", 1_060)] {
+        let mut t = ParagraphTracker::new();
+        // 常见的「键入代号领先基线」：UIA 读开始时的水位是 1，读到的文本里已经含
+        // 最后一键（代号 2 是在读取期间落下的）。
+        let captured = sig(1_000, 2, Some(990));
+        assert_eq!(
+            t.observe_at(Some("hello"), Some(true), &captured, 1),
+            None,
+            "{case}: 先建立带落后基线的段落"
+        );
+        let mut deleting = sig(editing_ms, 2, Some(990));
+        deleting.last_non_typing_key_ms = Some(editing_ms - 10);
+        assert_eq!(
+            t.observe_at(Some("hell"), Some(true), &deleting, 2),
+            None,
+            "{case}: 删除本身没有汉字可计"
+        );
+        let voice = sig(editing_ms + 100, 2, Some(990));
+        assert_eq!(
+            t.observe_at(Some("hell你好"), Some(true), &voice, 2),
+            None,
+            "{case}: 删除键不是提交键，旧键入不能给随后的语音插入当凭据"
+        );
+    }
+}
+
+/// 反向腿：非键入键（方向键等）发生在提交键**之前**时，清 preedit 的豁免照旧有效，
+/// 不能因为这一节里按过别的键就把输入法的正常交接误杀。
+#[test]
+fn preedit_clear_still_keeps_the_commit_key_when_an_older_non_typing_key_exists() {
+    let mut t = ParagraphTracker::new();
+    let mut before = sig(1_000, 1, Some(980));
+    before.last_non_typing_key_ms = Some(900);
+    assert_eq!(t.observe_at(Some("ni"), Some(true), &before, 1), None);
+    let mut commit = sig(1_100, 2, Some(1_080));
+    commit.last_non_typing_key_ms = Some(900);
+    assert_eq!(t.observe_at(Some(""), Some(true), &commit, 2), None);
+    let han = sig(1_200, 2, Some(1_080));
+    assert_eq!(
+        t.observe_at(Some("你"), Some(true), &han, 2),
+        Some(1),
+        "提交键晚一拍吐出的汉字仍要计入"
+    );
+}
+
 #[test]
 fn tracker_ignores_voice_insert_after_commit_and_counts_after_new_typing() {
     let mut t = ParagraphTracker::new();
@@ -771,6 +825,31 @@ fn navigation_and_function_keys_are_not_typing_keys() {
     ] {
         assert_eq!(classify_press(&key, 0, 1_000), PressEffect::None, "{key:?}");
     }
+}
+
+/// 接线：非键入键按下要把「最近一次非键入键」的时间戳记进信号；修饰键本身不算。
+#[test]
+fn non_typing_key_presses_are_recorded_for_the_preedit_guard() {
+    let before = snapshot(1_000);
+    note_press(&Key::Delete);
+    let after_delete = snapshot(1_001);
+    assert!(
+        after_delete.last_non_typing_key_ms.is_some(),
+        "Delete 必须在信号里留痕，否则 preedit 清空豁免分不出删除键"
+    );
+    let after_modifier = {
+        let stamp = after_delete.last_non_typing_key_ms;
+        note_press(&Key::ControlLeft);
+        (stamp, snapshot(1_002).last_non_typing_key_ms)
+    };
+    assert_eq!(
+        after_modifier.0, after_modifier.1,
+        "修饰键自己的分支不许改写删除键的时间戳"
+    );
+    assert_eq!(
+        after_delete.typing_gen, before.typing_gen,
+        "Delete 不是普通键入键，不能推进键入代号"
+    );
 }
 
 #[test]

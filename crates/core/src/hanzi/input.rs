@@ -37,6 +37,13 @@ static LAST_TYPING_MS: AtomicU64 = AtomicU64::new(0);
 /// 最近一次普通键入键是不是退格：gate 的清 preedit 豁免只对提交键成立，
 /// 退格删普通文本之后不能留着旧基线给随后的语音/粘贴当凭据。
 static LAST_TYPING_WAS_BACKSPACE: AtomicBool = AtomicBool::new(false);
+/// 最近一次「非普通键入键」（Delete、剪切、撤销、方向键…）按下的毫秒数；0 = 还没有过。
+///
+/// 清 preedit 豁免只能给提交键产生的文本变化：Delete / Ctrl+X / Ctrl+Backspace 这类
+/// 删除键不算普通键入键（不推进 `typing_gen`），却同样能把短的非汉字文本删掉，
+/// 形状与「输入法撤掉 preedit」一模一样。只认退格那个布尔标志时，它们会把旧基线
+/// 留下来，随后 1.5 秒内没有新按键的语音/粘贴插汉字就能拿上一次普通键入当凭据。
+static LAST_NON_TYPING_MS: AtomicU64 = AtomicU64::new(0);
 /// 粘贴手势守卫截止时刻（毫秒）；0 = 没有守卫。
 static PASTE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// 粘贴手势发生时的普通键入代号（慢粘贴在时间窗口之后到达也不能计）。
@@ -193,7 +200,12 @@ pub(crate) fn note_press(key: &Key) {
             // 空闲时采集线程睡在事件上：这一下把它叫醒，下一拍（可早于 60ms）读到最新文本。
             super::wake();
         }
-        PressEffect::None => {}
+        PressEffect::None => {
+            // 修饰键与粘贴手势各有自己的分支；走到这里的都是「不推进键入代号、
+            // 但可能改动文本或光标」的键（Delete / 剪切 / 撤销 / 方向键…）。
+            // 记下它的时刻，让 preedit 清空豁免能分辨「刚才是提交键还是删除键」。
+            LAST_NON_TYPING_MS.store(now.max(1), Ordering::SeqCst);
+        }
     }
 }
 
@@ -204,6 +216,10 @@ pub(crate) fn snapshot(now: u64) -> KeySignals {
         now_ms: now,
         last_typing_key_ms: (last != 0).then_some(last),
         last_typing_was_backspace: LAST_TYPING_WAS_BACKSPACE.load(Ordering::SeqCst),
+        last_non_typing_key_ms: {
+            let non = LAST_NON_TYPING_MS.load(Ordering::SeqCst);
+            (non != 0).then_some(non)
+        },
         typing_gen: TYPING_GEN.load(Ordering::SeqCst),
         baseline_gen: 0,
         paste_until_ms: PASTE_UNTIL_MS.load(Ordering::Relaxed),

@@ -58,6 +58,13 @@ pub struct KeySignals {
     /// 逐字符合「只删不加、非汉字、≤96 字」，但它不是输入法 preedit 交接；若也留下
     /// 旧基线，随后 1.5 秒内没有新按键的语音/粘贴插汉字就会拿这次退格当键盘输入的凭据。
     pub last_typing_was_backspace: bool,
+    /// 最近一次「非普通键入键」（Delete、剪切、撤销、方向键…）按下的时刻；从未有则 None。
+    ///
+    /// 与 `last_typing_key_ms` 比先后：清 preedit 的豁免只给「最后一次按的是提交键」
+    /// 那种变化。最后一次按的是 Delete / 剪切时，删掉一段短的非汉字文本与输入法撤掉
+    /// preedit 在文本上长得一模一样，但前者不是提交，留下的旧基线会让随后的语音/
+    /// 粘贴插入误用那次旧键入当凭据。
+    pub last_non_typing_key_ms: Option<u64>,
     /// 普通键入键按下次数的累计代号（每个按下的键 +1，含自动重复）。
     pub typing_gen: u64,
     /// 上一次观察到文本变化时的 `typing_gen`。
@@ -103,6 +110,18 @@ impl KeySignals {
     pub fn with_baseline(mut self, baseline_gen: u64) -> Self {
         self.baseline_gen = baseline_gen;
         self
+    }
+
+    /// 最近一次按下的非修饰键是不是普通键入键（提交键）—— 也就是最后一次普通键入
+    /// 之后没有按过 Delete / 剪切 / 撤销这类非键入键。
+    fn last_key_was_typing(&self) -> bool {
+        match (self.last_typing_key_ms, self.last_non_typing_key_ms) {
+            // 同一毫秒内先键入后删除时按「不是提交键」处理：宁可少一次豁免，
+            // 也不把删除键当成交互凭据。
+            (Some(typed), Some(non_typed)) => typed > non_typed,
+            (Some(_), None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -261,6 +280,8 @@ impl ParagraphTracker {
         // 清 preedit 不算一次「这批键已经兑现成文字」的文本变化：提交键产生的汉字
         // 可能晚一拍才到。只对这一种形态留下未消费的键；删除汉字等其它变化照旧推进
         // 基线，否则之后到来的语音/粘贴插入会拿旧键当自己的凭据。
+        // 「提交键」不只是「不是退格」：Delete / Ctrl+X / Ctrl+Backspace 这些非键入键
+        // 删掉短的非汉字文本，与输入法撤 preedit 的文本形状完全一样，也必须消费基线。
         let preedit_cleared = counted.is_none()
             && {
                 let diff = diff_text(old_text, new_text);
@@ -269,7 +290,8 @@ impl ParagraphTracker {
                     && count_han(diff.removed) == 0
                     && diff.removed_chars <= MAX_PREEDIT_CHARS
             }
-            && !signals.last_typing_was_backspace;
+            && !signals.last_typing_was_backspace
+            && signals.last_key_was_typing();
         self.prev_text = Some(new_text.to_owned());
         if !preedit_cleared {
             self.baseline_gen = sampled_gen;
