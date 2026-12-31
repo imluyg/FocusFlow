@@ -891,6 +891,64 @@ fn pre_epoch_records_archive_into_their_real_year_databases() {
     assert_eq!(shells, want, "归档只能在真有数据的那几年建库");
 }
 
+/// 合法但早于 1000 年的日期（SQLite/chrono 解得开，年度库文件名却不认）：
+/// 不许归档进 `focusflow_999.db` 那种所有读取方都看不见的库。和「超出可换算范围」
+/// 同一口径：整轮跳过、所有往年行原样留在源库、日志点名原因（否则每次启动都会为
+/// 这行拍一次整库快照再空跑上千个年份）。
+#[test]
+fn a_valid_date_before_year_1000_is_kept_in_source_and_said_out_loud() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("archive_pre_1000");
+
+    let source_year = 2025;
+    let d999 = NaiveDate::from_ymd_opt(999, 6, 15).expect("date");
+    let d2024 = NaiveDate::from_ymd_opt(2024, 3, 1).expect("date");
+    let dk999 = queries::day_key_of_date(d999);
+    let dk2024 = queries::day_key_of_date(d2024);
+    {
+        let path = paths::year_db_path(source_year);
+        let conn = connection::open_rw(&path).expect("建源库");
+        connection::ensure_schema(&conn, source_year).expect("建表");
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (?1, 7)",
+            [dk999],
+        )
+        .expect("插一行 999 年的聚合");
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (?1, 11)",
+            [dk2024],
+        )
+        .expect("插一行 2024 年的聚合");
+    }
+    queries::invalidate_years_cache();
+
+    let (migrated, logs) = crate::logger::capture_logs(|| archive_stale_years(source_year));
+    assert!(!migrated, "存在无法归档的早于千年行 ⇒ 整轮跳过，不假装迁完");
+    assert_eq!(
+        sum_of_day(paths::year_db_path(source_year), dk999),
+        7,
+        "999 年那笔无法归档，必须原样留在源库，不能被扣掉"
+    );
+    assert_eq!(
+        sum_of_day(paths::year_db_path(source_year), dk2024),
+        11,
+        "整轮跳过时其它往年行也不动（和超出日历范围那支同口径）"
+    );
+    assert!(
+        !paths::year_db_path(999).exists(),
+        "不得造出所有读取方都不认的 focusflow_999.db"
+    );
+    assert!(
+        !paths::year_db_path(2024).exists(),
+        "整轮跳过时不得只迁走一部分往年年份"
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("早于 1000 年") && l.contains("999-06-15")),
+        "这批行为什么没归档必须出声: {logs:?}"
+    );
+}
+
 /// 说过「开始归档…」之后不许闭嘴：源库不在原位要点名是哪一年、哪个路径。
 ///
 /// 旧写法 `if !source_path.exists() { return false; }` 一次顶掉了三件事：源库读得动、

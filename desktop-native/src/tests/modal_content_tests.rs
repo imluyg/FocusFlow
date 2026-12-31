@@ -141,6 +141,52 @@ fn a_modal_with_embedded_widgets_gets_a_body_above_the_action_row() {
     assert!(g.fields.is_empty(), "夹具没有表单字段");
 }
 
+/// 弹窗内嵌控件的滚动条总高必须把已滚过的距离加回来（与面板正文同一把尺子）。
+/// 旧实现按可见片段算总高：越往下滚总高越小，滚到底时甚至小于可见区，滑块消失。
+#[test]
+fn a_modal_widget_scrollbar_keeps_full_content_height_after_scrolling() {
+    let widgets = vec![focusflow_core::ui_model::Widget::Table {
+        headers: vec!["分类".to_string(), "类型".to_string()],
+        rows: (0..30)
+            .map(|i| vec![format!("分类{i}"), "支出".to_string()])
+            .collect(),
+        ids: (0..30).map(|i| format!("分类{i}")).collect(),
+        actions: vec![],
+        group: "mcat".to_string(),
+        onselect: "m_cat".to_string(),
+    }];
+    let m = ModalRef {
+        id: "manage_modal",
+        title: "分类管理",
+        submit: "close_manage",
+        submit_text: "完成",
+        cancel: "close_manage",
+        content: "",
+        open: true,
+        fields: &[],
+        buttons: &[],
+        widgets: &widgets,
+    };
+    let g = modal_geom(&m, 900.0, 500.0);
+    let area = g.widgets.expect("带内嵌控件的弹窗该有控件区");
+    let max = g.widgets_scroll_max as i32;
+    assert!(max > 0, "夹具前提：内容超出可见区");
+    let sel: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let top_ops = widgets_ops(&widgets, area, 0.0, &sel);
+    let bottom_ops = widgets_ops(&widgets, area, max as f32, &sel);
+    let full = scroll_content_height(&top_ops, area.top, 0);
+    let after = scroll_content_height(&bottom_ops, area.top, max);
+    assert_eq!(
+        full, after,
+        "滚到底时内容总高不许缩水（滚前 {full}，滚后 {after}），否则滑块会变短甚至消失"
+    );
+    assert!(
+        full as f32 > area.bottom - area.top,
+        "内容总高 {full} 要大于可见高度 {}，才真的需要滚动条",
+        area.bottom - area.top
+    );
+}
+
 /// 字段数量是插件给的、没有上限，而弹窗高度被窗口夹住：装不下的字段行不许
 /// 画到「取消 / 确定」底下，也不许在卡片外面留一块看不见的命中区。
 /// 最后一行改成「还有几项没显示」——与正文那条同一套口径。

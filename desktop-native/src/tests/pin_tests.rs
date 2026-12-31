@@ -236,6 +236,46 @@ fn wheel_up_grows_and_wheel_down_shrinks() {
     assert_eq!(pin_next_scale(1.1, -1.0), 1.0);
 }
 
+/// 高精度滚轮/触摸板的一条小 delta（30/60 之类）不许当整档：先攒零头，凑够 120 才走
+/// 一格。旧实现 `round().max(1.0)` 把 0.25 档也当成 1 档，轻轻一滚就顶到上下限。
+#[test]
+fn fractional_wheel_deltas_accumulate_into_one_notch() {
+    let mut accum = 0.0f32;
+    let mut steps = 0i32;
+    for _ in 0..3 {
+        let (s, rest) = pin_wheel_steps(accum, 0.25);
+        assert_eq!(s, 0, "零头不够一档不该走档（实得 rest={rest}）");
+        accum = rest;
+        steps += s;
+    }
+    assert!((accum - 0.75).abs() < 1e-6, "{accum}");
+    let (s, rest) = pin_wheel_steps(accum, 0.25);
+    steps += s;
+    accum = rest;
+    assert_eq!(steps, 1, "四次 1/4 档的消息才等于一格滚轮");
+    assert!(accum.abs() < 1e-6, "整档走完零头归零: {accum}");
+
+    let mut accum = 0.0f32;
+    let mut steps = 0i32;
+    for _ in 0..4 {
+        let (s, rest) = pin_wheel_steps(accum, -0.25);
+        accum = rest;
+        steps += s;
+    }
+    assert_eq!(steps, -1, "向下也要攒满才走");
+    assert!(accum.abs() < 1e-6);
+
+    // 一整档仍立刻走一格（旧有行为不变）；delta=0 什么都不做。
+    assert_eq!(pin_wheel_steps(0.0, 1.0), (1, 0.0));
+    assert_eq!(pin_wheel_steps(0.0, -1.0), (-1, 0.0));
+    assert_eq!(pin_wheel_steps(0.0, 0.0), (0, 0.0));
+    assert_eq!(pin_wheel_steps(0.0, 2.5), (2, 0.5));
+    // 攒了 0.9 再往回 0.2：净剩 0.7，不该把之前的零头抵成反向一步。
+    let (s, rest) = pin_wheel_steps(0.9, -0.2);
+    assert_eq!(s, 0);
+    assert!((rest - 0.7).abs() < 1e-5, "{rest}");
+}
+
 /// 一整圈滚上去再滚回来，必须一格不差地回到 100%（离散档的意义就在这儿）。
 #[test]
 fn a_full_zoom_round_trip_lands_back_on_exactly_one() {

@@ -268,20 +268,25 @@ pub(crate) unsafe extern "system" fn pin_proc(
             }
             WM_MOUSEWHEEL => {
                 let notches = (w.0 >> 16) as i16 as f32 / 120.0;
-                let base = pin_find(hwnd.0 as isize).map(|p| p.scale).unwrap_or(1.0);
-                let next = pin_next_scale(base, notches);
-                pin_set_scale(hwnd, next);
-                // 角标开一秒二：缩放档只有配着数字才知道现在是多少。
-                if let Ok(mut v) = PINS.lock() {
-                    if let Some(item) = v.iter_mut().find(|x| x.hwnd == hwnd.0 as isize) {
-                        item.badge = Some(std::time::Instant::now());
+                // 高精度滚轮/触摸板的 delta 可以不足 120：先累计零头，攒够整档才缩放，
+                // 不再每来一条小消息就跳一整档。
+                if let Some((base, steps)) = pin_take_wheel(hwnd.0 as isize, notches) {
+                    if steps != 0 {
+                        let next = pin_next_scale(base, steps as f32);
+                        pin_set_scale(hwnd, next);
+                        // 角标开一秒二：缩放档只有配着数字才知道现在是多少。
+                        if let Ok(mut v) = PINS.lock() {
+                            if let Some(item) = v.iter_mut().find(|x| x.hwnd == hwnd.0 as isize) {
+                                item.badge = Some(std::time::Instant::now());
+                            }
+                        }
+                        let _ = SetTimer(Some(hwnd), PIN_BADGE_TIMER, PIN_BADGE_MS, None);
+                        tracing_note(&format!(
+                            "贴图 pin-scale {}%",
+                            (next * 100.0).round() as i32
+                        ));
                     }
                 }
-                let _ = SetTimer(Some(hwnd), PIN_BADGE_TIMER, PIN_BADGE_MS, None);
-                tracing_note(&format!(
-                    "贴图 pin-scale {}%",
-                    (next * 100.0).round() as i32
-                ));
                 LRESULT(0)
             }
             WM_RBUTTONUP => {

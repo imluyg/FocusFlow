@@ -129,6 +129,7 @@ fn fresh_signals() -> KeySignals {
     KeySignals {
         now_ms: 10_000,
         last_typing_key_ms: Some(9_900),
+        last_typing_was_backspace: false,
         typing_gen: 6,
         baseline_gen: 5,
         paste_until_ms: 0,
@@ -272,6 +273,7 @@ fn voice_has_no_new_typing_generation_even_if_last_key_is_fresh() {
     let sig = KeySignals {
         now_ms: 10_000,
         last_typing_key_ms: Some(9_990),
+        last_typing_was_backspace: false,
         typing_gen: 6,
         baseline_gen: 6,
         paste_until_ms: 0,
@@ -292,6 +294,7 @@ fn voice_has_no_new_typing_generation_even_if_last_key_is_fresh() {
     let stale = KeySignals {
         now_ms: 10_000,
         last_typing_key_ms: Some(10_000 - TYPING_FRESH_MS - 1),
+        last_typing_was_backspace: false,
         typing_gen: 9,
         baseline_gen: 5,
         paste_until_ms: 0,
@@ -403,6 +406,7 @@ fn sig(now_ms: u64, typing_gen: u64, last_typing_key_ms: Option<u64>) -> KeySign
     KeySignals {
         now_ms,
         last_typing_key_ms,
+        last_typing_was_backspace: false,
         typing_gen,
         baseline_gen: 0,
         paste_until_ms: 0,
@@ -553,6 +557,45 @@ fn han_deletion_still_consumes_the_key_so_voice_is_not_counted() {
         t.observe(Some("你吗"), Some(true), &sig(1_400, 6, Some(1_280))),
         None,
         "删除汉字后没有新按键，语音插入不能被算成键盘输入"
+    );
+}
+
+/// 退格删掉普通非汉字文本（不是输入法 preedit 交接）：退格键必须照旧消费掉。
+/// 旧实现只按「删的是非汉字、够短」就豁免基线推进，随后 1.5 秒内没有新按键的
+/// 语音/粘贴插入会拿这次退格当键盘输入的凭据而被误计。
+#[test]
+fn deleting_plain_text_with_backspace_then_voice_is_not_counted() {
+    let mut t = ParagraphTracker::new();
+    assert_eq!(
+        t.observe(Some("hello"), Some(true), &sig(1_000, 1, Some(990))),
+        None
+    );
+    let mut backspace = sig(1_010, 2, Some(1_005));
+    backspace.last_typing_was_backspace = true;
+    assert_eq!(
+        t.observe_at(Some(""), Some(true), &backspace, 2),
+        None,
+        "退格删空普通文本这一拍本身没有汉字可计"
+    );
+    let voice = sig(1_100, 2, Some(1_005));
+    assert_eq!(
+        t.observe_at(Some("你好"), Some(true), &voice, 2),
+        None,
+        "退格之后的语音插入不许被算成键盘输入"
+    );
+
+    // 反向腿：同形状的提交键（不是退格）仍保留 preedit 交接豁免。
+    let mut t = ParagraphTracker::new();
+    assert_eq!(
+        t.observe(Some("ni"), Some(true), &sig(1_000, 1, Some(990))),
+        None
+    );
+    let commit = sig(1_100, 2, Some(1_080));
+    assert_eq!(t.observe_at(Some(""), Some(true), &commit, 2), None);
+    assert_eq!(
+        t.observe_at(Some("你"), Some(true), &sig(1_200, 2, Some(1_080)), 2),
+        Some(1),
+        "提交键产生的汉字晚一拍到达仍要计入"
     );
 }
 

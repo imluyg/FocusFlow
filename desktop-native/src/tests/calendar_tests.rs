@@ -55,6 +55,33 @@ fn every_day_gets_a_cell_inside_the_card() {
     );
 }
 
+/// 月度柱只在 `chart_h >= 80` 时画，日历几何预留 80px 必须与 `draw_calendar` 同一把尺子。
+/// 旧几何只看「扣掉 foot 后还剩 80」，没算 plot 与 chart_top 之间实际 84px 的间距：
+/// 窗口高 576..~648 这一段预留之后 chart_h 恒为 62 —— 柱子根本不画，日历却被压成小点。
+#[test]
+fn calendar_does_not_reserve_month_bars_that_will_not_be_drawn() {
+    let n = 370;
+    let offset = calendar_first_offset(n, 4);
+    for h in 576..=666 {
+        let card = chart_card(analytics_content(960.0, h as f32));
+        let g = calendar_geom(card, n, offset);
+        let region_h = (card.bottom - 16.0) - g.plot.top;
+        let chart_h = calendar_month_chart_h(region_h, g.step);
+        assert!(
+            chart_h >= CALENDAR_MONTH_MIN_H || g.cell >= 12.0,
+            "窗口高 {h}：月度柱画不出来（chart_h={chart_h}），日历却仍被预留压成 cell={}",
+            g.cell
+        );
+    }
+    let card = chart_card(analytics_content(960.0, 600.0));
+    let g = calendar_geom(card, n, offset);
+    assert!(
+        g.cell > 13.0,
+        "960×600 下日历该按宽度上限铺满（cell≈14.1），不再被不会画的月度柱压扁，实得 cell={}",
+        g.cell
+    );
+}
+
 /// 画出来的那一格必须能被自己命中回来；缝里、空格里、序列外都不行。
 #[test]
 fn hit_testing_answers_the_cell_the_draw_wrote() {

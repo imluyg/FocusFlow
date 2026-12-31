@@ -211,16 +211,11 @@ fn draw_panel_view(
     // 正文的滚动条：从前这一页能滚但屏上没有任何指示。
     let content_top = card.top + 40.0;
     let visible = plugin_scroll_visible(h);
-    let content = ops
-        .iter()
-        .map(|op| op.bounds().bottom)
-        .fold(content_top, f32::max)
-        - content_top
-        + scroll as f32;
+    let content = scroll_content_height(&ops, content_top, scroll);
     draw_vscroll(
         p,
         rect(card.right - 11.0, content_top, 6.0, visible),
-        content.ceil().max(0.0) as usize,
+        content,
         visible as usize,
         scroll.max(0) as usize,
     );
@@ -469,6 +464,17 @@ pub(crate) fn draw_plugin_ops(
         }
     }
 }
+/// 滚动条要表达的内容总高：当前可见操作的最大底边减顶部，**再加上已滚过的距离**。
+///
+/// `ops` 是按滚动偏移排出来的可见片段（整体上移了 `scroll`），少加回这一截，越往下滚
+/// 算出的总高越小；滚到底时它甚至小于可见区，滑块反而消失、或涨成接近满高。
+/// 面板正文与弹窗内嵌控件共用这一把尺子。
+pub(crate) fn scroll_content_height(ops: &[POp], top: f32, scroll: i32) -> usize {
+    (ops.iter().map(|op| op.bounds().bottom).fold(top, f32::max) - top + scroll as f32)
+        .ceil()
+        .max(0.0) as usize
+}
+
 #[allow(clippy::too_many_arguments)] // 与 draw_plugin_view 同理：弹窗与内嵌控件共用这一整套绘制状态
 pub(crate) fn draw_plugin_modal(
     p: &P<'_>,
@@ -562,15 +568,11 @@ pub(crate) fn draw_plugin_modal(
             p.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         draw_plugin_ops(p, &ops, vs, tip);
-        let content = ops
-            .iter()
-            .map(|op| op.bounds().bottom)
-            .fold(area.top, f32::max)
-            - area.top;
+        let content = scroll_content_height(&ops, area.top, modal_scroll);
         draw_vscroll(
             p,
             rect(area.right - 10.0, area.top, 6.0, area.bottom - area.top),
-            content.ceil().max(0.0) as usize,
+            content,
             (area.bottom - area.top).max(1.0) as usize,
             modal_scroll.max(0) as usize,
         );

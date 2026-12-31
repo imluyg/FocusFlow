@@ -18,6 +18,10 @@ pub(crate) struct PinImage {
     pub(crate) scale: f32,
     /// 缩放角标的显示起点：`None` = 不显示。滚轮每按一下重开一秒二。
     pub(crate) badge: Option<std::time::Instant>,
+    /// 滚轮零头（单位：档）。高精度滚轮/触摸板一条 `WM_MOUSEWHEEL` 的 delta 未必是
+    /// 120 的整数倍（30/60 之类），先攒在这里，累计够一整档才真的缩放 —— 否则轻轻
+    /// 一滚每来一条消息就跳一整档，很快顶到上下限。
+    pub(crate) wheel_accum: f32,
 }
 
 /// 正在被拖的那一张：窗口、按下时的窗口左上角、按下时的光标坐标。
@@ -301,6 +305,7 @@ pub(crate) fn open_pin(
                         h,
                         scale: 1.0,
                         badge: None,
+                        wheel_accum: 0.0,
                     });
                 }
                 let _ = SetFocus(Some(pin_hwnd));
@@ -356,6 +361,27 @@ pub(crate) fn pin_next_scale(current: f32, notches: f32) -> f32 {
         };
     }
     v
+}
+
+/// 收下这条滚轮消息的 `notches`（`delta / 120`），累计进上一轮留下的零头 `accum`，
+/// 交回 `(这次该走的整档数, 新零头)`。
+///
+/// 零头按符号保留在 `(-1, 1)` 里：往上滚 0.25 四次正好走一档；回到 0 不缩放；
+/// 走「0.9 再往回 0.2」只剩 0.7 零头，不会把之前攒的抵成一次反向跳档。
+/// 真按一整档滚（±1.0）仍是一格，与 [`pin_next_scale`] 的旧口径一致。
+pub(crate) fn pin_wheel_steps(accum: f32, notches: f32) -> (i32, f32) {
+    let total = accum + notches;
+    let steps = total.trunc();
+    (steps as i32, total - steps)
+}
+
+/// 把滚轮消息记到某张贴图头上：返回 `(当前缩放档, 这次该走几档)`；窗口不在名册里返回 `None`。
+pub(crate) fn pin_take_wheel(hwnd: isize, notches: f32) -> Option<(f32, i32)> {
+    let mut v = PINS.lock().ok()?;
+    let item = v.iter_mut().find(|x| x.hwnd == hwnd)?;
+    let (steps, rest) = pin_wheel_steps(item.wheel_accum, notches);
+    item.wheel_accum = rest;
+    Some((item.scale, steps))
 }
 
 /// 某档缩放下的窗口尺寸（像素）。至少 1×1，否则窗口建不出来、图也画不出。

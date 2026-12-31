@@ -4,10 +4,11 @@ use crate::data::{self, Snapshot};
 use crate::ui::theme::with_alpha;
 use crate::ui::widgets::{
     axis_top, bar_slot, calendar_cell, calendar_first_offset, calendar_geom, calendar_level,
-    calendar_weekday, gap_note, heat_geom, hourly_bar_slot, hourly_plot, line_grid_y, line_point_x,
-    line_point_y, line_tick_value, local_weekday, plot_height, plot_width, rect, rhythm_cell,
-    rhythm_geom, rhythm_peak, rhythm_tip_text, rhythm_top, rhythm_total, rhythm_weekend,
-    rhythm_work_hours, share_text, thousands, weekday_bar_height, CALENDAR_MONTH_MIN_H, WEEKDAY_CN,
+    calendar_month_chart_h, calendar_weekday, gap_note, heat_geom, hourly_bar_slot, hourly_plot,
+    line_grid_y, line_point_x, line_point_y, line_tick_value, local_weekday, plot_height,
+    plot_width, rect, rhythm_cell, rhythm_geom, rhythm_peak, rhythm_tip_text, rhythm_top,
+    rhythm_total, rhythm_weekend, rhythm_work_hours, share_text, thousands, weekday_bar_height,
+    CALENDAR_MONTH_MIN_H, WEEKDAY_CN,
 };
 use crate::{
     analytics_content, atab_tabs, chart_card, chart_tip, chart_tip_w, goal_dot_states,
@@ -1043,7 +1044,9 @@ pub(crate) fn draw_calendar(p: &P<'_>, r: D2D_RECT_F, snap: &Snapshot, hover: Op
     // 月度柱：日历读的是「哪几天练了」，这一排读的是「这个月一共多少」——
     // 一张卡里两个粒度，正好把卡片剩下的高度用掉（不然大窗口下一整片空白）。
     let chart_top = trend_y + 30.0;
-    let chart_h = ((r.bottom - 16.0) - chart_top).min(200.0);
+    // 高度与 `calendar_geom` 的预留判据共用同一把尺子（`calendar_month_chart_h`），
+    // 免得几何预留了 80px 而这里按实际 y 账算出 62px 根本不画。
+    let chart_h = calendar_month_chart_h((r.bottom - 16.0) - g.plot.top, g.step).min(200.0);
     if chart_h >= CALENDAR_MONTH_MIN_H {
         let chart = rect(r.left + 16.0, chart_top, (r.right - r.left) - 32.0, chart_h);
         draw_month_bars(p, chart, &month_buckets(&snap.calendar));

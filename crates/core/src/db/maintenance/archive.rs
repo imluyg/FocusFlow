@@ -192,7 +192,23 @@ pub fn archive_stale_years(source_year: i32) -> bool {
                         d.format("%Y-%m-%d")
                     );
                 }
-                Some(d.year())
+                // 年度库文件名只认四位年份 1000..=9999（`paths::is_year_db_file`）。SQLite 的
+                // 日期换算却认得到 0001 年：若照搬，会造出 `focusflow_999.db` 这种所有读取方
+                // （available_years、清理、重置、备份年度枚举、CLI）都不认的库，源库这批行
+                // 还会被扣掉 —— 数据从每个统计视图里消失。和上一支「超出可换算范围」一样，
+                // 整轮不归档、原样保留并出声；否则只要这行还在，每次启动都会为它拍一次整库
+                // 快照、再把 1000..source_year 全部年份空跑一遍。
+                if d.year() < paths::MIN_YEAR_DB_YEAR {
+                    tracing::error!(
+                        "{source_year} 年库里有早于 {} 年的记录（最早 {}，date_key = {dk}）：年度库文件名只认四位年份 {}..=9999，这批行无法归档，本轮归档跳过、所有往年行原样留在源库",
+                        paths::MIN_YEAR_DB_YEAR,
+                        d.format("%Y-%m-%d"),
+                        paths::MIN_YEAR_DB_YEAR
+                    );
+                    None
+                } else {
+                    Some(d.year())
+                }
             }
             None => {
                 // `day_key_to_date` 现在两头都解得开（见它的注释），走到这里只剩一种可能：

@@ -12,7 +12,7 @@
 //!
 //! 判定规则是纯函数 [`classify_press`]（可单测），原子量只负责存结果。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -34,6 +34,9 @@ static EPOCH: OnceLock<Instant> = OnceLock::new();
 static TYPING_GEN: AtomicU64 = AtomicU64::new(0);
 /// 最近一次普通键入键按下的毫秒数；0 表示「还没有过」——真实时刻存 `now.max(1)`。
 static LAST_TYPING_MS: AtomicU64 = AtomicU64::new(0);
+/// 最近一次普通键入键是不是退格：gate 的清 preedit 豁免只对提交键成立，
+/// 退格删普通文本之后不能留着旧基线给随后的语音/粘贴当凭据。
+static LAST_TYPING_WAS_BACKSPACE: AtomicBool = AtomicBool::new(false);
 /// 粘贴手势守卫截止时刻（毫秒）；0 = 没有守卫。
 static PASTE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// 粘贴手势发生时的普通键入代号（慢粘贴在时间窗口之后到达也不能计）。
@@ -183,6 +186,10 @@ pub(crate) fn note_press(key: &Key) {
         PressEffect::Typing => {
             TYPING_GEN.fetch_add(1, Ordering::SeqCst);
             LAST_TYPING_MS.store(now.max(1), Ordering::SeqCst);
+            LAST_TYPING_WAS_BACKSPACE.store(
+                crate::listener::normalize_key(key).as_ref() == "退格",
+                Ordering::SeqCst,
+            );
             // 空闲时采集线程睡在事件上：这一下把它叫醒，下一拍（可早于 60ms）读到最新文本。
             super::wake();
         }
@@ -196,6 +203,7 @@ pub(crate) fn snapshot(now: u64) -> KeySignals {
     KeySignals {
         now_ms: now,
         last_typing_key_ms: (last != 0).then_some(last),
+        last_typing_was_backspace: LAST_TYPING_WAS_BACKSPACE.load(Ordering::SeqCst),
         typing_gen: TYPING_GEN.load(Ordering::SeqCst),
         baseline_gen: 0,
         paste_until_ms: PASTE_UNTIL_MS.load(Ordering::Relaxed),

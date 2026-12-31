@@ -733,6 +733,10 @@ pub fn current_year() -> i32 {
     chrono::Local::now().year()
 }
 
+/// 年度库文件名能表示的年份下界（四位年份）：归档目标年不得低于它，
+/// 否则会造出 `focusflow_999.db` 这种所有读取方都不认的库。
+pub const MIN_YEAR_DB_YEAR: i32 = 1000;
+
 /// 判断路径是否为年度数据库文件（`focusflow_<4位年份>.db`）。
 ///
 /// 年份只认 1000..=9999（与 CLI `--stats-year` 同一把尺子）：四位数字里 `0000`/`0999`
@@ -747,7 +751,7 @@ pub fn is_year_db_file(path: &Path) -> Option<i32> {
     }
     stem.parse::<i32>()
         .ok()
-        .filter(|y| (1000..=9999).contains(y))
+        .filter(|y| (MIN_YEAR_DB_YEAR..=9999).contains(y))
 }
 
 #[cfg(test)]

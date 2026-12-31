@@ -596,6 +596,36 @@ fn an_unreadable_backup_dir_is_not_reported_as_having_no_backups() {
     );
 }
 
+/// 年度库组名是 `2026`，附属库 `focusflow_2026_notes` 的备份名也以 `focusflow_2026_`
+/// 开头：旧实现只按前缀筛，会把更新的附属库备份当成年度库组 2026 的最新一份，让
+/// 异常体检比错库、让 `year_db_needs_backup` 拿错指纹判断已备份。分组必须和轮转
+/// 同一把尺子——去掉首尾后的整段库名严格相等。
+#[test]
+fn newest_backup_of_group_does_not_take_a_lookalike_aux_database() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("baseline_aux_lookalike");
+    let dir = paths::backup_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let year = dir.join("focusflow_2026_20260101_000000.db");
+    let notes = dir.join("focusflow_2026_notes_20260102_000000.db");
+    std::fs::write(&year, b"x").unwrap();
+    std::fs::write(&notes, b"y").unwrap();
+    assert_eq!(
+        newest_backup_of_group("2026")
+            .expect("备份目录读得动")
+            .as_deref(),
+        Some(year.as_path()),
+        "附属库 2026_notes 的备份不是年度库 2026 的备份"
+    );
+    assert_eq!(
+        newest_backup_of_group("2026_notes")
+            .expect("备份目录读得动")
+            .as_deref(),
+        Some(notes.as_path()),
+        "反过来附属库自己那一组也要找得到它"
+    );
+}
+
 /// 备份那一轮要把"体检没跑成"说出来，而首轮仍要安静。
 ///
 /// 消费侧的腿：只改 `newest_backup_of_group` 的返回值不够 —— 调用方若把 Err 与 Ok(None)

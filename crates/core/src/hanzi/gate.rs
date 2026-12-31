@@ -52,6 +52,12 @@ pub struct KeySignals {
     pub now_ms: u64,
     /// 最近一次普通键入键按下的时刻；从未有则为 `None`。
     pub last_typing_key_ms: Option<u64>,
+    /// 最近一次普通键入键是不是退格（删 preedit / 删文字）。
+    ///
+    /// `preedit 清空` 的豁免只对「提交键」成立：退格删掉普通非汉字文本那一拍同样
+    /// 逐字符合「只删不加、非汉字、≤96 字」，但它不是输入法 preedit 交接；若也留下
+    /// 旧基线，随后 1.5 秒内没有新按键的语音/粘贴插汉字就会拿这次退格当键盘输入的凭据。
+    pub last_typing_was_backspace: bool,
     /// 普通键入键按下次数的累计代号（每个按下的键 +1，含自动重复）。
     pub typing_gen: u64,
     /// 上一次观察到文本变化时的 `typing_gen`。
@@ -255,13 +261,15 @@ impl ParagraphTracker {
         // 清 preedit 不算一次「这批键已经兑现成文字」的文本变化：提交键产生的汉字
         // 可能晚一拍才到。只对这一种形态留下未消费的键；删除汉字等其它变化照旧推进
         // 基线，否则之后到来的语音/粘贴插入会拿旧键当自己的凭据。
-        let preedit_cleared = counted.is_none() && {
-            let diff = diff_text(old_text, new_text);
-            diff.inserted.is_empty()
-                && !diff.removed.is_empty()
-                && count_han(diff.removed) == 0
-                && diff.removed_chars <= MAX_PREEDIT_CHARS
-        };
+        let preedit_cleared = counted.is_none()
+            && {
+                let diff = diff_text(old_text, new_text);
+                diff.inserted.is_empty()
+                    && !diff.removed.is_empty()
+                    && count_han(diff.removed) == 0
+                    && diff.removed_chars <= MAX_PREEDIT_CHARS
+            }
+            && !signals.last_typing_was_backspace;
         self.prev_text = Some(new_text.to_owned());
         if !preedit_cleared {
             self.baseline_gen = sampled_gen;

@@ -472,6 +472,17 @@ pub(crate) fn calendar_first_offset(n: usize, today_weekday: usize) -> usize {
 /// 挤在 40 px 里读不出任何东西，而日历本身还有用。
 pub(crate) const CALENDAR_MONTH_MIN_H: f32 = 80.0;
 
+/// 给定日历网格步距后，底部月度柱**实际**能拿到的高度：与 `draw_calendar` 的
+/// legend / 年度小结 / 趋势 / `chart_top` 用的是同一套 y 账。
+///
+/// `region_h` 是 `calendar_geom` 里从网格顶（`plot.top`）到卡片底内缩 16 的距离。
+/// 网格实际高 `7*step - 2`，月度柱顶在 `plot.bottom + 84`，所以
+/// `chart_h = region_h - (7*step - 2) - 84 = region_h - 7*step - 82`。
+/// 几何里预留 [`CALENDAR_MONTH_MIN_H`] 之前必须用这一把尺子确认柱子真的会画。
+pub(crate) fn calendar_month_chart_h(region_h: f32, step: f32) -> f32 {
+    region_h - 7.0 * step - 82.0
+}
+
 /// 日历网格的几何。**画与命中共用这一份**（与 `heat_geom` / `hourly_plot` 同一个做法）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CalendarGeom {
@@ -513,13 +524,25 @@ pub(crate) fn calendar_geom(card: D2D_RECT_F, n: usize, offset: usize) -> Calend
     } else {
         0.0
     };
-    let month_min = if region_h - foot >= 7.0 * 6.0 + CALENDAR_MONTH_MIN_H {
+    let width_step = (avail_w / cols as f32).clamp(3.0, 24.0);
+    let stepped = |month_min: f32| {
+        let grid_max_h = ((region_h - foot - month_min).max(0.0) / 7.0).max(3.0);
+        width_step.min(grid_max_h).clamp(3.0, 24.0)
+    };
+    let reserved = if region_h - foot >= 7.0 * 6.0 + CALENDAR_MONTH_MIN_H {
         CALENDAR_MONTH_MIN_H
     } else {
         0.0
     };
-    let grid_max_h = ((region_h - foot - month_min).max(0.0) / 7.0).max(3.0);
-    let step = (avail_w / cols as f32).min(grid_max_h).clamp(3.0, 24.0);
+    let mut step = stepped(reserved);
+    // 预留 80px 的前提是柱子真能画出来：`draw_calendar` 只在 chart_h >= 80 时画月度柱。
+    // 旧实现只看「扣掉 foot 后还剩 80」，没算 plot 与 chart_top 之间实际 84px 的间距
+    // （以及 plot 的 -2），高窗口下预留之后 chart_h 恒为 62 —— 柱子根本不画，日历却被
+    // 这 80px 压扁（576..~648 这一档 cell 从 14.4 掉到 4..8，跨 1px 窗口高度还跳变）。
+    // 用同一把尺子复核：柱子画不出来就不预留，把高度还给日历。
+    if reserved > 0.0 && calendar_month_chart_h(region_h, step) < CALENDAR_MONTH_MIN_H {
+        step = stepped(0.0);
+    }
     let cell = (step - 2.0).max(2.0);
     let x0 = card.left + pad + LABEL_W;
     CalendarGeom {

@@ -268,7 +268,6 @@ pub(crate) fn year_db_needs_backup(year: i32, current: Option<(i64, i128)>) -> b
 /// 文件、移动盘刚休眠、目录被杀软握着）。后者被读成前者 ⇒ 异常体检整轮没有比对对象，
 /// 而"已备份 N 个数据库"照打，骤降那道闸静默失效一轮又一轮。
 pub(crate) fn newest_backup_of_group(group: &str) -> Result<Option<std::path::PathBuf>, String> {
-    let prefix = format!("focusflow_{group}_");
     let dir = paths::backup_dir();
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -290,7 +289,15 @@ pub(crate) fn newest_backup_of_group(group: &str) -> Result<Option<std::path::Pa
             p.file_name()
                 .map(|n| {
                     let n = n.to_string_lossy();
-                    n.starts_with(&prefix) && n.ends_with(".db")
+                    // 不能只用 `starts_with("focusflow_{group}_")`：附属库 `focusflow_2026_notes`
+                    // 的备份名同样以 `focusflow_2026_` 开头，会被当成年度库组 2026 的最新一份，
+                    // 异常体检拿走错库的指纹、年度备份也拿它判断「已备份」。分组必须与轮转
+                    // 同一把尺子：去掉首尾后的整段库名严格等于 group，尾部两段是时间戳。
+                    n.strip_prefix("focusflow_")
+                        .and_then(|s| s.strip_suffix(".db"))
+                        .and_then(backup_retention::backup_group)
+                        .as_deref()
+                        == Some(group)
                 })
                 .unwrap_or(false)
         })
