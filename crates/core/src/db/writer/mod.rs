@@ -303,6 +303,13 @@ struct WriterState {
     /// 连它一起把文件删掉，那批键鼠既不在库里也不在文件里，且没有任何重试途径。
     /// 锁序与 `in_flight` 同侧：一律 agg → snapshot_taken，别处不得反过来。
     snapshot_taken: Mutex<AggDeltas>,
+    /// `settle_after_stop_snapshot` 把快照取走的批次并回 `agg` 时为真，直到包含它的
+    /// 那一批确认全部落库才清掉。
+    ///
+    /// 备份在 `flush_confirmed(true)` 成功后不能再拿“agg 非空”当未落库判据：用户
+    /// 在确认期间继续打字是正常的新一批；这里记的是**曾经离开过落库管道**、必须
+    /// 等下一次成功落库才算完的旧快照批次。
+    snapshot_batch_pending: AtomicBool,
 }
 
 /// 写入器句柄（Send + Sync，可跨线程持有）。
@@ -384,6 +391,7 @@ impl DbWriter {
             in_flight: Mutex::new(AggDeltas::default()),
             in_flight_settled: AtomicBool::new(false),
             snapshot_taken: Mutex::new(AggDeltas::default()),
+            snapshot_batch_pending: AtomicBool::new(false),
             stop_snapshot_taken: AtomicBool::new(false),
             sig_tx,
             today_count: AtomicU64::new(today_base_count),
@@ -817,10 +825,12 @@ impl DbWriter {
         self.state.alive.load(Ordering::Relaxed)
     }
 
-    /// 停止后的兜底快照里是否还留着没落库的增量。
-    pub fn has_unlanded_snapshot(&self) -> bool {
-        // settle 之后取走的批次会并回 agg 等待真正落库（此时 agg 非空、snapshot_taken 空），
-        // 在途批次结果未定也一样不在库里。三处有一处非空都不能说"已落全"。
+    /// 被停止/panic 快照取走、或已并回内存等待落库的旧批次是否仍未落全。
+    ///
+    /// 不看 `agg` 里确认落库之后新到的普通增量：那些是正常的下一批，不等于
+    /// “备份漏了确认时点之前的数据”。旧快照批次并回 `agg` 后由
+    /// `snapshot_batch_pending` 标出，直到包含它的那一批成功落库才清。
+    fn has_unsettled_snapshot(&self) -> bool {
         let taken = !self
             .state
             .snapshot_taken
@@ -830,13 +840,7 @@ impl DbWriter {
         if taken {
             return true;
         }
-        let pending = !self
-            .state
-            .agg
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        if pending {
+        if self.state.snapshot_batch_pending.load(Ordering::Acquire) {
             return true;
         }
         if self.state.in_flight_settled.load(Ordering::Acquire) {
@@ -848,6 +852,32 @@ impl DbWriter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
+    }
+
+    /// 停止后的兜底快照里是否还留着没落库的增量。
+    pub fn has_unlanded_snapshot(&self) -> bool {
+        // settle 之后取走的批次会并回 agg 等待真正落库（此时 snapshot_taken 空、
+        // snapshot_batch_pending 真），在途批次结果未定也一样不在库里。
+        if self.has_unsettled_snapshot() {
+            return true;
+        }
+        !self
+            .state
+            .agg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// `flush_confirmed(true)` 回报成功后，这一份备份该报什么。
+    ///
+    /// 只看是否还有旧快照/在途批次没落库，不看 `agg`：确认之后新敲的键属于下一批。
+    fn batch_after_confirmed_flush(&self) -> BatchFlush {
+        if self.has_unsettled_snapshot() {
+            BatchFlush::Missed
+        } else {
+            BatchFlush::Landed
+        }
     }
 
     /// `stop()` 之后继续等到线程真的退出（最多 10 秒）。
@@ -925,9 +955,9 @@ pub fn flush_for_backup() -> BatchFlush {
     }
     // flush 回了话只说明 agg 里那一批落完了；停止/panic 快照取走、尚未 settle 或
     // settle 后刚并回 agg 的批次同样不在库里，必须先确认它们也落完才许报 Landed。
-    if w.has_unlanded_snapshot() {
+    if w.batch_after_confirmed_flush() == BatchFlush::Missed {
         tracing::warn!(
-            "备份前 flush 回了话，但仍有已取走的未落库增量只在恢复文件/内存里：这一份备份不含它"
+            "备份前 flush 回了话，但仍有旧快照/在途增量没落库（只在恢复文件或内存里）：这一份备份不含它"
         );
         BatchFlush::Missed
     } else {
@@ -1058,17 +1088,18 @@ fn year_of_day_key(dk: i64) -> i32 {
 /// 没有返回值的那几年，写线程对谁都回"处理过了"，缺哪一年的库只有日志知道。
 /// 内存里本来就没有增量时也是 `true`：没有要落的东西 ≠ 没落成。
 fn flush_pending(conn: &mut Option<Connection>, conn_year: &mut i32, state: &WriterState) -> bool {
-    let pending = {
+    let (pending, snapshot_batch_before) = {
         let mut agg = state.agg.lock().unwrap_or_else(|e| e.into_inner());
         if agg.is_empty() {
             return true;
         }
+        let snapshot_batch_before = state.snapshot_batch_pending.load(Ordering::Acquire);
         let taken = agg.take_for_flush();
         // 同一把锁内登记"这批已离开内存、结果还没出来"，恢复快照才看得见它。
         // clone 的代价是每 10 秒一次、量级是一天的增量，换的是退出时不丢数据。
         *state.in_flight.lock().unwrap_or_else(|e| e.into_inner()) = taken.clone();
         state.in_flight_settled.store(false, Ordering::Release);
-        taken
+        (taken, snapshot_batch_before)
     };
 
     // 增量按年份库切分后分别写入：跨年那一刻的按键必须落进它所属年份的库，
@@ -1094,6 +1125,12 @@ fn flush_pending(conn: &mut Option<Connection>, conn_year: &mut i32, state: &Wri
         // 空批在函数开头就 return 了，走不到这里 —— 空闲时每 10 秒一趟空 flush
         // 不许把快照线程叫醒（那正是 O-2 要省掉的那几十毫秒）。
         state.data_gen.fetch_add(1, Ordering::Relaxed);
+        // 这一批可能刚把某个年度库建出来（首次安装后的第一次写入、元旦跨年）。
+        // 读侧的 `available_years()` 有 30 秒缓存，不失效的话这段窗口里新库
+        // 被当成不存在：「全部 / 近 370 天」静默少一年，而「今日」卡片仍是真数。
+        // 不能挂在“全部年份都成功”的分支里：跨年批次旧年库失败、今年库写成功时，
+        // 成功新建的今年度库同样必须立刻可见。
+        crate::db::queries::invalidate_years_cache();
     }
     if failed.is_empty() {
         // 这一批**全部**落成，启动回放留的副本到这里才完成使命（见 take_recovery）。
@@ -1102,10 +1139,12 @@ fn flush_pending(conn: &mut Option<Connection>, conn_year: &mut i32, state: &Wri
         // 那一份，进程一退（或当场崩）就两头落空、盘上连痕迹都没有。
         if wrote_any {
             drop_recovery_leftover(state);
-            // 这一批可能刚把某个年度库建出来（首次安装后的第一次写入、元旦跨年）。
-            // 读侧的 `available_years()` 有 30 秒缓存，不失效的话这段窗口里新库
-            // 被当成不存在：「全部 / 近 370 天」静默少一年，而「今日」卡片仍是真数。
-            crate::db::queries::invalidate_years_cache();
+        }
+        // 旧快照批次并回 agg 后打上的标记，只有包含它的整批成功落库才清。
+        // 必须先清再 settle：若本次落库期间又发生一次快照并回，settle 会重新置位，
+        // 不能被这里随后覆盖成“已落库”。
+        if snapshot_batch_before {
+            state.snapshot_batch_pending.store(false, Ordering::Release);
         }
         // 全部落库：在途记录作废，并把 stop 超时可能留下的恢复文件收敛掉
         *state.in_flight.lock().unwrap_or_else(|e| e.into_inner()) = AggDeltas::default();

@@ -184,6 +184,9 @@ pub(super) fn settle_after_stop_snapshot(state: &WriterState) {
         );
         if !taken.is_empty() {
             agg.merge_in(&taken);
+            // 这批曾经从 agg 取走、只存在于恢复文件里；并回内存后要一直标到它真正
+            // 落库，否则备份在 flush 确认后看见的 agg 里会分不清“旧快照”与“新输入”。
+            state.snapshot_batch_pending.store(true, Ordering::Release);
         }
     }
     let agg = state.agg.lock().unwrap_or_else(|e| e.into_inner());
@@ -309,18 +312,25 @@ pub(super) fn today_landed_totals(today_dk: i64) -> Option<(i64, i64)> {
 /// 日志里那句"下一次能读到时会重新对齐"就成了一句谁也承诺不了的许诺。
 #[must_use = "重锚有没有做成要交给调用方排队重试，不许丢弃"]
 pub(super) fn reanchor_today(state: &WriterState) -> bool {
-    // 日期键必须先立，与 `recompute_today_totals` 同一顺序：`record()` 跑在隔壁线程，
-    // 它看见 `today_key` 不是今天就 `store(0)` 那两个基准，而基准之后只往上加。
-    // 先算基准、后立键 ⇒ 中间隔着一次 SQLite 读的那几毫秒里只要有一次按键落下，
-    // 刚算好的整天基准就被清零后再加 1，「今日」剩 1 次且一整天补不回来。
-    // record 热路径也走这把锁：基准与并发新增量必须一笔提交，不能在读库后
-    // 用旧快照 store 覆盖已经 fetch_add 的新数。
+    // 读库必须在拿 agg 锁之前：`record()` 的键鼠热路径要同一把锁，而这里的只读打开
+    // 可能撞上 busy_timeout（最长 15 秒）。持有 agg 锁去读库，等于让每次按键等 SQLite IO。
+    // 同一日期只取一次，日期键与按日基准必须来自同一天。
+    let read_day = chrono::Local::now().date_naive();
+    let today_dk = queries::day_key_of_date(read_day);
+    let today_stamp = day_stamp(read_day);
+    let landed = today_landed_totals(today_dk);
+    // 拿锁后再立日期键、读内存增量并写基准：与 `recompute_today_totals` 同一顺序，
+    // 日期键必须先于两个基准。读库期间 `record()` 可能照旧把基准清零并加了新事件，
+    // 所以基准必须用锁内最新的 agg 增量重算，不能用读库前的旧快照覆盖并发新增量。
     let agg = state.agg.lock().unwrap_or_else(|e| e.into_inner());
-    state.today_key.store(current_day_key(), Ordering::Relaxed);
-    let today_dk = queries::day_key_of_date(chrono::Local::now().date_naive());
+    // 读库期间跨了日：这一拍已经过期，交给调用方排队重试（它已经置了 reanchor_at）。
+    // 放在锁内复核，避免午夜前后的 `record()` 已把日期键推进新一天、又被这里写回旧日。
+    if chrono::Local::now().date_naive() != read_day {
+        return false;
+    }
+    state.today_key.store(today_stamp, Ordering::Relaxed);
     let pending_count = agg.daily.get(&today_dk).copied().unwrap_or(0).max(0) as u64;
     let pending_active = agg.active.get(&today_dk).copied().unwrap_or(0).max(0) as u64;
-    let landed = today_landed_totals(today_dk);
     // 读不出来时**什么都不写**：把 `None` 当 0 用，等于把整天已经落库的活跃数从今日里
     // 抹掉，而这两个缓存之后只往上加 —— 一次瞬时读不动就让今日整天偏小，且没人知道。
     // 保持原样最多让今日多带着上一天的数（日期键已经先立好了，见上面那段），

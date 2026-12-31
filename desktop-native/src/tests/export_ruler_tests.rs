@@ -56,6 +56,21 @@ fn the_native_csv_export_blocks_formula_injection() {
     assert!(csv.contains("1h 1m"), "3661 秒该念成紧凑式:\n{csv}");
 }
 
+/// 桌面端 CSV 与 CLI 导出口径一致：带 UTF-8 BOM，中文 Windows 的 Excel 双击打开不乱码。
+#[test]
+fn the_native_csv_export_starts_with_a_utf8_bom() {
+    let csv = export_csv_text(&evil_snap());
+    assert!(
+        csv.starts_with('\u{feff}'),
+        "桌面端 CSV 导出缺 UTF-8 BOM：Excel 会把中文表头和键名按 ANSI 读成乱码"
+    );
+    assert_eq!(
+        csv.as_bytes().get(..3),
+        Some(&[0xEF, 0xBB, 0xBF][..]),
+        "UTF-8 BOM 必须是文件最前面的三个字节"
+    );
+}
+
 /// HTML 导出同理：core 那一份连单引号一起转，本地那份不转。
 #[test]
 fn the_native_html_export_escapes_every_context() {

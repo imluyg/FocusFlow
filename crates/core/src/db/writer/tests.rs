@@ -218,6 +218,64 @@ fn flushing_a_fresh_year_db_makes_the_year_list_cache_stale() {
     w.stop_and_wait();
     crate::paths::set_app_dir(crate::paths::test_scratch_app_dir());
 }
+
+/// 一批增量跨年、只有一年写成功时，成功新建的年度库也必须让清单缓存当场失效。
+///
+/// 原先 `invalidate_years_cache()` 挂在“全部年份都成功”的分支里：旧年库路径被占、
+/// 今年库写成功，读侧却还拿着缓存里的旧年度清单 —— 最多 30 秒内「全部 / 近 370 天」
+/// 静默漏掉今年，而「今日」卡片已经是真数。
+#[test]
+fn a_partial_year_flush_still_invalidates_the_year_list_cache() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("writer_year_cache_partial");
+    let now = chrono::Local::now();
+    let this_year = now.year();
+    let last_year = this_year - 1;
+    let last_date = chrono::NaiveDate::from_ymd_opt(last_year, 12, 31).unwrap();
+    let dk_last = queries::day_key_of_date(last_date);
+    let dk_today = queries::day_key_of_date(now.date_naive());
+
+    // 上一年的库位置先做成同名目录：那一年必然写失败，而今年的库还不存在。
+    let blocked = paths::year_db_path(last_year);
+    std::fs::create_dir_all(&blocked).expect("把上一年的库位置做成目录");
+    queries::invalidate_years_cache();
+    assert!(
+        !queries::available_years().contains(&this_year),
+        "夹具前提：缓存建立时今年还没有库"
+    );
+
+    let w = start_writer(Duration::from_secs(3600));
+    {
+        let mut agg = w.state.agg.lock().unwrap_or_else(|e| e.into_inner());
+        agg.daily.insert(dk_last, 4);
+        agg.daily.insert(dk_today, 3);
+    }
+    w.flush(true);
+    assert!(w.flush_seq() > 0, "夹具前提：今年那一半必须已经落库");
+    assert!(
+        paths::year_db_path(this_year).is_file(),
+        "今年那一半成功时应新建今年度库"
+    );
+    assert!(
+        w.state
+            .agg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .daily
+            .get(&dk_last)
+            .copied()
+            .unwrap_or(0)
+            == 4,
+        "夹具前提：上一年的失败数据要回填内存"
+    );
+    assert!(
+        queries::available_years().contains(&this_year),
+        "有一年失败不能跳过年度清单缓存失效：成功新建的今年库必须立刻可见"
+    );
+
+    w.stop_and_wait();
+    crate::paths::set_app_dir(crate::paths::test_scratch_app_dir());
+}
 #[test]
 fn record_resets_today_count_on_day_change() {
     let _lock = crate::paths::test_app_dir_lock();
@@ -286,6 +344,34 @@ fn both_reanchors_set_the_day_key_before_the_baselines() {
             "{head} 里日期键必须排在基准之前，否则隔壁线程的 record() 会在两者之间把基准清零"
         );
     }
+}
+
+/// 跨午夜重锚读库必须在拿 `agg` 锁之前：`record()` 的键鼠热路径要同一把锁。
+///
+/// 时钟回拨触发重锚时若库被占住，持锁读库会把采集线程压在 busy_timeout 上
+/// （最长 15 秒），直接违背“热路径不等待 SQLite IO”。这里钉住语句顺序，
+/// 防止以后又把 `today_landed_totals` 挪回锁内。
+#[test]
+fn reanchor_reads_the_database_before_taking_the_input_lock() {
+    let mut src = include_str!("mod.rs").replace("\r\n", "\n");
+    src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
+    src.push_str(&include_str!("recovery.rs").replace("\r\n", "\n"));
+    let at = src
+        .find("fn reanchor_today(")
+        .expect("reanchor_today 不见了");
+    let rest = &src[at..];
+    let body = &rest[..rest.find("\n}\n").expect("函数体切不出来")];
+    let code: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let read_at = code.find("today_landed_totals(").expect("重锚没有读库基准");
+    let lock_at = code.find("state.agg.lock()").expect("重锚没有拿输入锁");
+    assert!(
+        read_at < lock_at,
+        "reanchor_today 必须先读库再拿 agg 锁；持锁读库会把 record() 热路径卡在 SQLite IO 上"
+    );
 }
 
 #[test]
@@ -1315,6 +1401,49 @@ fn a_live_writer_with_a_taken_snapshot_is_not_reported_as_landed_by_backup() {
         *slot = None;
     }
     w.stop_and_wait();
+}
+
+/// 确认落库之后新来的普通增量不能算成“旧快照没落库”；而并回内存的旧快照批次
+/// 要一直算到真正落库为止。
+#[test]
+fn new_input_after_a_confirmed_flush_is_not_a_missed_snapshot() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("writer_post_flush_input");
+    let w = start_writer(Duration::from_secs(3600));
+    let t0 = today_noon_ts();
+
+    w.record("A", t0);
+    snapshot_recovery(&w.state, true);
+    w.record("B", t0 + 1);
+    w.flush(true);
+    assert!(
+        w.has_unsettled_snapshot(),
+        "settle 并回 agg 的旧快照批次在落库前必须继续算未落全"
+    );
+    assert_eq!(
+        w.batch_after_confirmed_flush(),
+        BatchFlush::Missed,
+        "旧快照批次还在 agg 里，备份确认后仍要报 Missed"
+    );
+
+    w.flush(true);
+    assert!(
+        !w.has_unsettled_snapshot(),
+        "旧快照批次真正落库后应清掉未落全标记"
+    );
+    w.record("C", t0 + 2);
+    assert!(
+        !w.has_unsettled_snapshot(),
+        "flush 确认之后新到的普通增量不是旧快照批次"
+    );
+    assert_eq!(
+        w.batch_after_confirmed_flush(),
+        BatchFlush::Landed,
+        "用户在备份确认期间继续打字，不能让备份回执误报 Missed"
+    );
+
+    w.stop_and_wait();
+    crate::paths::set_app_dir(crate::paths::test_scratch_app_dir());
 }
 
 /// 启动回放留下的副本，要等首批增量真的落库才删。

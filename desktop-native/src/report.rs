@@ -472,6 +472,8 @@ pub(crate) fn export_json_text(s: &Snapshot) -> String {
 /// 把当前快照写成一份 CSV（概览 + 四个排行 + 每日/每小时）。
 pub(crate) fn export_csv_text(s: &Snapshot) -> String {
     let mut out = String::new();
+    // 与 CLI 导出同一口径：UTF-8 BOM 让中文 Windows 的 Excel 双击打开不乱码。
+    out.push('\u{feff}');
     out.push_str("FocusFlow 导出\r\n");
     out.push_str(&format!(
         "生成时间,{}\r\n",

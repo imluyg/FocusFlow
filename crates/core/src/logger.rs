@@ -114,12 +114,10 @@ pub fn install_panic_hook() {
         // （`shutdown_flushes_and_is_repeatable` 那类读日志文件的用例会因此偶发红）。
         #[cfg(not(test))]
         {
-            flush_before_abort();
+            let file_log_written = flush_before_abort();
             // 日志之外再给一次「人话」：abort 下这一帧之后进程就没了。
             // 取不到锁就放弃 —— 少一个框，也比在 panic 路径上挂死好。
-            let notice = format!(
-                "FocusFlow 遇到内部错误，需要关闭。\n\n{payload}\n位置：{location}\n\n详情已写入 logs/ 目录。"
-            );
+            let notice = panic_notice_text(&payload, &location, file_log_written);
             if let Ok(slot) = PANIC_NOTIFIER.try_lock() {
                 if let Some(notify) = *slot {
                     notify(&notice);
@@ -127,6 +125,19 @@ pub fn install_panic_hook() {
             }
         }
     }));
+}
+
+/// 崩溃提示里的落盘说明必须与真实结局一致。
+///
+/// 文件日志层没建起来（无 guard）或崩溃时拿不到 `LOG_GUARD` 的锁，都不能再无条件
+/// 说“详情已写入 logs/ 目录”：那会让用户去一个空目录里找根本不存在的崩溃记录。
+fn panic_notice_text(payload: &str, location: &str, file_log_written: bool) -> String {
+    let detail = if file_log_written {
+        "详情已写入 logs/ 目录。"
+    } else {
+        "详情没能写入 logs/ 目录（日志文件层没有启用，或崩溃时来不及刷盘）。"
+    };
+    format!("FocusFlow 遇到内部错误，需要关闭。\n\n{payload}\n位置：{location}\n\n{detail}")
 }
 
 /// panic 路径上的日志 flush。
@@ -138,10 +149,16 @@ pub fn install_panic_hook() {
 /// 一阻塞就把"崩溃至少留下一行"换成"进程挂死在那里"。拿不到锁就放弃 ——
 /// 少一行日志比整个程序卡死好。
 #[cfg(not(test))]
-fn flush_before_abort() {
-    if let Ok(mut guard) = LOG_GUARD.try_lock() {
-        let taken = guard.take();
-        drop(taken); // `WorkerGuard` 的 Drop 会把队列里的尾部写完
+fn flush_before_abort() -> bool {
+    let Ok(mut guard) = LOG_GUARD.try_lock() else {
+        return false;
+    };
+    match guard.take() {
+        Some(taken) => {
+            drop(taken); // `WorkerGuard` 的 Drop 会把队列里的尾部写完
+            true
+        }
+        None => false,
     }
 }
 
@@ -454,5 +471,46 @@ mod tests {
         });
         let odd_payload = odd.expect_err("夹具：这里必须真的 panic");
         assert_eq!(super::panic_payload_text(&*odd_payload), "unknown panic");
+    }
+
+    /// 崩溃提示里的落盘说明必须与实际文件日志结局一致。
+    #[test]
+    fn panic_notice_tells_the_truth_about_the_file_log() {
+        let written = super::panic_notice_text("坏掉了", "src/main.rs:7", true);
+        assert!(written.contains("坏掉了") && written.contains("src/main.rs:7"));
+        assert!(written.contains("详情已写入 logs/ 目录。"));
+
+        let missing = super::panic_notice_text("坏掉了", "src/main.rs:7", false);
+        assert!(missing.contains("坏掉了") && missing.contains("src/main.rs:7"));
+        assert!(
+            !missing.contains("已写入 logs/ 目录"),
+            "文件层没启用或没刷成时不能再说日志已写入: {missing}"
+        );
+        assert!(
+            missing.contains("没能写入 logs/ 目录"),
+            "失败时要明说没能写进去: {missing}"
+        );
+    }
+
+    /// 接线守卫：hook 必须把真实的 flush 结果交给文案函数，而不是留着固定宣称落盘。
+    #[test]
+    fn the_panic_hook_uses_the_real_file_log_outcome() {
+        let src = include_str!("logger.rs").replace("\r\n", "\n");
+        let at = src
+            .find("pub fn install_panic_hook()")
+            .expect("install_panic_hook 不见了");
+        let body = &src[at..at + src[at..].find("\n}\n").expect("hook 的结尾")];
+        assert!(
+            body.contains("let file_log_written = flush_before_abort();"),
+            "hook 必须接收 flush_before_abort 的真实结局"
+        );
+        assert!(
+            body.contains("panic_notice_text(&payload, &location, file_log_written)"),
+            "hook 必须按实际落盘结局生成提示"
+        );
+        assert!(
+            !body.contains("详情已写入 logs/ 目录"),
+            "hook 里不能留着无条件宣称已落盘的固定文案"
+        );
     }
 }
