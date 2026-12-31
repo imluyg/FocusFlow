@@ -226,14 +226,24 @@ pub fn list_backup_sets() -> std::result::Result<Vec<BackupSet>, String> {
     Ok(sets)
 }
 
+/// 组名是不是年度库单元（四位数字且落在 `MIN_YEAR_DB_YEAR..=9999`）。
+///
+/// 与 `paths::is_year_db_file`、`aux_db_name` 同一把尺子：`0001` 这类四位数字
+/// 不是年份库，而是合法附属库；只按“四位数字”断言会把备份侧认作附属库的文件
+/// 在恢复侧当成年份库拒绝，进而挡住整组恢复。
+fn year_of_unit(unit: &str) -> Option<i32> {
+    if unit.len() != 4 || !unit.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    unit.parse::<i32>()
+        .ok()
+        .filter(|y| (paths::MIN_YEAR_DB_YEAR..=9999).contains(y))
+}
+
 /// 组名 → 恢复目标路径。认不出就 `None`（整组拒绝，不许恢复一半）。
 fn target_for_unit(unit: &str) -> Option<PathBuf> {
-    if unit.len() == 4 && unit.bytes().all(|b| b.is_ascii_digit()) {
-        return unit
-            .parse::<i32>()
-            .ok()
-            .filter(|y| (1000..=9999).contains(y))
-            .map(paths::year_db_path);
+    if let Some(year) = year_of_unit(unit) {
+        return Some(paths::year_db_path(year));
     }
     let target = paths::data_dir().join(format!("focusflow_{unit}.db"));
     // 与备份/导入同一把尺子复核：认不出的组名不许拼成一个没人认的库。
@@ -397,8 +407,7 @@ fn verify_restore_payload(db: &BackupFile) -> Result<(), String> {
     if user_tables == 0 {
         return Err("备份里没有任何数据表（空壳库）".to_string());
     }
-    let is_year = db.unit.len() == 4 && db.unit.bytes().all(|b| b.is_ascii_digit());
-    if is_year {
+    if year_of_unit(&db.unit).is_some() {
         let has_daily: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='daily_counts'",

@@ -556,6 +556,43 @@ fn an_unreadable_baseline_is_told_apart_from_a_first_backup() {
     }
 }
 
+/// 备份异常体检的指纹必须与统计读取面同一口径：负计数行按 0 计，只有负数的行不算一天。
+/// 否则基线 800+500-400 会被读成 900（低于 1000 的样本下限），下一份真掉到 600 时
+/// 整轮体检静默关闭；丢掉负行还会制造假骤降。
+#[test]
+fn backup_fingerprint_clamps_negative_rows_to_the_reading_ruler() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("baseline_negative_rows");
+    let dir = paths::backup_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let baseline = dir.join("focusflow_2026_20260102_000000.db");
+    {
+        let conn = Connection::open(&baseline).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE daily_counts(date_key INTEGER PRIMARY KEY, count INTEGER);
+             INSERT INTO daily_counts VALUES (1, 800), (2, 500), (3, -400), (4, 0);",
+        )
+        .unwrap();
+    }
+    match probe_backup_fingerprint(&baseline) {
+        BackupProbe::Read(fp) => {
+            assert_eq!(fp.total, 1300, "负行不能抵小体检基线总量");
+            assert_eq!(fp.days, 2, "负数/零行不算有效统计日");
+            assert!(
+                is_suspicious_change(
+                    fp,
+                    BackupFingerprint {
+                        total: 600,
+                        days: 2
+                    }
+                ),
+                "真实基线 1300 掉到 600 应触发可疑告警，不能因 900 < MIN_SAMPLE 静默"
+            );
+        }
+        other => panic!("应读出体检指纹，实得 {other:?}"),
+    }
+}
+
 /// 「备份目录问不出」与「这一组还没有备份」是两件事。
 ///
 /// 旧写法 `read_dir(...).ok()?` 把两者折成同一个 `None`，而调用方拿 `None` 就按

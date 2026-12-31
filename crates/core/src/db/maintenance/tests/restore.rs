@@ -99,6 +99,58 @@ fn restoring_a_set_brings_the_year_database_back() {
     }
 }
 
+/// 备份侧把 `focusflow_0001.db` 当作附属库（四位年份只认 1000..=9999），
+/// 恢复侧必须用同一把尺子；否则一个这样的附属库会让整组备份永远恢复不了。
+#[test]
+fn a_low_numbered_auxiliary_db_does_not_block_restoring_its_group() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_low_aux_unit");
+    let year = 2026;
+    let year_path = seed_year(year, 1, 111);
+    let aux_path = paths::data_dir().join("focusflow_0001.db");
+    {
+        let conn = Connection::open(&aux_path).unwrap();
+        conn.execute_batch("CREATE TABLE t(value INTEGER); INSERT INTO t VALUES (7);")
+            .unwrap();
+    }
+    let outcome = backup_database(5);
+    assert!(
+        outcome.is_complete(),
+        "夹具前提：0001 这类附属库也该被正常备份: {outcome:?}"
+    );
+    let stamp = newest_stamp();
+    let listed = list_backup_sets().unwrap();
+    let group = listed.iter().find(|s| s.stamp == stamp).unwrap();
+    assert!(
+        group.dbs.iter().any(|d| d.unit == "0001"),
+        "夹具前提：备份组里要真的含 0001 附属库: {:?}",
+        group.dbs.iter().map(|d| &d.unit).collect::<Vec<_>>()
+    );
+
+    // 备份之后改掉两个库，恢复必须把年度库与 0001 附属库都带回原样。
+    {
+        let conn = Connection::open(&year_path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 999 WHERE date_key = 1", [])
+            .unwrap();
+    }
+    {
+        let conn = Connection::open(&aux_path).unwrap();
+        conn.execute("UPDATE t SET value = 999", []).unwrap();
+    }
+    let report = restore_set(&stamp).expect("含 0001 附属库的备份组应能整组恢复");
+    assert!(
+        report.error.is_none(),
+        "恢复不应留下错误: {:?}",
+        report.error
+    );
+    assert_eq!(read_count(&year_path, 1), 111, "年度库应恢复到备份时点");
+    let aux_value: i64 = Connection::open(&aux_path)
+        .unwrap()
+        .query_row("SELECT value FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(aux_value, 7, "0001 附属库应恢复到备份时点");
+}
+
 /// 备份旁边若还留着非空 `-wal`（旧版备份、收尾被占用而保守保留），恢复必须把
 /// WAL 里已提交的数据一起恢复，不能只复制主库然后报成功。
 #[test]

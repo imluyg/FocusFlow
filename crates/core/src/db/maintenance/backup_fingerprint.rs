@@ -53,17 +53,23 @@ pub(crate) fn probe_backup_fingerprint(path: &Path) -> BackupProbe {
         Ok(conn) => conn,
         Err(e) => return BackupProbe::Unreadable(format!("打开备份失败: {e}")),
     };
+    // 与统计读取面同一把钳零尺子：负计数行不能抵小基线（例如 800+500-400 旧算法
+    // 得 900，低于 MIN_SAMPLE ⇒ 下一份真掉到 600 时整轮体检静默），也不能算成
+    // 有效统计日。
+    let positive = queries::POSITIVE_COUNT;
     let total = match conn.query_row(
-        "SELECT COALESCE(SUM(count), 0) FROM daily_counts",
+        &format!("SELECT COALESCE(SUM({positive}), 0) FROM daily_counts"),
         [],
         |r| r.get::<_, i64>(0),
     ) {
         Ok(v) => v,
         Err(e) => return BackupProbe::Unreadable(format!("读 daily_counts 总量失败: {e}")),
     };
-    let days = match conn.query_row("SELECT COUNT(*) FROM daily_counts", [], |r| {
-        r.get::<_, i64>(0)
-    }) {
+    let days = match conn.query_row(
+        "SELECT COUNT(CASE WHEN count > 0 THEN 1 END) FROM daily_counts",
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
         Ok(v) => v,
         Err(e) => return BackupProbe::Unreadable(format!("读 daily_counts 天数失败: {e}")),
     };

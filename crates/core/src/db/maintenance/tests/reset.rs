@@ -189,6 +189,138 @@ fn heal_rescales_hourly_against_the_recomputed_daily() {
     );
 }
 
+/// 自愈与明细探测必须和读取面用同一把尺子：负计数行按 0 计。
+/// daily=20、明细 A=15/B=-10 时，读面给出的 Σkey_counts 是 15，
+/// 自愈只能把 daily 改成 15，不能拿裸 SUM 的 5 把当天写小、再带着 hourly 一起缩成 5。
+#[test]
+fn heal_clamps_negative_key_rows_to_the_reading_ruler() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("heal_negative_key_rows");
+    let year = chrono::Local::now().year();
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (1, 20)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO key_counts (date_key, key_name, count) VALUES (1, 'A', 15), (1, 'B', -10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (1, 9, 20)",
+            [],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    {
+        let ro = connection::open_ro(&path).unwrap();
+        let before = daily_inconsistency(&ro);
+        assert!(
+            before.has_daily_mismatch,
+            "daily=20 应被判为与钳零后的明细 15 不一致"
+        );
+        assert!(
+            before.hourly_mismatch_days.is_empty(),
+            "钳零后的 hourly 合计 20 与旧 daily 暂时一致: {:?}",
+            before.hourly_mismatch_days
+        );
+    }
+
+    heal_daily_consistency();
+
+    let conn = connection::open_ro(&path).unwrap();
+    let daily: i64 = conn
+        .query_row("SELECT count FROM daily_counts WHERE date_key=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let hourly: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(count), 0) FROM hourly_counts WHERE date_key=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        daily, 15,
+        "daily 必须按钳零后的 Σkey_counts 重算，不能被负行抵成 5"
+    );
+    assert_eq!(hourly, 15, "hourly 必须跟着重算后的 daily 对齐");
+    drop(conn);
+
+    let ro = connection::open_ro(&path).unwrap();
+    let after = daily_inconsistency(&ro);
+    assert!(!after.has_daily_mismatch);
+    assert!(
+        after.hourly_mismatch_days.is_empty(),
+        "自愈完成后不能再报偏差: {:?}",
+        after.hourly_mismatch_days
+    );
+}
+
+/// 负的小时行不参与 Σhourly：daily=10、hourly={10,-5} 在读取面看来已经是 10。
+/// 旧探测拿裸 SUM 得 5，报出实际上不存在的偏差；自愈又因钳零后 cur_total==target
+/// 原地返回，于是每次启动都重复报「重算 1 天」而永不收敛。
+#[test]
+fn heal_treats_negative_hourly_rows_as_zero_and_converges() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("heal_negative_hourly_rows");
+    let year = chrono::Local::now().year();
+    let path = paths::year_db_path(year);
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        connection::ensure_schema(&conn, year).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts (date_key, count) VALUES (2, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO key_counts (date_key, key_name, count) VALUES (2, 'A', 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hourly_counts (date_key, hour, count) VALUES (2, 0, 10), (2, 1, -5)",
+            [],
+        )
+        .unwrap();
+    }
+    queries::invalidate_years_cache();
+    {
+        let ro = connection::open_ro(&path).unwrap();
+        let before = daily_inconsistency(&ro);
+        assert!(!before.has_daily_mismatch, "daily 与钳零后的明细一致");
+        assert!(
+            before.hourly_mismatch_days.is_empty(),
+            "钳零后 Σhourly=10 与 daily 一致，不该报偏差: {:?}",
+            before.hourly_mismatch_days
+        );
+    }
+
+    heal_daily_consistency();
+
+    let ro = connection::open_ro(&path).unwrap();
+    let after = daily_inconsistency(&ro);
+    assert!(
+        after.hourly_mismatch_days.is_empty(),
+        "自愈后仍把这一天报成偏差，说明检测口径没跟读取面统一: {:?}",
+        after.hourly_mismatch_days
+    );
+    let daily: i64 = ro
+        .query_row("SELECT count FROM daily_counts WHERE date_key=2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(daily, 10, "本来一致的一天不应被徒手重算");
+}
+
 #[test]
 fn heal_preserves_days_without_key_detail() {
     let _lock = crate::paths::test_app_dir_lock();

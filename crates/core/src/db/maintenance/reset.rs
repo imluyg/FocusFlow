@@ -365,14 +365,17 @@ pub fn heal_daily_consistency() {
             // 连下面那条 info 都不会印出来，看起来像"这个库不需要修"。
             // 只重算当天确有 key_counts 明细的日子：纯聚合旧库与混合库里的无明细日
             // 都可能是真实历史，不能因为没有明细就把它清零。
+            // 负计数行与读取面一样按 0 计：裸 SUM 会把 A=15、B=-10 读成 5，
+            // 把 daily 写小，随后 hourly 也跟着缩成 5；钳零后应为 15。
+            let positive = queries::POSITIVE_COUNT;
             fixed_daily = match conn
                 .execute(
-                    "UPDATE daily_counts SET count = COALESCE(
-                         (SELECT SUM(count) FROM key_counts WHERE key_counts.date_key = daily_counts.date_key), 0)
+                    &format!("UPDATE daily_counts SET count = COALESCE(
+                         (SELECT SUM({positive}) FROM key_counts WHERE key_counts.date_key = daily_counts.date_key), 0)
                      WHERE count != COALESCE(
-                         (SELECT SUM(count) FROM key_counts WHERE key_counts.date_key = daily_counts.date_key), 0)
+                         (SELECT SUM({positive}) FROM key_counts WHERE key_counts.date_key = daily_counts.date_key), 0)
                      AND EXISTS (
-                         SELECT 1 FROM key_counts WHERE key_counts.date_key = daily_counts.date_key)",
+                         SELECT 1 FROM key_counts WHERE key_counts.date_key = daily_counts.date_key)"),
                     [],
                 ) {
                 Ok(n) => n,
@@ -472,16 +475,22 @@ pub(crate) struct Inconsistency {
 /// 只读体检：找出 daily/hourly 与明细表不一致的天。
 pub(crate) fn daily_inconsistency(conn: &Connection) -> Inconsistency {
     let mut probe_errors: Vec<String> = Vec::new();
+    // 与查询层同一把钳零尺子：daily/hourly 的负计数行不参与汇总，否则体检会
+    // 报出读取面根本不存在的偏差；hourly 甚至会因 cur_total==target 原地返回而
+    // 每次启动都重复报「重算 N 天」永不收敛。
+    let positive = queries::POSITIVE_COUNT;
     // 1. 有没有哪天的 daily != Σkey_counts，且该天确有明细。
     //    没有 key_counts 行不等于当天真实计数为 0：只剩聚合表的旧库没有明细，
     //    把它当残留清零会直接删掉整年历史。
     //    只有 `QueryReturnedNoRows` 才是"没有偏差"；其余 Err 是"没探测成"。
     let has_daily_mismatch = match conn.query_row(
-        "SELECT 1 FROM daily_counts d
-          WHERE d.count != COALESCE((SELECT SUM(count) FROM key_counts k
+        &format!(
+            "SELECT 1 FROM daily_counts d
+          WHERE d.count != COALESCE((SELECT SUM({positive}) FROM key_counts k
                                       WHERE k.date_key = d.date_key), 0)
             AND EXISTS (SELECT 1 FROM key_counts k WHERE k.date_key = d.date_key)
-          LIMIT 1",
+          LIMIT 1"
+        ),
         [],
         |_| Ok(()),
     ) {
@@ -493,12 +502,12 @@ pub(crate) fn daily_inconsistency(conn: &Connection) -> Inconsistency {
         }
     };
     // 2. 有没有哪天的 Σhourly != daily
-    let hourly_mismatch_days = match conn.prepare(
+    let hourly_mismatch_days = match conn.prepare(&format!(
         "SELECT d.date_key FROM daily_counts d
-          JOIN (SELECT date_key, SUM(count) s FROM hourly_counts GROUP BY date_key) h
+          JOIN (SELECT date_key, SUM({positive}) s FROM hourly_counts GROUP BY date_key) h
             ON h.date_key = d.date_key
-          WHERE h.s != d.count",
-    ) {
+          WHERE h.s != d.count"
+    )) {
         Ok(mut s) => match s.query_map([], |r| r.get::<_, i64>(0)) {
             // 逐行解码失败不许 `flatten()` 丢掉：那几天不进清单、probe_errors 仍是空，
             // 体检就把"读坏了几天"报成健康 —— 与上面 `probe_errors` 那段说的同一族。
