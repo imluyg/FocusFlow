@@ -1205,7 +1205,7 @@ fn panel_shows_overview_cards_heatmap_and_period_details() {
     );
     for pair in g.months.windows(2) {
         assert!(
-            pair[0].last_col <= pair[1].first_col,
+            pair[0].last_col < pair[1].first_col,
             "月份列区间不能重叠: {:?} / {:?}",
             pair[0],
             pair[1]

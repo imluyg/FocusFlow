@@ -109,6 +109,37 @@ fn app_detail_ignores_rows_from_the_future() {
     assert_eq!(d.trend[29].1, 100, "分布里今天仍是今天的数");
 }
 
+/// 被手改/坏导入留下的负数秒不许抵掉别的应用：榜单合计、每应用合计与详情按天序列
+/// 用同一把尺子（sequence 那一侧逐行 `sec.max(0)`）。裸 `SUM(seconds)` 会让「周期总时长」
+/// 比详情自己的分子还小（占比 >100%），只剩负数的应用还会占着名次。
+#[test]
+fn a_negative_seconds_row_cannot_cancel_the_ranking_total() {
+    let _lock = paths::test_app_dir_lock();
+    let _tmp = paths::test_app_dir("app_detail_negative");
+    let today = Local::now().date_naive();
+    seed_apps(&[(today, "编辑器", 600), (today, "坏行", -50)]);
+    connection::clear_ro_cache();
+
+    let board = app_stats_totals(Some(1), None);
+    assert_eq!(board.total, 600, "负秒行不许把合计抵成 550");
+    assert_eq!(board.rows.get("编辑器"), Some(&600));
+    assert!(
+        !board.rows.contains_key("坏行"),
+        "钳成 0 秒的应用不该进榜: {:?}",
+        board.rows
+    );
+
+    let d = get_app_detail("编辑器", -1);
+    assert_eq!(d.period_seconds, 600);
+    assert_eq!(d.period_total, 600, "分母与分子同一把尺子");
+    assert_eq!((d.rank, d.app_count), (1, 1));
+
+    let bad = get_app_detail("坏行", -1);
+    assert_eq!(bad.period_seconds, 0);
+    assert_eq!(bad.rank, 0, "被钳成 0 秒的行不参与排名");
+    assert_eq!(bad.active_days, 0);
+}
+
 /// 某一年库打不开时，详情要把那一句带出来 —— 否则「活跃天数 / 首次使用」都是假断言。
 #[test]
 fn app_detail_keeps_the_unreadable_years() {

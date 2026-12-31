@@ -645,6 +645,22 @@ fn build_heatmap(today: NaiveDate, daily: &[(String, u64)]) -> HeatGrid {
         }
         columns.push(week);
     }
+    // 相邻两个月几乎总在同一个周列里交接（每月 1 号多半落在周中）：原始累计下
+    // 两边的 `[first_col, last_col]` 会共用那一列，渲染按区间中点居中画刻度时，
+    // 相邻月份标签会挤在一起（某个月只剩一列时更会叠成一团）。共享列只分给一家：
+    // - 首个边界共享时留给窗口首月（它可能只剩这一列）；
+    // - 其余边界（含末尾的当月）归新月，上月止于前一列。
+    // 这样每个月份区间非空且严格互斥，刻度中点各自落在自己的列段里。
+    for i in 1..months.len() {
+        if months[i].1.first_col <= months[i - 1].1.last_col {
+            let shared = months[i].1.first_col;
+            if i == 1 {
+                months[i].1.first_col = shared + 1;
+            } else {
+                months[i - 1].1.last_col = shared.saturating_sub(1);
+            }
+        }
+    }
     let months: Vec<HeatMonth> = months.into_iter().map(|(_, m)| m).collect();
     let window_total: u64 = counts.values().copied().sum();
     let window_days = counts.values().filter(|c| **c > 0).count();
@@ -825,4 +841,47 @@ fn thousands(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod month_tick_tests {
+    use super::*;
+
+    fn assert_disjoint(today: NaiveDate) {
+        let grid = build_heatmap(today, &[]);
+        assert!(!grid.months.is_empty(), "{today}: 53 周窗口至少有一个月");
+        assert_eq!(grid.months[0].first_col, 0, "{today}: 首个刻度从第一列起");
+        assert_eq!(
+            grid.months.last().unwrap().label,
+            format!("{}月", chrono::Datelike::month(&today)),
+            "{today}: 最后一个刻度就是当月"
+        );
+        for m in &grid.months {
+            assert!(m.first_col <= m.last_col, "{today}: 空月份区间 {m:?}");
+            assert!(m.last_col < HEAT_WEEKS, "{today}: 越界 {m:?}");
+        }
+        for pair in grid.months.windows(2) {
+            assert!(
+                pair[0].last_col < pair[1].first_col,
+                "{today}: 相邻月份共用了列（刻度会挤在一起）: {:?} / {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// 月首落在周中（2026-12-01 周二）与窗口从年末那几天开始（2026-01-02 周五，
+    /// 首周同时跨 12 月与 1 月）两处旧实现都让相邻月份共用一列；固定日期不跟
+    /// Local::now() 走，免得只有某些日子能复现。
+    #[test]
+    fn month_ticks_never_share_a_column() {
+        for today in [
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(),
+        ] {
+            assert_disjoint(today);
+        }
+    }
 }

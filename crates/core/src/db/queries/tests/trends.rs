@@ -1680,6 +1680,55 @@ fn a_day_window_with_a_past_year_reads_the_end_of_that_year() {
     );
 }
 
+/// 未来年份（时钟被拨快过再回拨、恢复旧备份都会留下未来年库）给了 `year=Some(y)` 与
+/// 有限窗口时，窗口必须落在 `y` 年那最后 N 天，而不是落进今年、却拿 `y` 年库的
+/// `date_key` 一个都对不上（静默全 0，`unreadable` 还是空的）。
+#[test]
+fn a_day_window_with_a_future_year_reads_the_end_of_that_year() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("year_window_future");
+    invalidate_years_cache();
+    let future = Local::now().year() + 1;
+    let dec30 = chrono::NaiveDate::from_ymd_opt(future, 12, 30).unwrap();
+    let dec31 = chrono::NaiveDate::from_ymd_opt(future, 12, 31).unwrap();
+    seed_daily_keys(
+        future,
+        &[(dec30, 7, 7, &[("A", 7)]), (dec31, 9, 9, &[("A", 9)])],
+    );
+    {
+        let conn = connection::open_rw(&paths::year_db_path(future)).unwrap();
+        for (d, n) in [(dec30, 7), (dec31, 9)] {
+            conn.execute(
+                "INSERT INTO hourly_counts (date_key, hour, count) VALUES (?1, 9, ?2)",
+                rusqlite::params![day_key_of_date(d), n],
+            )
+            .unwrap();
+        }
+    }
+    connection::clear_ro_cache();
+
+    let daily = daily_counts_totals(2, Some(future));
+    assert_eq!(
+        daily.series,
+        vec![
+            (format!("{future}-12-30"), 7),
+            (format!("{future}-12-31"), 9)
+        ],
+        "未来年份的窗口该落在那一年的最后两天，而不是今年"
+    );
+    assert!(daily.unreadable.is_empty(), "{:?}", daily.unreadable);
+    assert_eq!(
+        stats_totals(Some(2), Some(future)).total,
+        16,
+        "榜的总数也走同一段窗口"
+    );
+    assert_eq!(
+        hourly_window_totals(2, Some(future)).hours[9],
+        16,
+        "每小时分布也走同一段窗口"
+    );
+}
+
 /// 「较上期」那两段必须**首尾相接、等长、零重叠**；今日/总计没有等长上期。
 ///
 /// 卡片角上那句小字的分子与分母都从这里来：差一天、多一天、或两段叠一天，屏上只会显示

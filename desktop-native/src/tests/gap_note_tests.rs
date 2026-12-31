@@ -1,5 +1,36 @@
 use super::*;
 
+/// 同一本读不动的年度库会被两趟读数各点名一次（本期与「较上期」都跨那一年）：
+/// 同一句缺口只保留一次，否则页脚把条数数重、年份念成「2025 年、2025 年」
+/// 等 2 年。
+#[test]
+fn the_same_gap_is_only_counted_once() {
+    let gaps = vec![
+        "2025 年库按键统计读不出来: 库被占用".to_string(),
+        "2025 年库按键统计读不出来: 库被占用".to_string(),
+        "2026 年库按键统计读不出来: 打不开".to_string(),
+        "2025 年库按键统计读不出来: 库被占用".to_string(),
+    ];
+    let deduped = data::dedup_gaps(gaps);
+    assert_eq!(
+        deduped,
+        vec![
+            "2025 年库按键统计读不出来: 库被占用".to_string(),
+            "2026 年库按键统计读不出来: 打不开".to_string(),
+        ],
+        "只合并逐字相同的缺口，并保留第一次出现的顺序"
+    );
+    assert_eq!(
+        gap_years(&deduped, queries::DOMAIN_KEYS),
+        "2025 年、2026 年"
+    );
+    let foot = footer_line(r"E:\data", &deduped, queries::DOMAIN_KEYS);
+    assert!(
+        foot.contains("2 条读数没读全"),
+        "重复的那条不许再算进条数: {foot}"
+    );
+}
+
 #[test]
 fn each_chart_claims_only_its_own_domain() {
     let gaps = vec![

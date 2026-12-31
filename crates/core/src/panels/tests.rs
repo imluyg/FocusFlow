@@ -1,5 +1,6 @@
 use super::edge::{build_view, refresh_hint, EdgePanel, EdgeSnapshot, PANEL_CLOSED};
 use super::{Panel, Registry};
+use crate::edge_history::RefreshStart;
 use crate::ui_model::{PluginView, Widget};
 
 fn snap(
@@ -156,17 +157,30 @@ fn the_hint_line_only_shows_when_there_is_one() {
     let quiet = build_view(&empty(), None);
     assert!(!labels(&quiet).iter().any(|l| l.contains("已启动后台读取")));
 
-    let loud = build_view(&empty(), Some(refresh_hint(true)));
-    assert!(labels(&loud).iter().any(|l| l == refresh_hint(true)));
+    let started = refresh_hint(&RefreshStart::Started);
+    let loud = build_view(&empty(), Some(&started));
+    assert!(labels(&loud).iter().any(|l| l == &started));
 }
 
 #[test]
-fn the_refresh_hint_has_two_outcomes() {
+fn the_refresh_hint_has_three_outcomes() {
     assert_eq!(
-        refresh_hint(true),
+        refresh_hint(&RefreshStart::Started),
         "已启动后台读取，读完后这个面板的数值会自己更新（不用重开面板）"
     );
-    assert_eq!(refresh_hint(false), "上一次读取还没结束，稍后再试");
+    assert_eq!(
+        refresh_hint(&RefreshStart::Busy),
+        "上一次读取还没结束，稍后再试"
+    );
+    let failed = refresh_hint(&RefreshStart::ThreadFailed("no more threads".into()));
+    assert!(
+        failed.contains("no more threads") && failed.contains("没能启动后台读取"),
+        "线程起不来要说真正的原因: {failed}"
+    );
+    assert!(
+        !failed.contains("上一次读取还没结束"),
+        "没有轮次在跑时不许说成上一轮还在跑: {failed}"
+    );
 }
 
 /// 文案与控件顺序照抄 Lua 版：迁移只许改实现，不许顺手改交互。

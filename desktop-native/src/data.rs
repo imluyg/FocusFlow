@@ -563,6 +563,15 @@ pub(crate) fn can_reuse_snapshot(last: Option<SnapshotKey>, now: SnapshotKey) ->
     last == Some(now)
 }
 
+/// 按原顺序去掉完全相同的缺口句（`stats` 与「较上期」、今日那一格各自点名同一年的库
+/// 故障时会出现同一句两遍）。只合并逐字相同的那条：不同原因/不同域名照常各占一条。
+pub(crate) fn dedup_gaps(gaps: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    gaps.into_iter()
+        .filter(|g| seen.insert(g.clone()))
+        .collect()
+}
+
 /// 周期 → 查询窗口天数：`None` = 全部历史。
 fn window_days(period: i64) -> Option<i64> {
     match period {
@@ -985,6 +994,10 @@ pub fn load(period: i64) -> Snapshot {
     if let Some(g) = &today_why {
         gaps.push(g.clone());
     }
+    // 同一个坏年份可能被两趟读数各点名一次（本期与「较上期」都跨那一年、今日那一格
+    // 独立再问一遍）：同一句缺口只保留一次，否则页脚把「几条没读全」数重、年份念成
+    // 「2025 年、2025 年」。
+    let gaps = dedup_gaps(gaps);
 
     Snapshot {
         period,

@@ -736,6 +736,44 @@ fn live_round_is_not_stolen_but_a_wedged_one_is() {
     reset_slot();
 }
 
+/// 线程根本没起来（OS 线程配额、内存不足）时：结局必须是 `ThreadFailed(原因)` 而不是
+/// `Busy`（没有任何轮次在跑），槽位必须回滚为 idle，紧接着再点一次还能再进入 claim。
+/// 真去把线程配额耗光不现实，所以把「起线程」这一步替换成必然失败的闭包。
+#[test]
+fn a_thread_that_cannot_start_releases_the_slot_and_is_not_busy() {
+    let _lock = crate::paths::test_app_dir_lock();
+    reset_slot();
+    let base = std::time::Instant::now();
+    let out = spawn_update_with(base, |_job| {
+        Err(std::io::Error::other("cannot create thread"))
+    });
+    assert_eq!(
+        out,
+        RefreshStart::ThreadFailed("cannot create thread".to_string()),
+        "起线程失败要和「上一轮还在跑」分开报"
+    );
+    assert_eq!(
+        refresh_state_at(base),
+        "idle",
+        "线程没起来要回滚槽位，不能留在 running 让用户永远等一个不存在的轮次"
+    );
+    assert!(
+        claim_round(base).is_some(),
+        "回滚后紧接着再点一次必须能占到位"
+    );
+    reset_slot();
+
+    // 反向腿：真有一轮在正常跑时，再点一次必须仍是 Busy（不排队、不放大复制开销）。
+    fake_running_round(base);
+    let busy = spawn_update_with(base + std::time::Duration::from_secs(1), |_job| Ok(()));
+    assert_eq!(busy, RefreshStart::Busy);
+    assert_eq!(
+        refresh_state_at(base + std::time::Duration::from_secs(1)),
+        "running"
+    );
+    reset_slot();
+}
+
 /// 被接管的那一轮之后就算真的回来，也不许改写新一轮的状态。
 #[test]
 fn superseded_round_cannot_write_back_its_result() {

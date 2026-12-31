@@ -150,11 +150,19 @@ pub(crate) fn build_view(snap: &EdgeSnapshot, hint: Option<&str>) -> PluginView 
 }
 
 /// 点「刷新数据」之后那句提示：只有真启动了后台刷新才说「已启动」。
-pub(crate) fn refresh_hint(started: bool) -> &'static str {
-    if started {
-        "已启动后台读取，读完后这个面板的数值会自己更新（不用重开面板）"
-    } else {
-        "上一次读取还没结束，稍后再试"
+///
+/// 三种结局各说各的：线程起不来（`ThreadFailed`）时槽位已经回滚为 idle、根本没有
+/// 任何一轮在跑，不能和 `Busy` 共用一个「上一次读取还没结束」—— 那会让用户一直等
+/// 一个不存在的轮次。
+pub(crate) fn refresh_hint(outcome: &edge_history::RefreshStart) -> String {
+    match outcome {
+        edge_history::RefreshStart::Started => {
+            "已启动后台读取，读完后这个面板的数值会自己更新（不用重开面板）".to_string()
+        }
+        edge_history::RefreshStart::Busy => "上一次读取还没结束，稍后再试".to_string(),
+        edge_history::RefreshStart::ThreadFailed(why) => {
+            format!("没能启动后台读取：{why}。上一次读取并没有在跑，稍后再试或重启程序")
+        }
     }
 }
 
@@ -183,7 +191,7 @@ impl Panel for EdgePanel {
             // 只启动后台刷新：Edge 库读取可能要几百毫秒到数秒（被锁时还要复制整份快照），
             // 同步等会把整个界面冻住。
             let started = edge_history::spawn_update_today();
-            self.hint = Some(refresh_hint(started).to_string());
+            self.hint = Some(refresh_hint(&started));
             if let Some(hint) = &self.hint {
                 tracing::info!("{hint}");
             }

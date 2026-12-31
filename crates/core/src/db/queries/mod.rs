@@ -770,8 +770,13 @@ fn query_apps_in_conn(
     } else {
         format!(" WHERE {cond}")
     };
+    // 负数秒只可能是手改/坏导入/坏恢复留下的垃圾行：逐行钳到 0，别让它把别的应用/别的
+    // 日子抵掉。`app_detail::app_date_series` 的按天序列早就是 `sec.max(0)` 这一口径，
+    // 榜单若仍用裸 `SUM(seconds)`，「周期总时长」会比详情分子还小、占比超过 100%，
+    // 只剩负数行的应用还会占着一个名次。两处必须同一把尺子。
+    let positive_seconds = "CASE WHEN seconds > 0 THEN seconds ELSE 0 END";
     let summed = conn.query_row(
-        &format!("SELECT COALESCE(SUM(seconds), 0) FROM app_usage{where_clause}"),
+        &format!("SELECT COALESCE(SUM({positive_seconds}), 0) FROM app_usage{where_clause}"),
         rusqlite::params_from_iter(params.iter()),
         |r| r.get::<_, i64>(0),
     );
@@ -783,8 +788,12 @@ fn query_apps_in_conn(
     };
     // 必须按应用聚合后再进 HashMap：app_usage 主键是 (date_key, app_name)，
     // 同一应用跨多天有多行，裸选行 collect 会同名覆盖（只剩最后一天），总时长被吃掉一大截。
-    let sql =
-        format!("SELECT app_name, SUM(seconds) FROM app_usage{where_clause} GROUP BY app_name");
+    // `HAVING ... > 0`：钳成 0 秒的应用与「从来没记录过」同一含义，不进榜也不占名次
+    // （详情里那一条 `series.retain(|(_, sec)| *sec > 0)` 正是这条口径）。
+    let sql = format!(
+        "SELECT app_name, SUM({positive_seconds}) FROM app_usage{where_clause} \
+         GROUP BY app_name HAVING SUM({positive_seconds}) > 0"
+    );
     let map: HashMap<String, i64> = {
         let mapper = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
         let rows = match conn.prepare(&sql) {

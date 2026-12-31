@@ -511,31 +511,57 @@ fn is_wedged(slot: &RefreshSlot, now: std::time::Instant) -> bool {
             .is_some_and(|s| now.saturating_duration_since(s) >= RUNNING_STALE)
 }
 
-/// 非阻塞启动一次「今日 + 总数」刷新，返回是否真的启动了任务。
+/// 点一次「刷新数据」的结局：三态，不能并成一个 bool。
+///
+/// `Busy` 是「上一轮还在正常跑，稍后再试」；`ThreadFailed` 是「根本没有在跑的轮次，
+/// 槽位已回滚为 idle，线程创建失败」—— 两者并成 `false` 会让面板把后一种也说成
+/// 「上一次读取还没结束」，用户一直等一个不存在的轮次。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshStart {
+    Started,
+    Busy,
+    ThreadFailed(String),
+}
+
+/// 非阻塞启动一次「今日 + 总数」刷新，交回这一次启动的结局。
 ///
 /// 为什么必须异步：宿主 Lua 插件跑在**主线程**（Lua 状态机不是 `Send`，只能在主线程操作 ——
 /// 旧桌面端如此，原生端也一样，插件由 `desktop-native/src/main.rs` 在 GUI 线程里跑），
 /// 而一次同步刷新最坏要等 300ms busy
 /// 超时、再走三轮 ≤100MB 的整文件复制 —— 用户点「刷新数据」会把整个界面冻住。
 ///
-/// 已有一轮在跑时不再排队（重复点击不该放大复制开销），直接返回 `false`；
+/// 已有一轮在跑时不再排队（重复点击不该放大复制开销），直接交回 [`RefreshStart::Busy`]；
 /// 数值写进本地缓存库，插件下次渲染用 `get_edge_history_saved_*` 取。
-pub fn spawn_update_today() -> bool {
-    let Some(gen) = claim_round(std::time::Instant::now()) else {
-        return false;
+pub fn spawn_update_today() -> RefreshStart {
+    spawn_update_with(std::time::Instant::now(), |job| {
+        std::thread::Builder::new()
+            .name("edge-refresh".into())
+            .spawn(job)
+            .map(|_| ())
+    })
+}
+
+/// [`spawn_update_today`] 的本体：把「起线程」做成可注入的一步。
+///
+/// 测试要钉的是「线程创建失败 ⇒ 槽位回滚为 idle，且结局不是 Busy」这条分支 ——
+/// 真去把 OS 的线程配额耗光不现实，只能把 spawn 换成一个必然失败的闭包。
+pub(crate) fn spawn_update_with<F>(now: std::time::Instant, spawn: F) -> RefreshStart
+where
+    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+{
+    let Some(gen) = claim_round(now) else {
+        return RefreshStart::Busy;
     };
-    let spawned = std::thread::Builder::new()
-        .name("edge-refresh".into())
-        .spawn(move || {
-            let (res, _today, _total) = update_today_edge_history();
-            finish_round(gen, res);
-        });
-    match spawned {
-        Ok(_) => true,
+    let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+        let (res, _today, _total) = update_today_edge_history();
+        finish_round(gen, res);
+    });
+    match spawn(job) {
+        Ok(()) => RefreshStart::Started,
         Err(e) => {
             tracing::error!("启动 Edge 历史刷新线程失败: {e}");
             release_round(gen);
-            false
+            RefreshStart::ThreadFailed(e.to_string())
         }
     }
 }

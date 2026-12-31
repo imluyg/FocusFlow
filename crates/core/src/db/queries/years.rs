@@ -233,19 +233,21 @@ pub(crate) fn window_bounds(
     use chrono::Datelike;
     let days = clamp_query_days(days);
     let end = match year {
-        Some(y) if y < today.year() => chrono::NaiveDate::from_ymd_opt(y, 12, 31).unwrap_or(today),
+        // 显式给了年份，窗口就落在**那一年**：过去年份到 12-31，未来年份（时钟被拨快后
+        // 回拨、恢复旧备份留下的未来年库）同样到那一年的 12-31。旧写法只对 `y < 今年`
+        // 取年末，未来年份落到今天、起点也随之落进今年，却只读 `y` 年库 —— 每一格的
+        // date_key 都对不上，静默全 0 而 `unreadable` 仍是空的。
+        Some(y) if y != today.year() => chrono::NaiveDate::from_ymd_opt(y, 12, 31).unwrap_or(today),
         _ => today,
     };
     let mut start = date_minus_days(end, days - 1)
         .unwrap_or_else(|| end - Days::new((MAX_QUERY_DAYS - 1) as u64));
     if let Some(y) = year {
-        // 今年/过去年份的窗口不能从该年之前开始：那些日期键属于上一年的库，
-        // 却只读 `y` 年库，同样是静默 0。
-        if y <= today.year() {
-            if let Some(jan1) = chrono::NaiveDate::from_ymd_opt(y, 1, 1) {
-                if start < jan1 {
-                    start = jan1;
-                }
+        // 窗口不能从该年之前开始：那些日期键属于上一年的库，却只读 `y` 年库，
+        // 同样是静默 0（今年、过去年份与未来年份同一道夹子）。
+        if let Some(jan1) = chrono::NaiveDate::from_ymd_opt(y, 1, 1) {
+            if start < jan1 {
+                start = jan1;
             }
         }
     }
