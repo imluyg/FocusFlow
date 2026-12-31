@@ -288,8 +288,24 @@ pub fn text_read_verdict(units: usize, max_bytes: usize) -> TextReadVerdict {
 }
 
 /// 来源应用是否不在排除清单里（大小写不敏感）。
-pub fn source_allowed(source: &str, exclude: &[String]) -> bool {
-    source.is_empty() || crate::app_stats::is_recordable(source, exclude)
+///
+/// 来源已知就按来源进程判。来源**未知**（剪贴板 owner 为 NULL，或 owner 的进程名
+/// 这一轮解析不出来）时，旧写法直接放行，默认排除清单就形同虚设——密码管理器复制
+/// 口令时通常就在前台。此时拿复制当下的前台进程做第二道排除判定：只用于排除，
+/// 不回填 `source_app`（来源仍然诚实记空、不把字归到别人头上）。前台**已知且命中
+/// 名单**才拦；连前台都问不出来时（锁屏、无前台窗口等）照旧放行，不因读不到就丢掉
+/// 用户正常的复制（`clip.exe` 这类无主写法的端到端用例也走在这条上）。
+pub fn capture_source_allowed(source: &str, foreground: Option<&str>, exclude: &[String]) -> bool {
+    if exclude.is_empty() {
+        return true;
+    }
+    let source = source.trim();
+    if source.is_empty() {
+        return foreground
+            .map(|name| crate::app_stats::is_recordable(name.trim(), exclude))
+            .unwrap_or(true);
+    }
+    crate::app_stats::is_recordable(source, exclude)
 }
 
 /// 来源应用名归一：去首尾空白；空就是空，不编一个"未知"出来。

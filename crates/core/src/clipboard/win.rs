@@ -27,8 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    capture_config, is_self_sequence, note_self_sequence, now_ms, privacy_verdict, source_allowed,
-    text_verdict, CaptureConfig, PrivacyFlags, TextVerdict,
+    capture_config, capture_source_allowed, is_self_sequence, note_self_sequence, now_ms,
+    privacy_verdict, text_verdict, CaptureConfig, PrivacyFlags, TextVerdict,
 };
 
 /// CF_UNICODETEXT（WinUser.h：13）、CF_DIB（8）、CF_HDROP（15）、CF_BITMAP（2）。
@@ -562,7 +562,18 @@ fn capture_opened(cfg: &CaptureConfig) {
     } else {
         crate::app_stats::window_process_name(owner_hwnd.0 as isize).unwrap_or_default()
     };
-    if !source_allowed(&source_app, &cfg.exclude) {
+    // 来源未知（owner 为 NULL / 进程名解析失败）时，用当前前台进程补一道排除判定：
+    // 密码管理器复制口令通常就在前台；前台查不到则照旧放行（不因读不到而丢正常复制）。
+    // 只在来源为空时现查，已知来源不多付一次快照。
+    let foreground = if source_app.trim().is_empty() && !cfg.exclude.is_empty() {
+        crate::app_stats::foreground_app(0).map(|(_, name)| name)
+    } else {
+        None
+    };
+    if !capture_source_allowed(&source_app, foreground.as_deref(), &cfg.exclude) {
+        if source_app.trim().is_empty() {
+            tracing::debug!("剪贴板这一笔来源未知，按当前前台进程/排除名单跳过");
+        }
         return;
     }
     let sender = WATCHER_TX

@@ -34,6 +34,34 @@ fn privacy_formats_with_zero_flag_block_capture() {
     }));
 }
 
+/// 排除名单不能只认已知来源：剪贴板 owner 为 NULL（或进程名解析失败）时来源为空，
+/// 旧写法 `source.is_empty() || ...` 直接放行，密码管理器用无 owner 的方式复制口令
+/// 就会绕过默认排除名单入库。来源未知时按当前前台进程补一道闸；前台也读不到时
+/// 不因读不到就丢用户正常的复制。
+#[test]
+fn excluded_source_is_blocked_even_when_the_clipboard_owner_is_unknown() {
+    let exclude = vec!["keepassxc.exe".to_string(), "bitwarden.exe".to_string()];
+    // 来源已知：按来源名判（大小写不敏感，与 app_stats 同一把尺子）。
+    assert!(!capture_source_allowed("KeePassXC.exe", None, &exclude));
+    assert!(capture_source_allowed(
+        "notepad.exe",
+        Some("KeePassXC.exe"),
+        &exclude
+    ));
+    // 来源未知：用复制当下的前台进程做第二道闸。
+    assert!(!capture_source_allowed("", Some("KeePassXC.exe"), &exclude));
+    assert!(!capture_source_allowed(
+        "  ",
+        Some("Bitwarden.exe"),
+        &exclude
+    ));
+    assert!(capture_source_allowed("", Some("Notepad.exe"), &exclude));
+    // 连前台都问不出来：无法判定，照旧放行（与旧行为一致，不误伤正常复制）。
+    assert!(capture_source_allowed("", None, &exclude));
+    // 排除名单为空：没有可排除的对象，来源未知照常收录。
+    assert!(capture_source_allowed("", None, &[]));
+}
+
 /// 同一个搜索框筛历史与收藏：两页必须同一套分词与 AND 口径。
 #[test]
 fn the_snippet_filter_speaks_the_same_query_language_as_history() {
