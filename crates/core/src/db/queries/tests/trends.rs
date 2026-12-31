@@ -550,6 +550,49 @@ fn alltime_max_day_tie_across_years_picks_the_earliest_date() {
     );
 }
 
+/// 只有 0/负计数的坏行时「最高单日」与活跃天数都该是“没有记录”，
+/// 不能因为 `ORDER BY count DESC LIMIT 1` 把 0 或负数念成最高单日。
+#[test]
+fn the_alltime_max_day_ignores_zero_and_negative_rows() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("q_alltime_nonpositive");
+    let y_now = chrono::Local::now().year();
+    {
+        let conn = connection::open_rw(&paths::current_year_db_path()).unwrap();
+        connection::ensure_schema(&conn, y_now).unwrap();
+        conn.execute_batch(
+            "INSERT INTO daily_counts(date_key, count) VALUES
+             (1, 0), (2, -3), (3, -5)",
+        )
+        .unwrap();
+    }
+    invalidate_years_cache();
+    connection::clear_ro_cache();
+
+    let got = get_alltime_max_day();
+    assert!(
+        got.unreadable.is_empty(),
+        "夹具前提：库读得动，实得 {:?}",
+        got.unreadable
+    );
+    assert_eq!(got.max_day, None, "0 与负数都不算最高单日");
+    assert_eq!(got.active_days, 0, "非正计数的日子不算活跃天");
+
+    // 补一天正数：最高单日只能从正数里选，活跃天数也只数这一天。
+    {
+        let conn = connection::open_rw(&paths::current_year_db_path()).unwrap();
+        conn.execute(
+            "INSERT INTO daily_counts(date_key, count) VALUES (4, 2)",
+            rusqlite::params![],
+        )
+        .unwrap();
+    }
+    connection::clear_ro_cache();
+    let got = get_alltime_max_day();
+    assert_eq!(got.max_day, Some(("1970-01-05".to_string(), 2)));
+    assert_eq!(got.active_days, 1);
+}
+
 /// 「没有这张表」是真答案，「有表但查询失败」不是。
 #[test]
 fn a_missing_aggregate_table_is_an_answer_but_a_failed_query_is_not() {

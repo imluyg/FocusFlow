@@ -652,8 +652,11 @@ fn year_max_day_in_conn(conn: &Connection) -> YearMaxDay {
     // 那一年确实一天都没有，按 0 计是对的。
     let mut days = 0i64;
     let top = match conn.query_row(
+        // 只看 count > 0 的天：活跃天数本来就是这么数的（子查询），
+        // 但旧写法从全表取最大值，表里只有 0/负行时会交出 Some((date, 0))，
+        // 屏上「最高单日」显示 0 和某天，而不是和“没有记录”一样的“—”。
         "SELECT date_key, count, (SELECT COUNT(*) FROM daily_counts WHERE count > 0) \
-         FROM daily_counts ORDER BY count DESC, date_key ASC LIMIT 1",
+         FROM daily_counts WHERE count > 0 ORDER BY count DESC, date_key ASC LIMIT 1",
         [],
         |r| {
             days = r.get::<_, i64>(2)?;

@@ -32,6 +32,50 @@ fn the_tallest_weekday_bar_leaves_room_for_its_number() {
     );
 }
 
+/// 坏数据里的负数或非有限值不许变成负柱高：旧写法把柱子倒画到绘图区下方，
+/// 柱顶数字（`plot.bottom - hh - 18`）也跟着落到星期标签那一行。
+#[test]
+fn a_negative_or_non_finite_weekday_value_has_no_bar() {
+    let plot_h = 204.0;
+    for v in [-1.0, -1200.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            weekday_bar_height(v, 1200.0, plot_h),
+            0.0,
+            "v={v} 应该没有柱高"
+        );
+    }
+    for (max, plot_h) in [
+        (f32::NAN, 204.0),
+        (f32::INFINITY, 204.0),
+        (1200.0, f32::NAN),
+        (1200.0, f32::INFINITY),
+    ] {
+        assert_eq!(
+            weekday_bar_height(5.0, max, plot_h),
+            0.0,
+            "max={max} plot_h={plot_h} 应该没有柱高"
+        );
+    }
+}
+
+/// 纵轴顶格必须不小于最大值：`i64::MAX` 附近旧写法饱和后倒算出更小的顶格。
+#[test]
+fn the_axis_top_never_falls_below_an_extreme_maximum() {
+    for max in [
+        i64::MAX,
+        i64::MAX - 1,
+        i64::MAX - 2,
+        i64::MAX - 3,
+        i64::MAX - 4,
+    ] {
+        let top = crate::ui::widgets::axis_top(max);
+        assert!(top >= max, "axis_top({max}) = {top} 小于最大值");
+        assert!(top >= 4, "axis_top({max}) = {top} 小于最小刻度");
+    }
+    assert_eq!(crate::ui::widgets::axis_top(0), 4);
+    assert_eq!(crate::ui::widgets::axis_top(5), 8);
+}
+
 /// 接线守卫：画柱与画数字**两处**都问同一把尺子——少一处就是叠字复发的形状。
 #[test]
 fn the_weekday_bar_and_its_number_share_one_headroom() {

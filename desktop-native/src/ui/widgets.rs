@@ -117,10 +117,19 @@ pub(crate) fn plot_height(r: D2D_RECT_F) -> f32 {
 /// 没有"装不下"这回事：`p.text` 不带裁切，两句直接叠在一起。
 /// `max <= 0` / `plot_h <= 0` 交出 0：没有可画的高度就是没有高度，不返回负数。
 pub(crate) fn weekday_bar_height(v: f32, max: f32, plot_h: f32) -> f32 {
-    if max <= 0.0 || plot_h <= WEEKDAY_VALUE_HEADROOM {
+    // 负数/非有限值同样交出 0：坏库里一天的 count < 0 会让某星期聚合为负，
+    // 旧写法把柱子倒画到绘图区下方、柱顶数字压到星期标签上；
+    // `max`/`plot_h` 非有限时“<=”比较也为假，会算出 NaN 继续传给 D2D。
+    if !v.is_finite()
+        || v <= 0.0
+        || !max.is_finite()
+        || max <= 0.0
+        || !plot_h.is_finite()
+        || plot_h <= WEEKDAY_VALUE_HEADROOM
+    {
         return 0.0;
     }
-    (v / max) * (plot_h - WEEKDAY_VALUE_HEADROOM)
+    (v / max).clamp(0.0, 1.0) * (plot_h - WEEKDAY_VALUE_HEADROOM)
 }
 
 /// 版面原点与单位：整块板子等比缩放后居中。
@@ -138,12 +147,21 @@ pub(crate) fn heat_geom(r: D2D_RECT_F) -> (f32, f32, f32) {
 /// 纵轴的顶格：**点高与刻度共用这一个分母**（旧前端 `charts.js` 里 `axisTop` 那条规则搬过来）。
 /// 取 4 的倍数、不小于最大值、最多只让出 3 —— 五条等距网格线才每一档都念得出整数、
 /// 而且步长相等。分母要是分两处（点高一个、刻度一个），刻度就整体比实际低一截。
+/// 唯一例外是 `i64::MAX` 附近：可表示范围内没有更大的 4 的倍数，此时返回 `max` 本身，
+/// “不小于最大值”优先于“4 的倍数”。
 pub(crate) fn axis_top(max: i64) -> i64 {
     let m = max.max(1);
-    (m.saturating_add(3) / 4 * 4).max(4)
+    // `saturating_add(3)` 在 m 接近 i64::MAX 时饱和成 i64::MAX，
+    // `/4*4` 后得到 i64::MAX-3 < m，“顶格不小于最大值”的约定就被打破了。
+    // 上溢时 m 本身已经大于任何正常的四舍五入结果，直接拿它当顶格。
+    match m.checked_add(3) {
+        Some(rounded) => (rounded / 4 * 4).max(4),
+        None => m,
+    }
 }
 
-/// 第 `i` 条网格线对应的次数（0 = 顶格，往下四等分）。顶格是 4 的倍数 ⇒ 每档都是整数。
+/// 第 `i` 条网格线对应的次数（0 = 顶格，往下四等分）。正常时顶格是 4 的倍数 ⇒ 每档都是整数；
+/// 仅 `axis_top` 的极端上溢回退（顶格 = `max` 本身）末档可能不是 0。
 pub(crate) fn line_tick_value(top: i64, i: usize) -> i64 {
     top - top / 4 * i as i64
 }
