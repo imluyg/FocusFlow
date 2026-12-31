@@ -1078,11 +1078,16 @@ fn query_devices_in_conn(
     // 对外（UI 改名、别名表）仍以 device_key 字符串为准；GROUP BY 用整数 id
     // 顺带避免了按长文本分组的临时 B 树。
     // COALESCE 兜底：登记行缺失（历史库）时也不能丢计数。
+    // 0/负数的计数行只可能来自手改/坏导入/旧备份：与 app_usage 的负秒同一把尺子，
+    // 逐行钳到 0。否则负数会抵掉别的设备/别的日子，详情分子还可能大于排行分母
+    // （占比 >100%）；全是 0/负数的设备也不该占名次、算进「台数」。
+    let positive_count = "CASE WHEN dc.count > 0 THEN dc.count ELSE 0 END";
     let sql = format!(
         "SELECT COALESCE(d.device_key, {} || dc.device_id) AS dkey,
-                d.name, d.kind, SUM(dc.count) AS cnt
+                d.name, d.kind, SUM({positive_count}) AS cnt
          FROM device_counts dc LEFT JOIN devices d ON d.id = dc.device_id
-         {where_clause} GROUP BY dc.device_id",
+         {where_clause} GROUP BY dc.device_id
+         HAVING SUM({positive_count}) > 0",
         archived_device_key_sql_prefix(year)
     );
     let mapper = |r: &rusqlite::Row<'_>| {

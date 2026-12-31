@@ -218,7 +218,9 @@ pub(super) fn device_date_series(identity: &str) -> (Vec<(i64, i64)>, Vec<String
             Ok(YearRead::NoTable) => {}
             Ok(YearRead::Read(list)) => {
                 for (dk, c) in list {
-                    *merged.entry(dk).or_insert(0) += c;
+                    // 负数行是垃圾数据：逐行钳到 0（与 app_date_series 的 sec.max(0) 同一把尺子），
+                    // 不能让它抵掉另一年里同一台设备的有效计数。
+                    *merged.entry(dk).or_insert(0) += c.max(0);
                 }
             }
         }
@@ -264,6 +266,9 @@ pub fn get_device_detail(device_key: &str, period: i64) -> DeviceDetail {
     // 超过 100%，「最后记录日期」还会显示明天。趋势/"活跃天数/日均"都是从这份序列推的，
     // 在这里一次剔干净。
     series.retain(|(dk, _)| *dk <= today_key);
+    // 0 次的行不参与"活跃天数/首次最近"（与 app_detail 同一口径）：写入侧不会刻意
+    // 写 0/负数，但导入的旧库、坏备份可能带；上面的合并已经把负数钳成 0。
+    series.retain(|(_, c)| *c > 0);
 
     let from_key = period_start_key(today_key, period);
     let in_period = |dk: i64| dk >= from_key;

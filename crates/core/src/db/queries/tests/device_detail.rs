@@ -297,6 +297,92 @@ fn device_detail_reports_periods_and_trend() {
     crate::device_alias::invalidate_cache();
 }
 
+/// 0/负数的 device_counts 行只可能是手改/坏导入/旧备份留下的垃圾：
+/// 与 app_usage 的负秒同一把尺子——逐行钳到 0，0 次行不算「有输入的天」，
+/// 全零/负数的设备不进榜；详情与排行的分母必须同口径，否则占比会超过 100%。
+#[test]
+fn zero_and_negative_device_counts_do_not_inflate_active_days_or_rank() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("devdetail_dirty_counts");
+    let today = Local::now().date_naive();
+    let dk = |off: i64| day_key_of_date(today - chrono::Duration::days(off));
+    let a = "VID_046D&PID_C52B&MI_00";
+    let b = "VID_046D&PID_C52B&MI_01";
+    {
+        let path = paths::year_db_path(today.year());
+        let conn = crate::db::connection::open_rw(&path).unwrap();
+        crate::db::connection::ensure_schema(&conn, today.year()).unwrap();
+        conn.execute(
+            "INSERT INTO devices (device_key, name, kind) VALUES (?1, '鼠标', 'mouse')",
+            [a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO devices (device_key, name, kind) VALUES (?1, '键盘', 'keyboard')",
+            [b],
+        )
+        .unwrap();
+        let id_a = crate::db::connection::device_id_of(&conn, a).unwrap();
+        let id_b = crate::db::connection::device_id_of(&conn, b).unwrap();
+        for (off, n) in [(3, 10), (2, 0), (1, -5)] {
+            conn.execute(
+                "INSERT INTO device_counts (date_key, device_id, count) VALUES (?1, ?2, ?3)",
+                rusqlite::params![dk(off), id_a, n],
+            )
+            .unwrap();
+        }
+        // 只有 0 次行的设备不该出现在排行与详情里。
+        conn.execute(
+            "INSERT INTO device_counts (date_key, device_id, count) VALUES (?1, ?2, 0)",
+            rusqlite::params![dk(2), id_b],
+        )
+        .unwrap();
+    }
+    invalidate_years_cache();
+    connection::clear_ro_cache();
+
+    let totals = device_totals(None, None);
+    assert_eq!(totals.total, 10, "负数行不能抵掉有效计数: {totals:?}");
+    let row = totals
+        .devices
+        .iter()
+        .find(|d| d.key == a)
+        .expect("有正计数的设备应在榜");
+    assert_eq!(row.count, 10, "排行也要把负数钳到 0 再求和");
+    assert!(
+        !totals.devices.iter().any(|d| d.key == b),
+        "全是 0/负数行的设备不该进榜: {:?}",
+        totals.devices
+    );
+
+    let d = get_device_detail(a, 0);
+    assert_eq!(d.all, 10, "全部次数按钳零后的行求和");
+    assert_eq!(d.period_count, 10);
+    assert_eq!(d.period_total, totals.total, "详情分子与排行分母同口径");
+    assert_eq!(d.active_days, 1, "0 次与负数的行不算有输入的天");
+    assert_eq!(
+        d.first_date,
+        (today - chrono::Duration::days(3)).to_string()
+    );
+    assert_eq!(d.last_date, (today - chrono::Duration::days(3)).to_string());
+    assert!((d.avg_per_active_day - 10.0).abs() < 0.01);
+    assert_eq!(d.trend.last().unwrap().1, 0, "今天没输入，趋势应为 0");
+    let yesterday = d.trend.len() - 2;
+    assert_eq!(
+        d.trend[yesterday].1, 0,
+        "负数的行在趋势里按 0，不能画成负柱"
+    );
+
+    // 只有 0 行的设备：详情各项为 0、不进榜，不因垃圾行显示成「今天刚用过」。
+    let zero = get_device_detail(b, 0);
+    assert_eq!((zero.all, zero.period_count, zero.active_days), (0, 0, 0));
+    assert_eq!(
+        (zero.first_date.as_str(), zero.last_date.as_str()),
+        ("", "")
+    );
+    assert_eq!(zero.rank, 0, "钳成 0 次的设备不该占名次");
+}
+
 /// 单设备详情那两条 helper 与「类型那一格背后的那一问」都走同一批三态尺子
 /// （形状判据，理由同 `the_window_readers_ask_the_three_state_table_ruler`）。
 ///
