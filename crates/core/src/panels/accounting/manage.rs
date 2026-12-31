@@ -580,9 +580,10 @@ fn m_save_edit_cat(p: &mut AccountingPanel) {
             return;
         }
     }
-    // 撤回改名时用：尽量保留改名前原来的类型。
+    // 撤回改名时用：保留改名前原来的类型。**空串也要留下**：旧库的空类型是合法值，
+    // 折成 None 交给 update_category 会变成"保持当前类型"，回滚只撤名字不撤类型。
     let original_type = match accounting::category_type(&old_name) {
-        CategoryType::Value(t) if !t.is_empty() => Some(t),
+        CategoryType::Value(t) => Some(t),
         _ => None,
     };
     // 类型这一轮没读出来 ⇒ 交 None（宿主那侧的解释是「保持原类型」）。
@@ -629,7 +630,7 @@ fn m_save_edit_cat(p: &mut AccountingPanel) {
                 p.prefs.templates[i].cat = old_name.clone();
             }
             let (rolled, rollback_why) =
-                accounting::update_category(&new_name, &old_name, original_type.as_deref());
+                accounting::restore_category_rename(&new_name, &old_name, original_type.as_deref());
             if rolled {
                 p.result_text = format!(
                     "分类没有改名：分类预算或模板没存下来（{e}）。已撤回数据库里的改名，分类、预算与模板都留在 [{old_name}]；修好偏好存储后再试"

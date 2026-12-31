@@ -13,6 +13,107 @@ impl Drop for Scratch {
     }
 }
 
+/// 被拒的参数不能在报错前读/生成/改写 `config.ini`：`FocusFlowConfig::load` 结尾会把
+/// 补全后的默认键写回文件（原文件读不出来时还会把它改名成 `.corrupt-<ts>`），
+/// 与被拒命令「不产生任何副作用」相反。日志目录的创建是 `logger::init_logging`
+/// 的既有行为，这里只断言配置与配置派生文件。
+#[test]
+fn invalid_commands_leave_the_config_file_untouched() {
+    let cases: [&[&str]; 4] = [
+        &["--stats", "bogus"],
+        &["--export", "pdf"],
+        &["--no-such-command"],
+        &["--rename-device", "   ", "别名"],
+    ];
+    for (i, args) in cases.iter().enumerate() {
+        let scratch = scratch(&format!("config_untouched_{i}"));
+        let app_dir = scratch.0.join("app");
+        fs::create_dir_all(&app_dir).expect("建隔离程序目录");
+        let cfg = app_dir.join("config.ini");
+        // 只有一条真正的用户配置：若被 load 改写，它会变成补齐全部默认键的大文件。
+        let original = "[database]\nmax_backups = 9\n";
+        fs::write(&cfg, original).expect("写一份最小配置");
+        let out = Command::new(env!("CARGO_BIN_EXE_focusflow-cli"))
+            .args(*args)
+            .env("FOCUSFLOW_APP_DIR", &app_dir)
+            .current_dir(&scratch.0)
+            .output()
+            .expect("启动已构建的 CLI");
+        assert!(
+            !out.status.success(),
+            "{args:?} 应被拒并非 0 退出，实际 {:?}",
+            out.status.code()
+        );
+        assert_eq!(
+            fs::read_to_string(&cfg).expect("原配置还在"),
+            original,
+            "{args:?} 被拒后却改写了 config.ini"
+        );
+        assert_no_config_side_files(&app_dir, args);
+    }
+}
+
+/// 读不出来的原配置也不许被无效命令改名挪走：那会把用户唯一一份可手工修复的配置变成 `.corrupt-*`，
+/// 并生成一份默认 config.ini。
+#[test]
+fn an_unreadable_config_is_not_renamed_by_an_invalid_command() {
+    let scratch = scratch("config_unreadable_untouched");
+    let app_dir = scratch.0.join("app");
+    fs::create_dir_all(&app_dir).expect("建隔离程序目录");
+    let cfg = app_dir.join("config.ini");
+    let original = [0xFFu8, 0xFE, 0x00, 0x41];
+    fs::write(&cfg, original).expect("写一份读不出来的配置");
+    let args = ["--stats", "bogus"];
+    let out = Command::new(env!("CARGO_BIN_EXE_focusflow-cli"))
+        .args(args)
+        .env("FOCUSFLOW_APP_DIR", &app_dir)
+        .current_dir(&scratch.0)
+        .output()
+        .expect("启动已构建的 CLI");
+    assert!(!out.status.success(), "应被拒并非 0 退出");
+    assert_eq!(
+        fs::read(&cfg).expect("原配置还在"),
+        original,
+        "无效命令把读不出来的原配置改名或覆盖了"
+    );
+    assert_no_config_side_files(&app_dir, &args);
+}
+
+/// 原来没有配置文件时，被拒的参数也不许顺手生成一份默认 config.ini。
+#[test]
+fn invalid_commands_do_not_create_a_default_config() {
+    let scratch = scratch("config_not_created");
+    let app_dir = scratch.0.join("app");
+    fs::create_dir_all(&app_dir).expect("建隔离程序目录");
+    let args = ["--stats", "bogus"];
+    let out = Command::new(env!("CARGO_BIN_EXE_focusflow-cli"))
+        .args(args)
+        .env("FOCUSFLOW_APP_DIR", &app_dir)
+        .current_dir(&scratch.0)
+        .output()
+        .expect("启动已构建的 CLI");
+    assert!(!out.status.success(), "应被拒并非 0 退出");
+    assert!(
+        !app_dir.join("config.ini").exists(),
+        "被拒命令不该把默认 config.ini 生成出来"
+    );
+    assert_no_config_side_files(&app_dir, &args);
+}
+
+fn assert_no_config_side_files(app_dir: &Path, args: &[&str]) {
+    let names: Vec<String> = fs::read_dir(app_dir)
+        .expect("读隔离程序目录")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n == "config.ini.bak" || n.starts_with("config.ini.corrupt-")),
+        "{args:?} 被拒后留下了配置派生文件: {names:?}"
+    );
+}
+
 fn scratch(tag: &str) -> Scratch {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)

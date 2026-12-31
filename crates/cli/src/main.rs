@@ -194,16 +194,18 @@ fn run(args: &[String]) -> i32 {
         }
     }
 
-    // 有待搬运的数据目录就先把家搬了。CLI 与 GUI 读同一套库：只写配置不搬的话，
-    // 命令行会对着一个空的新目录统计出 0（就是"列出了这一年、查它却是 0"那一族），
-    // 所以这个入口也得自愈。但只放在有效的数据命令真正执行前：只读帮助和被拒参数
-    // 不产生任何副作用，不能让查用法或打错一条命令先删掉旧数据目录。
+    // 有待搬运的数据目录就先把家搬了；并且只在有效的数据命令真正执行前读配置。
+    // CLI 与 GUI 读同一套库：只写配置不搬的话，命令行会对着一个空的新目录统计出 0
+    // （就是"列出了这一年、查它却是 0"那一族），所以这个入口也得自愈。
+    // ⚠ 配置也放在这道闸里面：`config::instance()` 的 load 结尾会把补全的默认键写回
+    // config.ini（原文件读不出来时还会把它改名成 .corrupt-*），放在这里会让
+    // `--stats bogus`、`--export pdf`、未知命令这类被拒参数先改写用户配置 ——
+    // 与只读帮助/被拒参数"不产生任何副作用"的承诺相反。
     if command_will_use_data(args) {
         focusflow_core::data_location::run_pending_migration();
+        // 读取配置（读当前目录 config.ini，不存在则生成默认）
+        let _ = focusflow_core::config::instance();
     }
-
-    // 读取配置（读当前目录 config.ini，不存在则生成默认）
-    let _ = focusflow_core::config::instance();
 
     match args[0].as_str() {
         "--stats" => {

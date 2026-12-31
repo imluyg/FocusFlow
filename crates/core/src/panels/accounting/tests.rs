@@ -1517,6 +1517,55 @@ fn a_failed_budget_prefs_save_rolls_back_the_category_rename() {
     assert!(!p.prefs.budget.cats.contains_key("餐饮"));
 }
 
+/// 旧库分类的 `type=''` 是合法值（显示为「双向」）。改名同时改类型、偏好落盘又失败时，
+/// 回滚必须把类型也还原成空串 —— 不能只撤名字，把本次写进去的新类型留在库里。
+#[test]
+fn a_failed_rename_rollback_restores_the_legacy_empty_type() {
+    let (_lock, _tmp) = setup("acc_manage_rename_empty_type_rollback");
+    {
+        let conn = rusqlite::Connection::open(accounting::db_path()).expect("连上隔离记账库");
+        conn.execute(
+            "INSERT INTO categories(name, type) VALUES('旧空类型', '')",
+            [],
+        )
+        .expect("造一条旧库空类型分类");
+    }
+    let mut prefs = Prefs::default();
+    prefs.budget.cats.insert("旧空类型".to_string(), 200.0);
+    prefs
+        .save()
+        .expect("写分类预算（确保回滚路径会尝试落盘偏好）");
+
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.action("open_manage");
+    p.action("m_edit_cat_sel旧空类型");
+    assert_eq!(p.m_type, "both", "旧库空类型在编辑下拉里显示为双向");
+    p.set_field("m_name", "旧空类型新名");
+    p.set_field("m_type", "expense");
+    p.prefs.write_blocked = Some("测试：偏好只读".to_string());
+    p.action("m_save_edit_cat");
+
+    assert!(p.m_edit_open, "没改成时保留编辑弹窗并让用户能修好重试");
+    assert!(
+        p.result_text.contains("没有改名"),
+        "要把为什么没改说清: {}",
+        p.result_text
+    );
+    assert_eq!(
+        accounting::category_type("旧空类型"),
+        crate::accounting::CategoryType::Value(String::new()),
+        "回滚必须把旧库空类型原样还原，而不是留下本次写入的 expense/both"
+    );
+    assert_eq!(
+        accounting::category_type("旧空类型新名"),
+        crate::accounting::CategoryType::Absent,
+        "新名字不应留在库里"
+    );
+    assert_eq!(p.prefs.budget.cats.get("旧空类型"), Some(&200.0));
+    assert!(!p.prefs.budget.cats.contains_key("旧空类型新名"));
+}
+
 #[test]
 fn deleting_an_empty_category_does_not_ask() {
     let (_lock, _tmp) = setup("acc_manage_del_empty");

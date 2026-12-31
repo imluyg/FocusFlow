@@ -54,11 +54,18 @@ pub fn goal_status(
     today_pending: i64,
 ) -> GoalStatus {
     use chrono::{Local, NaiveDate};
+    // `today` 是调用方给的字符串：可能是手写/带时刻的形态。先按同一把尺子归一成
+    // 日期（认不出来就退回本地今天）—— 后面的读取走的是 `today_d`，如果 pending
+    // 仍按原始字符串入 map，它会被记到一个永远查不到的键上，`today`/连续/最长
+    // 都少算这一笔而没有任何报错。
+    let today_d =
+        NaiveDate::parse_from_str(today, "%Y-%m-%d").unwrap_or_else(|_| Local::now().date_naive());
+    let today_key = today_d.format("%Y-%m-%d").to_string();
     let mut map: std::collections::HashMap<&str, i64> =
         rows.iter().map(|(d, c)| (d.as_str(), *c)).collect();
     // 负数按 0 兜住：没有"未落库"可扣，也不能让今天的数变小。
     if today_pending > 0 {
-        *map.entry(today).or_insert(0) += today_pending;
+        *map.entry(today_key.as_str()).or_insert(0) += today_pending;
     }
     let goal = effective_goal(goal);
     let count_of = |d: NaiveDate| -> i64 {
@@ -66,9 +73,6 @@ pub fn goal_status(
             .copied()
             .unwrap_or(0)
     };
-    let today_d =
-        NaiveDate::parse_from_str(today, "%Y-%m-%d").unwrap_or_else(|_| Local::now().date_naive());
-
     let today_count = count_of(today_d);
     let today_met = today_count >= goal;
 
@@ -265,6 +269,25 @@ mod tests {
         let b = goal_status(20000, &base, "2026-09-26", -5);
         assert_eq!(a, b, "负数不能让今天的数变小");
         assert_eq!((a.today, a.today_met, a.streak), (19000, false, 1));
+    }
+
+    /// `today` 写成带时刻/带空格的形态时，未落库增量仍要落进读取时用的那一天：
+    /// 以前 pending 按原始字符串入 map、读取按归一后的日期取，这一笔会静默消失。
+    #[test]
+    fn goal_status_normalizes_today_before_joining_pending() {
+        let now_iso = chrono::Local::now()
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string();
+        let today_rows = rows(&[(now_iso.as_str(), 19_000)]);
+        let normalized = goal_status(20_000, &today_rows, &now_iso, 1_500);
+        // 同一个今天，只是写法带着时刻：解析失败时两端都退回本地今天，结果必须一致。
+        let sloppy = goal_status(20_000, &today_rows, &format!("{now_iso} 00"), 1_500);
+        assert_eq!(normalized, sloppy, "pending 不能因为 today 的写法被丢掉");
+        assert_eq!(sloppy.today, 20_500, "库值 19000 + 未落库 1500");
+        assert!(sloppy.today_met);
+        assert_eq!(sloppy.streak, 1);
+        assert_eq!(sloppy.best, 1);
     }
 
     /// 周报锚点：永远是「上一个完整周」，且同一周内天天算出同一个区间。

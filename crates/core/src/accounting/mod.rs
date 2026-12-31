@@ -682,7 +682,32 @@ pub fn add_category(name: &str, ctype: &str, subs: &[String]) -> i64 {
 }
 
 /// 重命名分类（同步更新已记账记录的分类名），返回 (成功, 错误信息)。
+///
+/// `ctype = None` 表示只改名、保持当前类型；要连类型一起改请传合法值。
 pub fn update_category(old_name: &str, new_name: &str, ctype: Option<&str>) -> (bool, String) {
+    update_category_typed(old_name, new_name, ctype, false)
+}
+
+/// 把一次分类改名连同类型一起撤回（面板在偏好落盘失败时的补偿用）。
+///
+/// 与 [`update_category`] 只差一处：`original_type` 允许旧库里合法的空串
+/// （"没设类型"）。公开的 `update_category(..., Some(""))` 仍按非法类型拒绝；
+/// 而传 `None` 的含义是"保持当前类型" —— 回滚时用它会把本次写进去的新类型
+/// 留在库里，界面说"已撤回改名"、数据库里的类型却已经被改成新值了。
+pub fn restore_category_rename(
+    from: &str,
+    to: &str,
+    original_type: Option<&str>,
+) -> (bool, String) {
+    update_category_typed(from, to, original_type, true)
+}
+
+fn update_category_typed(
+    old_name: &str,
+    new_name: &str,
+    ctype: Option<&str>,
+    allow_legacy_empty_type: bool,
+) -> (bool, String) {
     let conn = match open() {
         Ok(c) => c,
         Err(e) => return (false, format!("打开数据库失败: {e}")),
@@ -732,17 +757,23 @@ pub fn update_category(old_name: &str, new_name: &str, ctype: Option<&str>) -> (
     // 类型传了就校验（同 `add_category`）：原先打错的值会照样落库，而它的症状只是
     // 界面上那个分类永远显示「双向」。
     let ctype = match ctype {
-        Some(t) => match normalize_category_type(t) {
-            Some(norm) => Some(norm),
-            None => {
-                return (
-                    false,
-                    format!(
-                        "分类类型「{t}」不在允许值里（expense/income/both），[{old_name}] 没改"
-                    ),
-                )
+        Some(t) => {
+            if allow_legacy_empty_type && t.is_empty() {
+                Some(String::new())
+            } else {
+                match normalize_category_type(t) {
+                    Some(norm) => Some(norm),
+                    None => {
+                        return (
+                            false,
+                            format!(
+                            "分类类型「{t}」不在允许值里（expense/income/both），[{old_name}] 没改"
+                        ),
+                        )
+                    }
+                }
             }
-        },
+        }
         None => None,
     };
     // 两条 UPDATE 必须同事务：分类表改了名而 expenses 没跟上时，
