@@ -8,8 +8,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock};
 
-    use chrono::Datelike;
-
     use focusflow_core::config::FocusFlowConfig;
     use focusflow_core::db;
     use focusflow_core::paths;
@@ -152,19 +150,10 @@ mod tests {
 
         // 今天 + 昨天各写几条。
         // 用 Date 逐日回退再取正午，而不是 `today_start_ts() - 86400`：
-        // 那样在 1 月 1 日会把"昨天"落到上一年，而写线程现在按 date_key 的年份
-        // 落库（正确行为），断言就会随运行日期漂移。
+        // 1 月 1 日"昨天"落在上一年是正常情形 —— 写线程按 date_key 的年份分库落盘，
+        // 这里正好验证跨年两本库都能被窗口读回来（不能为了避开跨年把两天都塞到去年）。
         let today_date = chrono::Local::now().date_naive();
         let yesterday_date = today_date - chrono::Days::new(1);
-        // 极端情况（1 月 1 日）：昨天的日期落在上一年，换用同年的最后两天，
-        // 保证"两天数据都在同一年份库"这一测试前提成立。
-        let (d1, d2) = if yesterday_date.year() == today_date.year() {
-            (yesterday_date, today_date)
-        } else {
-            let dec31 = chrono::NaiveDate::from_ymd_opt(today_date.year() - 1, 12, 31).unwrap();
-            let dec30 = dec31 - chrono::Days::new(1);
-            (dec30, dec31)
-        };
         let noon = |d: chrono::NaiveDate| {
             d.and_hms_opt(12, 0, 0)
                 .unwrap()
@@ -174,8 +163,8 @@ mod tests {
                 .timestamp()
         };
         for i in 0..10 {
-            db.record_key("A", noon(d2) + i);
-            db.record_key("B", noon(d1) + i);
+            db.record_key("A", noon(today_date) + i);
+            db.record_key("B", noon(yesterday_date) + i);
         }
         db.flush(true);
 

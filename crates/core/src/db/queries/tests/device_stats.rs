@@ -4,6 +4,16 @@ use super::super::device_detail::registered_kind;
 use super::super::*;
 use super::support::*;
 
+/// 夹具用日期：不能写“今年 6 月 1 日”——元旦到 6 月 1 日之间那还是未来，
+/// 按今天收口的窗口读不到它。今年用今天，过去年份用该年 12 月 31 日。
+fn past_day_in_year(year: i32, this_year: i32, today: chrono::NaiveDate) -> chrono::NaiveDate {
+    if year == this_year {
+        today
+    } else {
+        chrono::NaiveDate::from_ymd_opt(year, 12, 31).expect("date")
+    }
+}
+
 /// 设备查询：登记名 JOIN、无名回退、同名去重、按次数降序。
 #[test]
 fn device_stats_merge_join_and_dedupe() {
@@ -105,6 +115,7 @@ fn device_stats_collapse_the_same_device_across_year_dbs() {
     let _tmp = crate::paths::test_app_dir("devq_year");
 
     let this_year = Local::now().year();
+    let today = Local::now().date_naive();
     let prev_year = this_year - 1;
     // 旧库是升级前的完整路径键、新库是身份键：同一台设备的两种形态
     let prev_key = "HID#VID_046D&PID_C52B&MI_00#7&1f126e19&0&0000";
@@ -116,7 +127,7 @@ fn device_stats_collapse_the_same_device_across_year_dbs() {
     ] {
         let conn = crate::db::connection::open_rw(&paths::year_db_path(year)).unwrap();
         crate::db::connection::ensure_schema(&conn, year).unwrap();
-        let dk = day_key_of_date(chrono::NaiveDate::from_ymd_opt(year, 6, 1).expect("date"));
+        let dk = day_key_of_date(past_day_in_year(year, this_year, today));
         let ins_cnt = |k: &str, c: i64| {
             conn.execute(
                 "INSERT OR IGNORE INTO devices (device_key, name, kind) VALUES (?1, ?2, 'mouse')",
@@ -233,12 +244,13 @@ fn archived_placeholder_keys_from_different_year_dbs_stay_separate() {
     let _tmp = crate::paths::test_app_dir("devq_orphan");
 
     let this_year = Local::now().year();
+    let today = Local::now().date_naive();
     let prev_year = this_year - 1;
     // 两个库各插一条"只有统计行、没有登记行"的孤儿，并且故意用同一个 id=3
     for (year, n) in [(prev_year, 40i64), (this_year, 60)] {
         let conn = crate::db::connection::open_rw(&paths::year_db_path(year)).unwrap();
         crate::db::connection::ensure_schema(&conn, year).unwrap();
-        let dk = day_key_of_date(chrono::NaiveDate::from_ymd_opt(year, 6, 1).expect("date"));
+        let dk = day_key_of_date(past_day_in_year(year, this_year, today));
         // 直接写 device_counts：绕开 devices 字典，制造孤儿行
         conn.execute(
             "INSERT INTO device_counts (date_key, device_id, count) VALUES (?1, 3, ?2)",
@@ -330,7 +342,7 @@ fn an_archived_placeholder_does_not_pick_up_another_devices_old_id() {
     let _tmp = crate::paths::test_app_dir("devq_placeholder_old_id");
     let year = Local::now().year();
     let path = paths::year_db_path(year);
-    let dk = day_key_of_date(chrono::NaiveDate::from_ymd_opt(year, 6, 1).expect("date"));
+    let dk = day_key_of_date(Local::now().date_naive());
     let keys = [
         "HID#VID_AAAA&PID_0001&MI_00#7&1&0&0000",
         "HID#VID_BBBB&PID_0002&MI_00#7&2&0&0000",

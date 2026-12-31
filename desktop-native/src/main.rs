@@ -1198,6 +1198,11 @@ mod settings_layout_tests;
 #[path = "tests/ux_polish_tests.rs"]
 mod ux_polish_tests;
 
+/// 设置页运行态与确认模态的接线守卫：托盘开关刷新、忙时动作行、悬停拦截。
+#[cfg(test)]
+#[path = "tests/ui_state_tests.rs"]
+mod ui_state_tests;
+
 #[cfg(test)]
 #[path = "tests/instance_and_tray_tests.rs"]
 mod instance_and_tray_tests;

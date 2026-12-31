@@ -18,11 +18,22 @@ pub(crate) fn scroll_drag_is_blocked(
 ) -> bool {
     detail_open
         || cat_menu_open
-        || cleanup_confirm
-        || shot_cleanup_open
-        || restore_confirm_open
+        || confirm_modal_open(cleanup_confirm, shot_cleanup_open, restore_confirm_open)
         || pv_modal_open
         || pv_select_open
+}
+
+/// 清理/截图清理/恢复确认框任意一个开着：设置页整页都被模态盖住。
+///
+/// 命中测试要和滚动、键盘一样先看这个状态；否则鼠标悬停、手型光标与高亮仍会
+/// 落在确认框下面的设置行/分类上，而点击已被确认框分支吞掉（看起来点得到、
+/// 实际点下去只是取消框）。
+pub(crate) fn confirm_modal_open(
+    cleanup_confirm: bool,
+    shot_cleanup_open: bool,
+    restore_confirm_open: bool,
+) -> bool {
+    cleanup_confirm || shot_cleanup_open || restore_confirm_open
 }
 
 impl App {
@@ -144,6 +155,13 @@ impl App {
                 }
             }
             V_SETTINGS => {
+                if confirm_modal_open(
+                    self.cleanup_confirm,
+                    self.shot_cleanup.is_some(),
+                    self.restore_confirm.is_some(),
+                ) {
+                    return None;
+                }
                 let g = settings_geom(w, h);
                 for i in 0..SETTINGS_CATS.len() {
                     let nr = rect(

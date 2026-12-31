@@ -419,9 +419,11 @@ impl App {
                     self.run_action(hwnd, CLEANUP_ACTION);
                 } else if !inside || cancel_btn {
                     tracing_note("cleanup-cancel=1");
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                }
+                // 无论执行、点取消/框外，还是点到框内空白：状态已收掉，这一帧必须重画。
+                // 只在前两支重画时，框内空白会把确认框留在屏上直到下一次别的重绘。
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 return;
             }
@@ -467,6 +469,12 @@ impl App {
             let scroll = self.scroll.min(count.saturating_sub(g.max_rows));
             self.scroll = scroll;
             if let Some((idx, vis)) = settings_row_at(&items, &g, w, scroll, x, y) {
+                // 后台动作占着时这些行画成灰色（执行按钮显示「…」）。disabled 不能只靠
+                // 上色：这里若放进去，清理/截图/恢复会先弹确认框，确认时 run_action
+                // 又因 busy 直接 return，结果没执行、提示也没有，状态却已被清掉。
+                if self.busy && matches!(items[idx], SItem::Action(_)) {
+                    return;
+                }
                 self.sel = Some(idx);
                 let y0 = g.list_top + vis as f32 * g.row_h;
                 match items[idx] {

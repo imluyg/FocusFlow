@@ -496,8 +496,8 @@ pub struct Snapshot {
     /// 当前**生效**的数据根目录（`[paths] data_home`，建不出来时 core 会回落到程序目录）。
     /// 设置页「数据目录」那一行显示的就是它；`app_dir` 是程序目录，两者不是一回事。
     pub data_home: String,
-    /// `[paths] data_migrate_from` 的原文：非空 = 已经安排了一次搬迁，重启时兑现。
-    /// 显示出来，免得用户以为改完就已经搬走了。
+    /// 已安排搬迁的目标目录：`[paths] data_migrate_from` 非空时取配置里的新
+    /// `data_home`，否则为空。显示出来，免得用户以为改完就已经搬走了。
     pub pending_move: String,
     /// 这一轮没答上来的每一栏读数，每项形如「N 年库<域名>读不出来: 原因」；非空 =
     /// 上面那些数是**下界**。界面按 `queries::DOMAIN_*` 那几个域名过滤到各自那一栏去说。
@@ -999,6 +999,12 @@ pub fn load(period: i64) -> Snapshot {
     // 「2025 年、2025 年」。
     let gaps = dedup_gaps(gaps);
 
+    let cfg = focusflow_core::config::instance();
+    let pending_move = pending_move_target(
+        &cfg.get("paths", "data_migrate_from"),
+        &cfg.get("paths", "data_home"),
+    );
+
     Snapshot {
         period,
         today,
@@ -1038,10 +1044,20 @@ pub fn load(period: i64) -> Snapshot {
         data_home: focusflow_core::data_location::current_data_home()
             .display()
             .to_string(),
-        pending_move: focusflow_core::config::instance()
-            .get("paths", "data_migrate_from")
-            .trim()
-            .to_string(),
+        pending_move,
+    }
+}
+
+/// 已安排搬迁时，设置页「已安排搬到」要显示的目标。
+///
+/// `data_migrate_from` 只是"有待搬迁"的标记，它的值是**旧**目录；
+/// 新目录写在 `[paths] data_home`。本进程的 `paths::data_home()` 仍钉在旧目录
+/// （迁移要到下次启动才执行），所以不能拿当前生效目录来显示目标。
+pub(crate) fn pending_move_target(marker: &str, configured_home: &str) -> String {
+    if marker.trim().is_empty() {
+        String::new()
+    } else {
+        configured_home.trim().to_string()
     }
 }
 

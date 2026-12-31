@@ -631,6 +631,12 @@ pub fn pending_restore_path() -> PathBuf {
 /// 写之前先确认这个时间戳真的有可恢复的组 —— 标记写下去之后用户会去关程序，
 /// 到那时才发现时间戳是手打错的就已经太晚了。
 pub fn write_pending_restore(stamp: &str) -> std::result::Result<(), String> {
+    // 与备份轮转互斥：备份那一头会先读这份标记再决定保护哪一组。若这里不拿同一把锁，
+    // 可能在“列清单确认这组还在”之后、写标记之前被一轮备份轮转删掉，于是用户明明
+    // 收到了“已记录”，下次启动却只能整组拒绝。等备份结束后再确认清单，删了就报错。
+    let _backup_guard = super::backup::BACKUP_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let sets = list_backup_sets()?;
     let set = sets
         .iter()

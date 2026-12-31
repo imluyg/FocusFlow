@@ -1023,6 +1023,12 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
         let mut policy = RetentionPolicy::from_config(config);
         // 调用方传入的 max_backups 覆盖「最近 N 份」（保持旧签名语义不变）
         policy.recent = max_backups.max(1) as usize;
+        // 用户确认恢复某个旧备份后，真正执行要等下次启动；这中间退出备份、定时备份、
+        // 其它破坏性操作前的快照都可能跑轮转。待恢复标记里的整组必须在重启前一直留住，
+        // 否则用户刚选中的恢复点会先被本轮新备份挤出保留策略，重启时只能整组拒绝。
+        // 恢复流程自己传进来的 protect_stamp 优先（直接调用 restore_set 时不一定经过标记）。
+        let pending_stamp = super::pending_restore_stamp();
+        let protected_stamp = protect_stamp.or(pending_stamp.as_deref());
         // 异常体检发现可疑 → 冻结本次轮转（不删任何旧备份）+ 留一份 SUSPECT 说明
         if let Some(detail) = suspicious_detail {
             tracing::error!(
@@ -1030,11 +1036,11 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
                  建议先排查统计异常，必要时用更早的备份恢复。"
             );
             write_suspect_note(&timestamp, &detail);
-            rotate_backups(policy, true, protect_stamp);
+            rotate_backups(policy, true, protected_stamp);
         } else if failed.is_empty() && listing_gaps.is_empty() {
             // 本轮全部通过校验、目录也读得全 —— 上一轮那条异常说明到此为止（见 `clear_suspect_notes`）
             clear_suspect_notes();
-            rotate_backups(policy, false, protect_stamp);
+            rotate_backups(policy, false, protected_stamp);
         } else {
             // 本轮有库没备份出去 ⇒ **不**清上一轮的异常说明：它记录的很可能就是同一只
             // 握着句柄的手（杀软实时扫描 / 同步盘），在这一轮把它删掉等于销毁线索，
@@ -1046,7 +1052,7 @@ fn backup_database_inner(max_backups: i64, protect_stamp: Option<&str>) -> Backu
                 failed.len(),
                 listing_gaps.len()
             );
-            rotate_backups(policy, false, protect_stamp);
+            rotate_backups(policy, false, protected_stamp);
         }
         let count = backed_up.len();
         if failed.is_empty() && listing_gaps.is_empty() {

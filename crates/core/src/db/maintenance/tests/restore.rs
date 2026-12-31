@@ -562,6 +562,85 @@ fn pending_restore_runs_once_and_clears_the_marker() {
     assert!(run_pending_restore().is_none(), "标记没了就不该再跑");
 }
 
+/// 用户确认恢复旧备份后不会立刻退出；退出备份/定时备份会先做一轮新备份并轮转。
+/// 轮转必须保护待恢复标记里的那一组：否则“已确认的恢复点”会在下次启动前被删掉，
+/// 重启时只能整组拒绝，用户再也拿不回自己选中的那份。
+#[test]
+fn a_pending_restore_group_survives_rotation_before_restart() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("restore_pending_protected_from_rotation");
+    let year = 2026;
+    let path = seed_year(year, 5, 111);
+    let outcome = backup_database(5);
+    assert!(
+        outcome.is_complete(),
+        "夹具前提：第一轮备份要成功: {outcome:?}"
+    );
+    let latest = list_backup_sets()
+        .expect("列备份组")
+        .into_iter()
+        .next()
+        .expect("刚备份完应至少有一组");
+    let source = latest
+        .dbs
+        .iter()
+        .find(|d| d.unit == year.to_string())
+        .expect("夹具前提：这一组里要有年度库")
+        .path
+        .clone();
+    assert_eq!(read_count(&source, 5), 111, "夹具前提：备份文件本身可读");
+
+    // 同一天里造 6 组更旧的合法备份（都复制同一份真实库内容）。保留策略按
+    // 天/周/月只留该桶最新一份，因此同一桶里最旧的那组在普通轮转下必被删。
+    let mut fake = Vec::new();
+    for stamp in [
+        "20000101_000000",
+        "20000101_000001",
+        "20000101_000002",
+        "20000101_000003",
+        "20000101_000004",
+        "20000101_000005",
+    ] {
+        let dst = paths::backup_dir().join(format!("focusflow_{year}_{stamp}.db"));
+        std::fs::copy(&source, &dst).expect("复制一份旧备份");
+        fake.push((stamp, dst));
+    }
+    let oldest_stamp = fake[0].0;
+    let oldest_path = fake[0].1.clone();
+
+    // 备份之后再改当前库：待恢复的那一组里仍是 111，恢复必须把它改回来。
+    {
+        let conn = connection::open_rw(&path).unwrap();
+        conn.execute("UPDATE daily_counts SET count = 777 WHERE date_key = 5", [])
+            .unwrap();
+    }
+    write_pending_restore(oldest_stamp).expect("写待恢复标记");
+
+    // 模拟用户确认恢复后没立刻重启：退出备份或定时备份跑了一轮更紧的保留策略。
+    let rotated = backup_database(1);
+    assert!(
+        matches!(rotated, BackupOutcome::Done { .. }),
+        "轮转这一轮备份应成功: {rotated:?}"
+    );
+    assert!(
+        oldest_path.exists(),
+        "待恢复标记里的那一组 {} 不能在重启前被轮转删掉",
+        oldest_stamp
+    );
+
+    let report = run_pending_restore().expect("标记存在，重启时应执行恢复");
+    assert!(
+        report.error.is_none(),
+        "被选中的恢复点仍完整，应当整组恢复成功: {:?}",
+        report.error
+    );
+    assert_eq!(
+        read_count(&path, 5),
+        111,
+        "启动恢复要真的把库改回用户选中的那份内容"
+    );
+}
+
 /// 待恢复标记记下了整组成员清单；用户确认后到重启前若组里少了一份备份（被轮转/
 /// 手工清理），恢复必须整组拒绝、当前库一份不动 —— 不能只恢复剩下的成员再报成功，
 /// 否则年度库与附属库会停在两个不同的时间点。

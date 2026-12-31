@@ -596,6 +596,9 @@ impl App {
             "剪贴板记录",
             cfg.set_now("clipboard", "enabled", if now { "true" } else { "false" }),
         );
+        // 暂停采集时后台那一拍会按数据代次/周期/日期复用旧快照，配置改了也不会
+        // 重新载入；不在这里当场刷新，设置页会停在旧开关，第一次点它还按旧值取反。
+        self.refresh_now();
         self.sync_clipboard_item();
         let hk = self.reload_hotkeys();
         let msg = format!(

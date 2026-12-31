@@ -17,6 +17,28 @@ fn the_marker_is_written_before_the_new_home() {
     assert_eq!(writes[1].2, "E:/ff/new");
 }
 
+/// 设置页的「已安排搬到」要显示**新**目录：`data_migrate_from` 只是标记，
+/// 它的值是旧目录。本进程还钉在旧目录上，拿它来显示会得到「现在：<旧>｜
+/// 已安排搬到：<旧>」，新选的目标完全看不见。
+#[test]
+fn pending_move_target_shows_the_new_home_not_the_source_marker() {
+    assert_eq!(
+        crate::data::pending_move_target("E:/old", "E:/new"),
+        "E:/new",
+        "标记是来源，屏上要念的是配置里的新目标"
+    );
+    assert_eq!(
+        crate::data::pending_move_target("", "E:/new"),
+        "",
+        "没有待搬迁标记时不能凭 data_home 显示一份已安排的搬迁"
+    );
+    assert_eq!(
+        crate::data::pending_move_target("  E:/old  ", " E:/new "),
+        "E:/new",
+        "两边都去掉首尾空白"
+    );
+}
+
 /// 写盘失败时，`cfg.set` 已经改过的两格内存值必须回滚：否则失败回执旁边界面马上
 /// 显示「已安排搬到新目录」，本进程还开始往新目录写、磁盘配置却还是旧目录。
 #[test]

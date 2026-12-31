@@ -1087,8 +1087,10 @@ fn the_single_day_hourly_reading_names_the_year_it_cannot_read() {
 fn the_active_seconds_column_reads_the_same_window_as_the_counts() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("q_dash_seconds");
-    let year = Local::now().year();
-    let today = Local::now().date_naive();
+    // 用上一年的最后一天：`year=Some(当年)` 在元旦会把窗口钳成 1 天，
+    // 本题要验证的 2 天/30 天窗口与补零就测不到了。
+    let year = Local::now().year() - 1;
+    let today = chrono::NaiveDate::from_ymd_opt(year, 12, 31).expect("date");
     let yesterday = today - chrono::Duration::days(1);
     let path = paths::year_db_path(year);
     {
@@ -1127,7 +1129,10 @@ fn the_active_seconds_column_reads_the_same_window_as_the_counts() {
 
     let one = daily_seconds_totals(1, Some(year));
     assert_eq!(one.series.len(), 1, "只问一天 ⇒ 昨天不进窗口");
-    assert_eq!(one.series[0].1, 600, "窗口最后一格必须是今天");
+    assert_eq!(
+        one.series[0].1, 600,
+        "窗口最后一格必须是对齐的年末（夹具把今天放在这里）"
+    );
 
     let wide = daily_seconds_totals(30, Some(year));
     assert_eq!(
@@ -1225,9 +1230,10 @@ fn the_daily_and_hourly_readings_name_the_year_they_cannot_read() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("q_window_gaps");
     std::fs::create_dir_all(crate::paths::data_dir()).unwrap();
-    let year = Local::now().year();
+    // 用上一年最后一天：7 天窗口才完整落在同一年里（元旦的当年窗口只有 1 天）。
+    let year = Local::now().year() - 1;
     let path = paths::year_db_path(year);
-    let dk = day_key_of_date(Local::now().date_naive());
+    let dk = day_key_of_date(chrono::NaiveDate::from_ymd_opt(year, 12, 31).expect("date"));
 
     // 一、两张表都真没有：安静按 0，不许凭空造一句"读不出来"
     {
@@ -1819,8 +1825,9 @@ fn a_between_total_counts_only_its_two_ends() {
     let _lock = crate::paths::test_app_dir_lock();
     let _tmp = crate::paths::test_app_dir("between_ends");
     invalidate_years_cache();
-    let today = Local::now().date_naive();
-    let this = Local::now().year();
+    // 固定在年中：元旦时`day(2)`会落到上一年，而夹具只铺了今年这一本库。
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 6, 15).expect("date");
+    let this = 2026;
     let day = |back: u64| today - Days::new(back);
     seed_daily_keys(
         this,
