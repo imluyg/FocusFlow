@@ -1118,10 +1118,16 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         }
         let composed = back.is_some();
         let base: &[u8] = &snip.base;
-        let marks = &snip.marks;
         let pen_pts = &snip.pen_pts;
         let (sel, phase, drag, cur, origin) =
             (snip.sel, snip.phase, snip.drag, snip.cur, snip.origin);
+        // 重新框选拖动中旧标注按新框原点重画会整体错位；先不画，但状态里的 marks
+        // 原样留着——捕获丢失时还要退回旧选区与旧标注（见 apply_drag_without_button）。
+        let marks: &[Mark] = if marks_visible(drag) {
+            &snip.marks
+        } else {
+            &[]
+        };
         let (tool, color, width, font, selected) =
             (snip.tool, snip.color, snip.width, snip.font, snip.selected);
         let notice = snip.notice.as_deref();

@@ -552,6 +552,10 @@ fn capture_opened(cfg: &CaptureConfig) {
     // 起点比界大，会照常入库。代次那一套（只能等删除成功才推进）已经废弃，理由见
     // `CLEARED_CAPTURE_START`。
     let capture_start = super::capture_start_mark();
+    // 复制时刻在**拿到锁、读到内容之后、任何解码/写盘之前**取：图片解码与 PNG
+    // 落盘可能要几十毫秒，期间用户再复制一条文本会先入队；若等发送时才取时间，
+    // 慢图片会被记成比后一次复制更新，历史顺序和裁剪的新旧判断都反了。
+    let captured_at_ms = now_ms();
     let read = unsafe { read_locked() };
     let _ = unsafe { CloseClipboard() };
     let Some((raw, owner_hwnd)) = read else {
@@ -609,7 +613,7 @@ fn capture_opened(cfg: &CaptureConfig) {
             let _ = tx.send(Captured::Text {
                 text,
                 source_app,
-                copied_at_ms: now_ms(),
+                copied_at_ms: captured_at_ms,
                 capture_order: super::next_capture_order(),
                 capture_start,
                 clipboard_sequence: LAST_READ_SEQUENCE.with(|last| last.get()),
@@ -648,7 +652,7 @@ fn capture_opened(cfg: &CaptureConfig) {
             let _ = tx.send(Captured::Image {
                 stored,
                 source_app,
-                copied_at_ms: now_ms(),
+                copied_at_ms: captured_at_ms,
                 capture_order: super::next_capture_order(),
                 capture_start,
                 clipboard_sequence: LAST_READ_SEQUENCE.with(|last| last.get()),
@@ -684,7 +688,7 @@ fn capture_opened(cfg: &CaptureConfig) {
             let _ = tx.send(Captured::Files {
                 paths,
                 source_app,
-                copied_at_ms: now_ms(),
+                copied_at_ms: captured_at_ms,
                 capture_order: super::next_capture_order(),
                 capture_start,
                 clipboard_sequence: LAST_READ_SEQUENCE.with(|last| last.get()),

@@ -584,7 +584,23 @@ fn m_save_edit_cat(p: &mut AccountingPanel) {
     // 折成 None 交给 update_category 会变成"保持当前类型"，回滚只撤名字不撤类型。
     let original_type = match accounting::category_type(&old_name) {
         CategoryType::Value(t) => Some(t),
-        _ => None,
+        CategoryType::Unreadable(why) => {
+            // 这一笔改名若还要迁预算/模板，就会尝试落盘偏好；偏好落盘失败时要连类型
+            // 一起回滚。原类型读不出来时没有可信的旧值可还原，这种「改类型 + 可能回滚」
+            // 的组合必须在动库之前拦下，不能先写（write）成新类型再留下半截回滚。
+            let migrates_prefs = budget_to_move.is_some()
+                || (old_name != new_name && p.prefs.templates.iter().any(|t| t.cat == old_name));
+            if migrates_prefs && !p.m_type_unknown {
+                p.result_text = format!(
+                    "没有改名也没有改类型：分类 [{old_name}] 原来的类型这一轮读不出来（{why}）；\
+                     改名还要迁移预算或模板，偏好落盘若失败就需要可信的旧类型才能完整撤回。\
+                     请稍后重试"
+                );
+                return;
+            }
+            None
+        }
+        CategoryType::Absent => None,
     };
     // 类型这一轮没读出来 ⇒ 交 None（宿主那侧的解释是「保持原类型」）。
     let ctype = if p.m_type_unknown {

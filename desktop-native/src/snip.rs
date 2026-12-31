@@ -119,7 +119,7 @@ pub struct Mark {
 
 /// 正在拖的是哪一种。`Mark` 是"在选区里落一笔"，不是新的选区。
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Drag {
+pub(crate) enum Drag {
     /// 重新框一个选区
     New,
     /// 标注阶段在选区外按下：先只记起点，真的拖过 `MIN_DRAG` 才升成 `New`。
@@ -2716,6 +2716,33 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    /// 重新框选拖动时旧标注不能按新框原点错位重画；待定态与其它拖动态仍要显示。
+    /// 状态里的 marks 不能清（捕获丢失要退回旧选区与旧标注），只隐藏绘制。
+    #[test]
+    fn reselecting_a_region_hides_old_marks_only_while_dragging_the_new_box() {
+        assert!(marks_visible(None), "没在拖新框时必须照常显示标注");
+        assert!(
+            marks_visible(Some((Drag::NewPending, 10, 10))),
+            "选区外刚按下、还没过门槛时旧选区与旧标注原样显示"
+        );
+        assert!(
+            !marks_visible(Some((Drag::New, 10, 10))),
+            "已经开始拖新框，旧标注按新框原点画会错位，必须隐藏"
+        );
+        assert!(
+            marks_visible(Some((Drag::Handle(0), 10, 10)))
+                && marks_visible(Some((Drag::Pick(0), 10, 10)))
+                && marks_visible(Some((Drag::Endpoint(0, 0), 10, 10)))
+                && marks_visible(Some((Drag::Mark, 10, 10))),
+            "改选区手柄、搬/改/画一笔都还在旧选区坐标里，旧标注必须继续显示"
+        );
+        let flat: String = prod_src().chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            flat.contains("letmarks:&[Mark]=ifmarks_visible(drag){&snip.marks}else{&[]};"),
+            "paint 必须真的用 marks_visible 决定画不画旧标注，不能只在几何函数里正确"
+        );
     }
 
     fn cand(visible: bool, rect: (i32, i32, i32, i32)) -> Candidate {

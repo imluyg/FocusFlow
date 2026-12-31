@@ -141,6 +141,15 @@ fn stale_path_replacement(stored: &str, dir: &std::path::Path, file: &str) -> Op
 }
 
 /// 启动时扫一遍：库还没引用的图片/缩略图删掉（"文件写了、库没写成"那一路的残局）。
+///
+/// `modified` 在 `now` 之后（系统时钟被回拨）按刚写入保护：`now - modified` 会
+/// 报错，不能把报错折成"已经过了十分钟"。与截图清理同一口径。
+fn orphan_image_is_fresh(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(modified)
+        .map(|age| age < std::time::Duration::from_secs(600))
+        .unwrap_or(true)
+}
+
 pub(super) fn sweep_orphan_images(conn: &rusqlite::Connection) {
     let mut referenced = std::collections::HashSet::new();
     // 先证明引用清单**读全了**：读不出来不等于"一条引用都没有"。把它当成空集合，
@@ -180,8 +189,7 @@ pub(super) fn sweep_orphan_images(conn: &rusqlite::Connection) {
                 .metadata()
                 .and_then(|m| m.modified())
                 .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age < std::time::Duration::from_secs(600));
+                .is_some_and(|t| orphan_image_is_fresh(t, std::time::SystemTime::now()));
             if fresh {
                 continue;
             }

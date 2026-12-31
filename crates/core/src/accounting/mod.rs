@@ -212,6 +212,15 @@ const EXPENSE_TYPES: [&str; 2] = ["支出", "收入"];
 /// 正常条数不可能把它加爆。
 pub const MAX_EXPENSE_AMOUNT: f64 = 1_000_000_000.0;
 
+/// 记账金额按「分」取整后的**分**数。
+///
+/// 汇总 SQL 把每条金额 `ROUND(amount * 100)` 成整数分再相加，而明细显示用两位小数
+/// 格式化原值；0.015、2.675 这类分以下小数会被两边舍向不同一边，同一条账差 1 分。
+/// 写入口先四舍五入到分，库里只留两位小数，两个读数从此同源。
+fn amount_cents(amount: f64) -> f64 {
+    (amount * 100.0).round()
+}
+
 /// 分类的「适用方向」合法值 —— **不是** [`EXPENSE_TYPES`] 那一组。
 ///
 /// 两串中文是**流水**的收支（写进 `expenses.type`，被合计 SQL 按字面量比较）；
@@ -305,6 +314,14 @@ pub fn add_expense_outcome(
             "金额「{amount}」超过单条上限 {MAX_EXPENSE_AMOUNT:.0} 元（过大的数会让月度合计按分溢出、读不出来）"
         ));
     }
+    let cents = amount_cents(amount);
+    if cents < 1.0 {
+        tracing::warn!("记账金额「{amount}」按分四舍五入后不足 0.01 元，这条没写进去");
+        return Err(format!(
+            "金额「{amount}」按分四舍五入后不足 0.01 元（最小记账单位是分），这条没写进去"
+        ));
+    }
+    let amount = cents / 100.0;
     // 日期尺子与读侧同一把（见 `normalize_date_filter`）。**空串也拒**：原先空值
     // 原样落库（`purchase_date TEXT NOT NULL` 容得下 `""`），因为**面板**自己会在
     // 提交前填今天 —— 那是面板的私有知识，不是宿主的契约。宿主收下空值就等于允许
@@ -399,6 +416,18 @@ pub fn update_expense_outcome(id: i64, e: &Expense) -> Result<(), String> {
             e.amount
         ));
     }
+    let cents = amount_cents(e.amount);
+    if cents < 1.0 {
+        tracing::warn!(
+            "记账金额「{}」按分四舍五入后不足 0.01 元，#{id} 没改",
+            e.amount
+        );
+        return Err(format!(
+            "金额「{}」按分四舍五入后不足 0.01 元（最小记账单位是分），#{id} 没改",
+            e.amount
+        ));
+    }
+    let amount = cents / 100.0;
     // 老库里一条日期没补零的记录，用户改个名字顺手就被修成补零形态（而不是被拒）；
     // 认不出来或空值才报错（空值被拒的理由见 `add_expense`）。
     let date = match normalize_date_filter(&e.purchase_date) {
@@ -425,7 +454,7 @@ pub fn update_expense_outcome(id: i64, e: &Expense) -> Result<(), String> {
             item_name,
             e.store,
             date,
-            e.amount,
+            amount,
             blank_to_none(e.category.as_deref()),
             blank_to_none(e.subcategory.as_deref()),
             e.note,

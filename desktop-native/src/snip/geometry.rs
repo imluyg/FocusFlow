@@ -299,6 +299,16 @@ pub fn bright_rect(s: &SnipState) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// 画标注时要不要连旧笔迹一起画。
+///
+/// 重新框选（`Drag::New`）期间 `bright_rect` 已经换成新框原点，旧标注仍存着选区
+/// 本地坐标；这时若照旧画，每一笔都会被按新框原点错位重画、跟着新框裁剪，直到松手
+/// `finish_selection` 才清掉。所以拖新框期间只画新框与实时那一笔，旧标注先藏起来；
+/// 待定态（`NewPending`，还没越过门槛）以及手柄/搬动/编辑都必须继续显示旧标注。
+pub fn marks_visible(drag: Option<(Drag, i32, i32)>) -> bool {
+    !matches!(drag, Some((Drag::New, _, _)))
+}
+
 /// 读数底盒的最坏高度：行高 + 内边距，再放一档给字形的外溢。
 pub(super) const CHIP_MAX_H: i32 = CHIP_FONT_H + CHIP_PAD_V + 12;
 

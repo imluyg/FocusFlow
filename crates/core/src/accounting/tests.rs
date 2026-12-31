@@ -1640,6 +1640,57 @@ fn non_positive_amounts_are_refused_at_the_host_door() {
     );
 }
 
+/// 分以下的金额写进来先统一按分四舍五入：否则 0.015 / 2.675 在明细用两位小数
+/// 格式化与汇总 SQL 的 ROUND(amount*100) 之间会各舍一边，同一条账差 1 分。
+/// 写入后库里只有两位小数，明细显示与月度/筛选合计才是同一本账。
+#[test]
+fn sub_cent_amounts_are_rounded_once_when_written() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("acc_amount_round_cents");
+    init_db().expect("建库失败");
+
+    let cases = [(0.015, 0.02), (2.675, 2.68), (0.125, 0.13)];
+    for (i, (raw, expected)) in cases.into_iter().enumerate() {
+        let id = add_expense_outcome("支出", "分以下", None, "2026-03-05", raw, None, None, None)
+            .expect("按分舍入后是正数，应当能写入");
+        let got = get_expense_by_id(id).unwrap().amount;
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "第 {} 条 {raw} 写入后应成为 {expected}（按分），实际 {got}",
+            i + 1
+        );
+    }
+    let total = monthly_summary("2026-03").0;
+    assert!(
+        (total - 2.83).abs() < 1e-9,
+        "明细已经是 0.02+2.68+0.13，月度合计也必须正好 2.83，实际 {total}"
+    );
+
+    // 编辑路同样按分归一，不能新增走一套、编辑走另一套。
+    let id = add_expense("支出", "改金额", None, "2026-04-05", 1.0, None, None, None);
+    let mut e = get_expense_by_id(id).unwrap();
+    e.amount = 0.125;
+    update_expense_outcome(id, &e).expect("0.125 应归一为 0.13 后保存");
+    let got = get_expense_by_id(id).unwrap().amount;
+    assert!(
+        (got - 0.13).abs() < 1e-12,
+        "编辑后金额应归一为 0.13，实际 {got}"
+    );
+
+    // 分以下四舍五入后为 0 的金额仍是零金额，不能写进去。
+    let count = || -> i64 {
+        open()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM expenses", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = count();
+    let why = add_expense_outcome("支出", "更小", None, "2026-03-05", 0.004, None, None, None)
+        .expect_err("0.004 元按分舍入是 0，不该入库");
+    assert!(why.contains("0.01"), "要说清最小记账单位是分: {why}");
+    assert_eq!(count(), before, "被拒的分以下零金额不许留下任何一行");
+}
+
 /// 改一笔被拒时同样分得开：日期不认、类型不合法、那条已经不在了是三种下一步。
 ///
 /// 旧形状只回 `bool`，五种败法在面板上都念成「没更新 #id：写入失败（库被占用或记录

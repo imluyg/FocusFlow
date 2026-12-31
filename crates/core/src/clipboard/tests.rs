@@ -1175,6 +1175,59 @@ fn image_rows_store_thumb_and_delete_removes_files() {
     assert!(!thumb.exists(), "删行时缩略图应一起删掉");
 }
 
+/// 同一张图再次复制走去重分支时，旧行如果缺缩略图、或图片路径还指着旧数据根，
+/// 新一次的落盘结果必须把这两个字段补回来；只更新时间/来源会让新缩略图变成孤儿，
+/// 行里永远看不到缩略图（或继续指向已经不存在的旧图）。
+#[test]
+fn dedup_image_ingest_repairs_missing_thumb_and_stale_image_path() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("clip_img_dedup_repair");
+    init_db().unwrap();
+
+    let rgba = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let stored = store_image(&rgba, 2, 2).unwrap();
+    let thumb = stored.thumb_path.clone().expect("缩略图应生成");
+    let old_path = _dir
+        .path()
+        .join("old-root")
+        .join("clipboard")
+        .join("images")
+        .join(format!("{}.png", stored.hash));
+    {
+        let conn = open().unwrap();
+        conn.execute(
+            "INSERT INTO clipboard_items(content, hash, source_app, copied_at, pinned, \
+             byte_len, kind, image_path, thumb_path, file_paths, width, height) \
+             VALUES ('图片 2 × 2', ?1, 'paint.exe', ?2, 0, 3, 'image', ?3, '', '', 2, 2)",
+            rusqlite::params![
+                stored.hash,
+                now_ms() - 10_000,
+                old_path.to_string_lossy().to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    let IngestOutcome::Stored { id, dedup } = ingest_image(&stored, "paint.exe", now_ms()).unwrap()
+    else {
+        panic!("同一张图应当走去重入库");
+    };
+    assert!(dedup, "同 hash 的旧图片行应当命中去做重分支");
+    let item = get(id).unwrap().unwrap();
+    assert_eq!(
+        item.image_path.as_deref(),
+        Some(stored.png_path.to_string_lossy().as_ref()),
+        "去重入库要把指向旧数据根的图片路径修回当前落盘路径"
+    );
+    assert_eq!(
+        item.thumb_path.as_deref(),
+        Some(thumb.to_string_lossy().as_ref()),
+        "旧行缩略图为空时，去重入库要把这次生成的缩略图补回行里"
+    );
+}
+
 /// 同一张图再次复制时 `store_image` 复用已有文件；若旧行随后被删、清理方把文件删掉，
 /// 已在队列里的新采集件入库时必须把文件补回来，否则新行指向不存在的图片。
 #[test]
@@ -1244,6 +1297,67 @@ fn orphan_sweep_keeps_images_when_the_reference_list_cannot_be_read() {
     assert!(
         path.exists(),
         "引用表读不出来时，不许把仍可能被引用的图片当孤儿删掉"
+    );
+}
+
+/// 文件修改时间落在未来（系统时钟被回拨）不是「过期」：它可能刚写了几秒，
+/// 与截图清理同一口径按新文件保留，不能被当成了十分钟前的孤儿删掉。
+#[test]
+fn orphan_sweep_keeps_images_with_a_future_modified_time() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("clip_sweep_future_mtime");
+    init_db().unwrap();
+
+    let dir = images_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("just-written.png");
+    std::fs::write(&path, b"png").unwrap();
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+
+    let conn = open().unwrap();
+    sweep_orphan_images(&conn);
+
+    assert!(
+        path.exists(),
+        "修改时间在未来的文件要按刚写入保护，不能因 elapsed() 报错就被当过期删掉"
+    );
+}
+
+/// 图片解码/落盘可能很慢，而复制时刻一旦等到发送前才取，比它晚复制的文本先入队后，
+/// 慢图片反而会带着更晚的时间戳排到前面。复制时刻必须在读剪贴板之前先固定下来。
+#[test]
+fn capture_timestamp_is_taken_before_decode_and_store() {
+    let src = include_str!("win.rs").replace("\r\n", "\n");
+    let body_start = src
+        .find("fn capture_opened(")
+        .expect("win.rs 里找不到 capture_opened");
+    let body = &src[body_start..];
+    let end = body.find("\n}\n").expect("capture_opened 函数体切不出来");
+    let body = &body[..end];
+    let stamp = body
+        .find("let captured_at_ms = now_ms();")
+        .expect("capture_opened 没有在读剪贴板前取复制时刻");
+    let read = body
+        .find("let read = unsafe { read_locked() };")
+        .expect("capture_opened 里找不到 read_locked");
+    assert!(
+        stamp < read,
+        "复制时刻必须在读锁/解码之前取，不能在读完之后才用 now_ms() 补记"
+    );
+    assert_eq!(
+        body.matches("copied_at_ms: captured_at_ms").count(),
+        3,
+        "文本/图片/文件三路都要用同一个读前时刻"
+    );
+    assert!(
+        !body.contains("copied_at_ms: now_ms()"),
+        "发送时不能再重新取 now_ms()：慢图片会盖过期间复制的更新条目"
     );
 }
 

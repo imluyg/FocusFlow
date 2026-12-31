@@ -1566,6 +1566,67 @@ fn a_failed_rename_rollback_restores_the_legacy_empty_type() {
     assert!(!p.prefs.budget.cats.contains_key("旧空类型新名"));
 }
 
+/// 原类型这一轮读不出来时，若用户还要顺手改类型，改完再遇偏好落盘失败就没有
+/// 可信的旧值可回滚（回滚传 None 会留下新类型）。这种组合必须在改库前拦下，
+/// 不能像上一轮修过的空类型分支那样只撤名字不撤类型。
+#[test]
+fn changing_type_is_refused_when_the_original_type_cannot_be_read_for_rollback() {
+    let (_lock, _tmp) = setup("acc_manage_rename_unreadable_type");
+    {
+        let conn = rusqlite::Connection::open(accounting::db_path()).expect("连上隔离记账库");
+        // type 列存 BLOB：类型这条读数会报「这一行读不动」（Unreadable），而不是空串/缺失。
+        conn.execute(
+            "INSERT INTO categories(name, type) VALUES('旧类型读不出', X'00')",
+            [],
+        )
+        .expect("造一条原类型读不出的分类");
+    }
+    assert!(matches!(
+        accounting::category_type("旧类型读不出"),
+        crate::accounting::CategoryType::Unreadable(_)
+    ));
+    let mut prefs = Prefs::default();
+    prefs.budget.cats.insert("旧类型读不出".to_string(), 200.0);
+    prefs.save().expect("写分类预算");
+
+    let mut p = AccountingPanel::new();
+    p.view();
+    p.action("open_manage");
+    p.action("m_edit_cat_sel旧类型读不出");
+    p.set_field("m_name", "旧类型读不出新名");
+    p.set_field("m_type", "expense");
+    p.prefs.write_blocked = Some("测试：偏好只读".to_string());
+    p.action("m_save_edit_cat");
+
+    assert!(
+        p.m_edit_open,
+        "没改成时保留编辑弹窗，用户可只改名或稍后重试"
+    );
+    assert!(
+        p.result_text.contains("没有改") && p.result_text.contains("类型"),
+        "要说清因为原类型读不出来所以这次没有改: {}",
+        p.result_text
+    );
+    assert!(
+        matches!(
+            accounting::category_type("旧类型读不出"),
+            crate::accounting::CategoryType::Unreadable(_)
+        ),
+        "改库前就应拦下，原行和它读不出的类型值都不能被动过"
+    );
+    assert_eq!(
+        accounting::category_type("旧类型读不出新名"),
+        crate::accounting::CategoryType::Absent,
+        "分类不能已经被改名"
+    );
+    assert_eq!(
+        p.prefs.budget.cats.get("旧类型读不出"),
+        Some(&200.0),
+        "预算仍留在原名下"
+    );
+    assert!(!p.prefs.budget.cats.contains_key("旧类型读不出新名"));
+}
+
 #[test]
 fn deleting_an_empty_category_does_not_ask() {
     let (_lock, _tmp) = setup("acc_manage_del_empty");
@@ -2090,6 +2151,19 @@ fn profit_total_that_nets_to_zero_is_not_negative_zero() {
     assert_eq!(kv(&v, "总投入"), "0.30");
     assert_eq!(kv(&v, "总赚取"), "0.30");
     assert_eq!(kv(&v, "净额"), "0.00", "数学上相抵的净额不能是 -0.00");
+}
+
+/// 旧库里已经存着的分以下金额：明细的两位小数展示必须与 SQL 汇总按分舍入同一边。
+/// 0.015 / 2.675 / 0.125 以前会分别显示成 0.01 / 2.67 / 0.12，但合计按分算成
+/// 0.02 / 2.68 / 0.13，同一笔账在两个地方差 1 分。
+#[test]
+fn money_display_rounds_to_cents_like_the_sql_totals() {
+    assert_eq!(super::fmt2(0.015), "0.02");
+    assert_eq!(super::fmt2(2.675), "2.68");
+    assert_eq!(super::fmt2(0.125), "0.13");
+    assert_eq!(super::fmt2(-0.004), "0.00", "分以下噪声不能印成 -0.00");
+    assert_eq!(super::fmt_net(0.015), "+0.02");
+    assert_eq!(super::fmt_net(-0.015), "-0.02");
 }
 
 #[test]

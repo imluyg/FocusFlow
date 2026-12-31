@@ -490,10 +490,22 @@ fn insert_or_touch(new: NewItem<'_>) -> Result<IngestOutcome, String> {
         .map_err(|e| format!("查剪贴板去重失败：{e}"))?;
     let (id, dedup) = match existing {
         Some(id) => {
-            // 只动时间和来源：固定状态是用户显式动作，不能被一次重新复制抹掉。
+            // 固定状态是用户显式动作，不能被一次重新复制抹掉；内容同 hash 相同，
+            // 但落盘路径可能已经换了数据根、或旧行当时没生成出缩略图。新一次落盘
+            // 有非空路径就补/修回行里，否则旧路径会失效、新缩略图会变成无引用的孤儿。
+            // 新路径为空（本次生成失败）时保留旧值，不能用空串把原本可用的路径抹掉。
             tx.execute(
-                "UPDATE clipboard_items SET copied_at=?1, source_app=?2 WHERE id=?3",
-                rusqlite::params![new.copied_at_ms, new.source_app, id],
+                "UPDATE clipboard_items SET copied_at=?1, source_app=?2, \
+                 image_path = CASE WHEN ?4 <> '' THEN ?4 ELSE image_path END, \
+                 thumb_path = CASE WHEN ?5 <> '' THEN ?5 ELSE thumb_path END \
+                 WHERE id=?3",
+                rusqlite::params![
+                    new.copied_at_ms,
+                    new.source_app,
+                    id,
+                    new.image_path,
+                    new.thumb_path
+                ],
             )
             .map_err(|e| format!("更新剪贴板条目失败：{e}"))?;
             (id, true)
