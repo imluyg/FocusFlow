@@ -476,6 +476,12 @@ fn import_report(summary: &focusflow_core::migration::ImportSummary) -> (Vec<(bo
             out.push((false, format!("    {kept}")));
         }
     }
+    if !summary.archived_orphans.is_empty() {
+        out.push((false, "  目标里无主的数据库边车已改名留档：".to_string()));
+        for kept in &summary.archived_orphans {
+            out.push((false, format!("    {kept}")));
+        }
+    }
     if !summary.skipped.is_empty() {
         out.push((false, format!("  跳过: {}", summary.skipped.join(", "))));
     }
@@ -2284,6 +2290,37 @@ mod tests {
         assert!(
             lines.iter().all(|(to_stderr, _)| !*to_stderr),
             "干净的成功不该写 stderr：{lines:?}"
+        );
+    }
+
+    /// 目标里无主的 WAL/SHM 被改名留档后，CLI 要把留档位置说出来：否则用户只看到
+    /// “导入完成”，不知道旧边车被移去了哪里。
+    #[test]
+    fn import_reports_archived_orphan_sidecars() {
+        use focusflow_core::migration::ImportSummary;
+        let mut summary = ImportSummary {
+            year_dbs: vec![2026],
+            ..Default::default()
+        };
+        let kept = "E:\\data\\focusflow_2026.db-wal.import-orphan-20260101_000000000";
+        summary.archived_orphans.push(kept.to_string());
+        let (lines, code) = import_report(&summary);
+        assert_eq!(code, 0);
+        assert!(
+            lines
+                .iter()
+                .any(|(to_stderr, l)| !*to_stderr && l.contains("无主的数据库边车已改名留档")),
+            "要说清留档的是无主边车：{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(to_stderr, l)| !*to_stderr && l.contains(kept)),
+            "要把留档文件的位置原样告诉用户：{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|(to_stderr, _)| !*to_stderr),
+            "留档不是错误，不该写 stderr：{lines:?}"
         );
     }
 

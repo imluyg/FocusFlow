@@ -1082,3 +1082,131 @@ fn verify_copy_demands_identical_content_not_just_equal_size() {
     write_file(&to.path().join("data/focusflow_2026.db"), "1234");
     assert!(verify_copy(from.path(), to.path()).is_ok());
 }
+
+/// 目标子树是源子树的 junction/符号链接别名时，复制层会把同一批文件当成「已存在」跳过，
+/// 核对也因此通过，最后删源删掉的正是那份唯一数据，而目标只剩一条悬空链接。
+#[cfg(windows)]
+#[test]
+fn a_target_subtree_junction_to_the_source_is_refused_and_keeps_the_source() {
+    let _lock = paths::test_app_dir_lock();
+    let src = paths::test_app_dir("alias_src");
+    write_file(&src.path().join("data/focusflow_2026.db"), "only-copy-data");
+    write_file(
+        &src.path().join("backup/focusflow_2026.db"),
+        "only-copy-backup",
+    );
+
+    for (src_sub, dst_sub) in [
+        ("data", "data"),
+        ("backup", "backup"),
+        ("backup", "data"),
+        ("data", "backup"),
+    ] {
+        let tag = format!("dl_alias_dst_{dst_sub}_{src_sub}");
+        let dst = paths::test_app_dir(&tag);
+        let link = dst.path().join(dst_sub);
+        if link.is_dir() {
+            // test_app_dir 自带一个空的 data/；换成指向源子树的 junction。
+            std::fs::remove_dir(&link).expect("清掉自动创建的空 data");
+        }
+        if std::fs::symlink_metadata(&link).is_ok() {
+            std::fs::remove_dir(&link).expect("清掉同名空目录");
+        }
+        let link_s = link.to_string_lossy().replace('/', "\\");
+        let target_s = src
+            .path()
+            .join(src_sub)
+            .to_string_lossy()
+            .replace('/', "\\");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link_s, &target_s])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !made {
+            eprintln!("这台机器建不出 junction ⇒ {dst_sub} -> {src_sub} 这一条跳过，不算通过");
+            continue;
+        }
+
+        let bad = validate_new_data_home(src.path(), dst.path())
+            .expect_err("目标子树实际指向源子树，提前校验必须拒绝");
+        assert!(
+            bad.contains(src_sub) && bad.contains(dst_sub),
+            "错误文案要点名是哪两棵子树: {bad}"
+        );
+
+        let err = migrate_data_tree(src.path(), dst.path())
+            .expect_err("目标子树是源子树别名时整笔迁移必须失败，不许删源");
+        assert!(
+            err.contains(src_sub) && err.contains(dst_sub),
+            "错误文案要点名是哪两棵子树: {err}"
+        );
+        let want = format!("only-copy-{src_sub}");
+        assert_eq!(
+            std::fs::read_to_string(src.path().join(src_sub).join("focusflow_2026.db")).unwrap(),
+            want,
+            "拒绝之后源侧 {src_sub} 的那份数据必须原样留着"
+        );
+        assert_eq!(
+            std::fs::read_to_string(link.join("focusflow_2026.db")).unwrap(),
+            want,
+            "目标这一侧还应该通过 junction 看得到原数据，而不是悬空"
+        );
+        std::fs::remove_dir(&link).expect("摘掉 junction 本身");
+    }
+}
+
+/// 更隐蔽的一层：目标子树根本身是普通目录，但**里面某个子目录**是指向源子树对应位置的
+/// junction（dst/data/foo -> src/data/foo）。复制阶段会把同一批文件认成“已存在”跳过，
+/// 核对也通过，删源后目标只剩悬空 junction。这种也必须提前拒绝，且不许先动源侧。
+#[cfg(windows)]
+#[test]
+fn a_nested_target_junction_to_the_source_is_refused() {
+    let _lock = paths::test_app_dir_lock();
+    let src = paths::test_app_dir("nested_alias_src");
+    write_file(
+        &src.path().join("data/foo/focusflow_2026.db"),
+        "nested-only-copy",
+    );
+    let dst = paths::test_app_dir("nested_alias_dst");
+    let link = dst.path().join("data/foo");
+    let link_s = link.to_string_lossy().replace('/', "\\");
+    let target_s = src
+        .path()
+        .join("data/foo")
+        .to_string_lossy()
+        .replace('/', "\\");
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J", &link_s, &target_s])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !made {
+        eprintln!("这台机器建不出 junction ⇒ 这条嵌套 junction 用例跳过，不算通过");
+        return;
+    }
+
+    let bad = validate_new_data_home(src.path(), dst.path())
+        .expect_err("目标子树里有指向源子树的嵌套 junction，提前校验必须拒绝");
+    assert!(
+        bad.contains("junction") || bad.contains("符号链接") || bad.contains("重解析点"),
+        "错误文案要说清是遇到链接/重解析点: {bad}"
+    );
+    let err = migrate_data_tree(src.path(), dst.path())
+        .expect_err("嵌套 junction 会把源文件当成已存在跳过，整笔迁移必须失败");
+    assert!(
+        err.contains("junction") || err.contains("符号链接") || err.contains("重解析点"),
+        "错误文案要说清拒绝原因: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.path().join("data/foo/focusflow_2026.db")).unwrap(),
+        "nested-only-copy",
+        "拒绝之后源侧那份唯一数据必须还在"
+    );
+    assert_eq!(
+        std::fs::read_to_string(link.join("focusflow_2026.db")).unwrap(),
+        "nested-only-copy",
+        "目标通过 junction 仍应看得到原数据，而不是悬空"
+    );
+    std::fs::remove_dir(&link).expect("摘掉嵌套 junction 本身");
+}

@@ -35,6 +35,8 @@ pub struct ImportSummary {
     pub copied_aux: Vec<String>,
     /// 被导入覆盖、已改名留档的附属库（旧文件路径，供 UI 提示用户）
     pub backed_up_aux: Vec<String>,
+    /// 目标主库不在、但之前残留的无主 WAL/SHM 边车；导入前改名留档的路径（供 UI 提示用户）
+    pub archived_orphans: Vec<String>,
     /// 跳过的文件（无数据/已存在）
     pub skipped: Vec<String>,
     /// 错误
@@ -132,6 +134,22 @@ pub fn import_legacy_data(src_dir: &Path) -> ImportSummary {
                 .skipped
                 .push(format!("{aux}（源与目标是同一个文件，无需导入）"));
             continue;
+        }
+        // 目标主库不在时，它旁边可能留着上一份库的无主 WAL/SHM。先留档再在线导入：
+        // 留在正名上会被配给新主库，导入失败回滚时又会被当成“本次产生的边车”删掉。
+        match crate::data_location::probe_open(&dst) {
+            Presence::No => match archive_orphan_sidecars(&dst) {
+                Ok(archived) => summary
+                    .archived_orphans
+                    .extend(archived.iter().map(|p| p.display().to_string())),
+                Err(e) => {
+                    summary
+                        .errors
+                        .push(format!("{aux} 覆盖前处理目标残留边车失败，已跳过: {e}"));
+                    continue;
+                }
+            },
+            Presence::Yes | Presence::Unreadable(_) => {}
         }
         // 现有库先留档再覆盖：导入目录是用户手选的，选错目录（或新版本里
         // 已记了几个月账）时当前数据不能就这么没了。
@@ -278,6 +296,76 @@ fn rollback_fresh_copy(dst: &Path) -> Vec<String> {
     leftover
 }
 
+/// 目标主库不存在时，旁边残留的无主 WAL/SHM 先改名留档。
+///
+/// 不处理的话有两个后果：源副本有新主库、旧 WAL 还留在正名上配给它，SQLite 打开时
+/// 会拿错配的边车恢复；导入中途失败时 `rollback_fresh_copy` 又会把 `dst-wal/-shm`
+/// 一律删掉，连目标原本就有的这一份也消失。这里只搬**普通文件**；同名目录等异常占据
+/// 留给后面的复制/打开那一步去报“打不开”，不搬走用户放着的目录。
+///
+/// 失败时尽量把已经搬走的边车恢复原名；恢复不了的路径会写进错误里，不能只说“失败”。
+fn archive_orphan_sidecars(dst: &Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    use crate::data_location::probe_open;
+    use crate::db::connection::Presence;
+    let mut files = Vec::new();
+    for suffix in ["-wal", "-shm"] {
+        let side = crate::data_location::with_suffix(dst, suffix);
+        match probe_open(&side) {
+            Presence::No => {}
+            Presence::Unreadable(reason) => {
+                return Err(anyhow::anyhow!(
+                    "说不出目标残留边车 {} 在不在（{reason}）—— 先别覆盖目标库",
+                    side.display()
+                ));
+            }
+            Presence::Yes => {
+                let meta = std::fs::metadata(&side).map_err(|e| {
+                    anyhow::anyhow!("读不出目标残留边车 {} 的属性（{e}）", side.display())
+                })?;
+                if meta.is_file() {
+                    files.push(side);
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S%3f").to_string();
+    let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    for side in files {
+        let mut name = side
+            .file_name()
+            .map(|s| s.to_os_string())
+            .unwrap_or_default();
+        name.push(format!(".import-orphan-{stamp}"));
+        let archived = side.with_file_name(name);
+        if let Err(e) = std::fs::rename(&side, &archived) {
+            let mut leftovers = Vec::new();
+            for (from, to) in moved.iter().rev() {
+                if let Err(back) = std::fs::rename(to, from) {
+                    leftovers.push(format!(
+                        "{} 想恢复为 {} 也失败（{back}）",
+                        to.display(),
+                        from.display()
+                    ));
+                }
+            }
+            return Err(anyhow::anyhow!(
+                "目标残留边车 {} 改名留档失败（{e}）{}",
+                side.display(),
+                if leftovers.is_empty() {
+                    String::new()
+                } else {
+                    format!("；且：{}", leftovers.join("；"))
+                }
+            ));
+        }
+        moved.push((side, archived));
+    }
+    Ok(moved.into_iter().map(|(_, archived)| archived).collect())
+}
+
 /// 回滚结局对应的"接下来怎么办"：清理干净才允许说"直接重试"。
 fn retry_hint(leftover: &[String]) -> String {
     if leftover.is_empty() {
@@ -330,6 +418,16 @@ fn import_year_db(src_dir: &Path, year: i32, summary: &mut ImportSummary) -> any
         }
     };
     if !dst_there {
+        // 新主库还没有，目标旁若留着上一份库的无主边车，先改名留档：否则它们会被
+        // 配给刚复制的新库，失败回滚还会把它们当成本次产生的文件删掉。
+        let archived = archive_orphan_sidecars(&dst_path).map_err(|e| {
+            anyhow::anyhow!(
+                "{year} 年目标库还没建，但旧的无主边车处理不了（{e}）：本次没有复制，目标原文件保持不动"
+            )
+        })?;
+        summary
+            .archived_orphans
+            .extend(archived.iter().map(|p| p.display().to_string()));
         if let Err(e) = std::fs::copy(&src_path, &dst_path) {
             // 复制可能已经写出了半份主库。留在原位的话，下一次导入会当"目标库已存在"
             // 改走合并分支（读的正是缺尾巴的副本），而当前年度库还会被程序直接打开。

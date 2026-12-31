@@ -176,9 +176,14 @@ fn select_field(name: &str, label: &str, value: &str, options: &[(&str, &str)]) 
 fn last_run_text(t: &ScheduledTask) -> String {
     match t.last_run.as_deref() {
         Some(s) if !s.is_empty() => match chrono::DateTime::parse_from_rfc3339(s) {
-            // 库里新记录带时区偏移（给 interval 算绝对间隔）；给人看的仍是原来的
-            // “YYYY-MM-DD HH:MM:SS”本地时刻，不把机器味的 +08:00/T 暴露到面板上。
-            Ok(at) => at.format("%Y-%m-%d %H:%M:%S").to_string(),
+            // 库里新记录带**记录当时**的时区偏移（给 interval 算绝对间隔）；面板要按
+            // **当前** Local 换算后再印 “YYYY-MM-DD HH:MM:SS”，与调度判定用的
+            // last_run_wall_time 同一口径。用户改过时区/夏令时后，旧偏移的墙上时间
+            // 直接印出来会与“今天跑没跑”的判定对不上，也会印成另一个时区的钟点。
+            Ok(at) => at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
             // 旧库里的定长本地时间原样显示。
             Err(_) => s.to_string(),
         },

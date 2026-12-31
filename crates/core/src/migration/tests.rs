@@ -1695,3 +1695,140 @@ fn an_empty_source_key_log_table_is_reported_like_a_missing_one() {
         .unwrap();
     assert_eq!(after, 5);
 }
+
+/// 目标主库不在、旁边却留着旧的 `-wal`：整库复制分支不能把旧 WAL 留在原位配给新库，
+/// 也不能在失败回滚时把这份目标原本就有的文件当作「本次产生的副本」删掉。
+#[test]
+fn a_pre_existing_orphan_wal_is_archived_before_a_fresh_year_copy() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("import_orphan_wal_fresh");
+    let data = crate::paths::data_dir();
+    let year = 2035;
+    let name = format!("focusflow_{year}.db");
+    let src_dir = crate::paths::app_dir().join("old");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join(&name);
+    {
+        let conn = Connection::open(&src).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE daily_counts (
+                date_key INTEGER PRIMARY KEY,
+                count INTEGER NOT NULL,
+                seconds INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO daily_counts (date_key, count, seconds) VALUES (20000, 7, 7);",
+        )
+        .unwrap();
+    }
+    let src_wal = crate::data_location::with_suffix(&src, "-wal");
+    assert!(
+        !src_wal.exists(),
+        "夹具前提：源库没有 -wal，冲突只能来自目标侧残留"
+    );
+
+    let dst = data.join(&name);
+    assert!(
+        !dst.exists(),
+        "夹具前提：目标主库不存在，才会走整库复制分支"
+    );
+    let sentinel = b"orphan-wal-must-survive";
+    let old_wal = crate::data_location::with_suffix(&dst, "-wal");
+    std::fs::write(&old_wal, sentinel).unwrap();
+
+    let summary = import_legacy_data(&src_dir);
+    assert!(
+        summary.errors.is_empty(),
+        "把旧边车留档之后导入应当成功：{:?}",
+        summary.errors
+    );
+    let active = crate::data_location::with_suffix(&dst, "-wal");
+    if let Ok(bytes) = std::fs::read(&active) {
+        assert_ne!(
+            &bytes,
+            &sentinel.to_vec(),
+            "旧的 -wal 绝不能留在正名上配给新复制的主库"
+        );
+    }
+    let kept: Vec<String> = std::fs::read_dir(&data)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let bytes = std::fs::read(e.path()).ok()?;
+            (bytes == sentinel).then_some(name)
+        })
+        .collect();
+    assert_eq!(
+        kept.len(),
+        1,
+        "目标原本的 -wal 必须原字节改名留档，实得 {kept:?}；错误：{:?}",
+        summary.errors
+    );
+    assert_eq!(
+        summary.archived_orphans.len(),
+        1,
+        "留档结果要交回回执，用户才知道旧边车去了哪儿: {:?}",
+        summary.archived_orphans
+    );
+    assert!(
+        kept[0].contains(".import-orphan-"),
+        "留档文件名要能看出是导入时留下的无主边车: {kept:?}"
+    );
+}
+
+/// 整库复制之后导入失败并回滚时，回滚只许删本次复制出来的主库/边车，
+/// 目标原本就有的无主 `-wal` 必须仍在归档文件里，不能被一起删掉。
+#[test]
+fn a_failed_fresh_copy_does_not_delete_a_pre_existing_orphan_wal() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("import_orphan_wal_rollback");
+    let data = crate::paths::data_dir();
+    let year = 2036;
+    let name = format!("focusflow_{year}.db");
+    let src_dir = crate::paths::app_dir().join("old");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join(&name);
+    {
+        let conn = Connection::open(&src).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE daily_counts (
+                date_key INTEGER PRIMARY KEY,
+                count INTEGER NOT NULL,
+                seconds INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO daily_counts (date_key, count, seconds) VALUES (20000, 3, 3);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TRIGGER block_marker BEFORE INSERT ON meta
+                 WHEN NEW.key LIKE 'imported_src_%'
+             BEGIN SELECT RAISE(ABORT, 'blocked by test'); END;",
+        )
+        .unwrap();
+    }
+    let dst = data.join(&name);
+    assert!(!dst.exists());
+    let sentinel = b"orphan-wal-must-survive-failure";
+    let old_wal = crate::data_location::with_suffix(&dst, "-wal");
+    std::fs::write(&old_wal, sentinel).unwrap();
+
+    let summary = import_legacy_data(&src_dir);
+    assert!(
+        !summary.errors.is_empty(),
+        "夹具必须让导入在写下标记时失败：{summary:?}"
+    );
+    assert!(summary.year_dbs.is_empty());
+    let kept: Vec<String> = std::fs::read_dir(&data)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let bytes = std::fs::read(e.path()).ok()?;
+            (bytes == sentinel).then_some(name)
+        })
+        .collect();
+    assert_eq!(
+        kept.len(),
+        1,
+        "失败回滚把目标原本的 -wal 删了（或没留档）：{kept:?}，错误：{:?}",
+        summary.errors
+    );
+}

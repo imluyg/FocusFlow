@@ -207,12 +207,26 @@ fn an_import_with_errors_is_titled_incomplete_and_painted_as_a_warning() {
         records_by_year: vec![(2026, 2)],
         copied_aux: Vec::new(),
         backed_up_aux: Vec::new(),
+        archived_orphans: Vec::new(),
         skipped: Vec::new(),
         errors: Vec::new(),
     };
     let ok = import_status_line(&base(), false);
     assert!(ok.starts_with("导入完成：1 个年度库，共 2 条"), "{ok}");
     assert!(!status_is_warning(&ok), "无错误的导入回执不该标红: {ok}");
+
+    // 目标里无主边车被改名留档：完成回执要带上份数，不能把用户旧边车悄悄藏起来。
+    let mut archived = base();
+    archived
+        .archived_orphans
+        .push("C:\\data\\focusflow_2026.db-wal.import-orphan-20260101_000000000".to_string());
+    let line = import_status_line(&archived, false);
+    assert!(line.starts_with("导入完成："), "{line}");
+    assert!(
+        line.contains("目标里无主边车已留档 1 份"),
+        "留档份数要进回执: {line}"
+    );
+    assert!(!status_is_warning(&line), "留档不是错误，不该标红: {line}");
 
     for err in [
         "旧目录里的附属库没列全（权限被拒）",
@@ -240,6 +254,7 @@ fn an_import_with_errors_is_titled_incomplete_and_painted_as_a_warning() {
         records_by_year: Vec::new(),
         copied_aux: Vec::new(),
         backed_up_aux: Vec::new(),
+        archived_orphans: Vec::new(),
         skipped: Vec::new(),
         errors: vec!["年度库没列全".to_string()],
     };

@@ -816,7 +816,8 @@ fn the_scheduler_skeleton_matches_the_lua_baseline() {
 #[test]
 fn the_task_rows_map_fields_and_actions() {
     let mut t = task(7, "备份", true);
-    t.last_run = Some("2026-12-13T09:00:00+08:00".to_string());
+    let recorded = "2026-12-13T09:00:00+08:00";
+    t.last_run = Some(recorded.to_string());
     let mut idle = task(8, "打印", false);
     idle.last_error = None;
     let view = sched_view(&snap_of(vec![t, idle]), &ui_default());
@@ -833,7 +834,12 @@ fn the_task_rows_map_fields_and_actions() {
     assert_eq!(rows[0][0], "7");
     assert_eq!(rows[0][1], "备份");
     assert_eq!(
-        rows[0][3], "2026-12-13 09:00:00",
+        rows[0][3],
+        chrono::DateTime::parse_from_rfc3339(recorded)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
         "带偏移的新记录在面板上仍显示本地日期时刻，不能露出 T / +08:00"
     );
     assert_eq!(rows[0][4], "启用");
@@ -847,6 +853,40 @@ fn the_task_rows_map_fields_and_actions() {
             ("edit_".to_string(), "编辑".to_string()),
             ("del_".to_string(), "删除".to_string()),
         ]
+    );
+}
+
+/// `last_run` 存的是带当时偏移的绝对时刻；面板必须像调度的 `last_run_wall_time`
+/// 一样换算到**当前** Local。否则用户改过时区/夏令时后，界面还印着旧偏移的墙上时间，
+/// 与调度按当前本地日期算出的“今天跑没跑”对不上。
+#[test]
+fn the_last_run_column_converts_the_recorded_offset_to_current_local_time() {
+    use chrono::{FixedOffset, Local, TimeZone};
+    let local_off = Local::now().fixed_offset().offset().local_minus_utc();
+    let other_off = if local_off == 0 { 3600 } else { -local_off };
+    let tz = FixedOffset::east_opt(other_off).expect("合法偏移");
+    let at = tz
+        .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+        .single()
+        .expect("固定时刻");
+    let mut t = task(9, "跨时区", true);
+    t.last_run = Some(at.to_rfc3339());
+    let view = sched_view(&snap_of(vec![t]), &ui_default());
+    let rows = view
+        .widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Table { rows, .. } => Some(rows.clone()),
+            _ => None,
+        })
+        .expect("任务表不见了");
+    let expected = at
+        .with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    assert_eq!(
+        rows[0][3], expected,
+        "面板要按当前系统时区换算，不能直接按记录时的偏移印墙上时间"
     );
 }
 

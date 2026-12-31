@@ -317,7 +317,118 @@ fn guard_destination(src_root: &Path, dst_root: &Path) -> Result<(), String> {
             ));
         }
     }
+    // 上面的词法比较看不见 junction/符号链接：目标子树可能实际就是源子树，或者两者
+    // 互相包含。那样复制阶段会把同一批文件当成“已存在”跳过，核对阶段读的也是同一份，
+    // 最后删源删掉的就是唯一数据，而目标只剩一条悬空链接（例如 dst/data -> src/data）。
+    // 这里把两侧都解析到真实位置再比一次。目标某些层可能还不存在：先解析最近的已存在
+    // 祖先，再把剩余段拼回去；解析不出来时保留上面的词法结论，不把“看不清”当成“安全”。
+    if let (Some(src_real), Some(dst_real)) =
+        (resolved_for_compare(&src), resolved_for_compare(&dst))
+    {
+        if path_eq(&src_real, &dst_real) {
+            return Err(format!(
+                "目标就是当前的数据目录（{}），无需更改",
+                src.display()
+            ));
+        }
+    }
+    // 两两比，不按同名配对：目标 data 指向源 backup、或目标 backup 指向源 data 同样会把
+    // “留档目标旧文件/写入目标”落到源树上。任意一方包含另一方都拒绝。
+    let src_subs: Vec<(&str, PathBuf)> = ["data", "backup"]
+        .into_iter()
+        .filter_map(|sub| resolved_for_compare(&src.join(sub)).map(|p| (sub, p)))
+        .collect();
+    let dst_subs: Vec<(&str, PathBuf)> = ["data", "backup"]
+        .into_iter()
+        .filter_map(|sub| resolved_for_compare(&dst.join(sub)).map(|p| (sub, p)))
+        .collect();
+    for (src_sub, src_path) in &src_subs {
+        for (dst_sub, dst_path) in &dst_subs {
+            if is_same_or_under(dst_path, src_path) || is_same_or_under(src_path, dst_path) {
+                return Err(format!(
+                    "目标目录的 {dst_sub} 与当前数据目录的 {src_sub} 实际指向同一处或互相包含（{} / {}，可能经过 junction 或符号链接），照这样复制会把源数据当成已存在跳过、删源时丢掉唯一一份；请选一个互不包含的文件夹",
+                    dst.join(dst_sub).display(),
+                    src.join(src_sub).display()
+                ));
+            }
+        }
+    }
+    guard_target_nested_links(&dst)?;
     Ok(())
+}
+
+/// 目标子树里面也不许有符号链接/junction/其它重解析点。
+///
+/// 只挡子树根还不够：`dst/data/foo -> src/data/foo` 这样的嵌套链接不会被根级比较发现，
+/// 复制阶段读到同一批文件会按“已存在”跳过，核对阶段读的仍是同一份，最后删源让目标
+/// 只剩悬空链接。源树里的非普通条目由复制主循环拒绝；目标这一半原来只被
+/// `collect_regular_files` 悄悄跳过，必须在任何写入/改名之前就拦住。
+/// 子树根本身可以是用户挂到别处的 junction（提前校验里已确认它不与源树重叠）。
+fn guard_target_nested_links(dst_root: &Path) -> Result<(), String> {
+    for sub in ["data", "backup"] {
+        let root = dst_root.join(sub);
+        match subtree_of(&root) {
+            Subtree::Absent => continue,
+            Subtree::Unknown(why) => {
+                return Err(format!(
+                    "{why}：目标子树看不清，无法确认里面没有指向源数据的链接"
+                ));
+            }
+            Subtree::Dir => {}
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).map_err(|e| {
+                format!(
+                    "目标子树 {} 读不出来，无法确认里面没有指向源数据的链接: {e}",
+                    dir.display()
+                )
+            })?;
+            for entry in entries {
+                let entry = entry
+                    .map_err(|e| format!("目标子树 {} 枚举到一半读不出来: {e}", dir.display()))?;
+                let path = entry.path();
+                let ft = entry
+                    .file_type()
+                    .map_err(|e| format!("{} 的类型问不出: {e}", path.display()))?;
+                if ft.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if ft.is_file() {
+                    continue;
+                }
+                return Err(format!(
+                    "目标目录里有符号链接/junction/其它重解析点（{}）：迁移不跟随目标里的链接，因为它可能正指向源数据，复制/核对会把同一份文件当成已存在、删源后只剩悬空链接；请先手工解开再重试",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 解析成便于比较的真实路径（会解析 junction/符号链接）。
+///
+/// `std::fs::canonicalize` 对尚不存在的路径会失败，而目标在“更改数据目录”的提前校验
+/// 阶段本来就可能还没建。因此只解析最近一个确实存在的祖先，再把尾段按原样拼回去。
+/// 连祖先都解析不了（空路径、权限挡住、循环链接等）就交回 `None`，调用方继续用
+/// 词法比较的结论，不把这一次解析失败误当成“不在源里”。
+fn resolved_for_compare(p: &Path) -> Option<PathBuf> {
+    let abs = stable_abs(p)?;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur: &Path = &abs;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(cur) {
+            let mut out = real;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        tail.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
 }
 
 /// 绝对化 + 词法折叠 `.`/`..`，**不碰文件系统**。

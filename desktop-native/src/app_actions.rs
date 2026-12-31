@@ -674,6 +674,12 @@ pub(crate) fn import_status_line(
             summary.backed_up_aux.len()
         ));
     }
+    if !summary.archived_orphans.is_empty() {
+        line.push_str(&format!(
+            "；目标里无主边车已留档 {} 份",
+            summary.archived_orphans.len()
+        ));
+    }
     if !summary.skipped.is_empty() {
         line.push_str(&format!("；跳过 {} 项", summary.skipped.len()));
     }
