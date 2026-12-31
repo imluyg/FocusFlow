@@ -79,8 +79,17 @@ pub(crate) fn is_suspicious_change(prev: BackupFingerprint, cur: BackupFingerpri
     if prev.total < MIN_SAMPLE {
         return false;
     }
-    let dropped = cur.total * 2 < prev.total; // 掉了一半以上：疑似丢数据
-    let days_lost = cur.days + 1 < prev.days; // 天数明显减少（一天最多新增 1 天）
+    // 指纹来自库里的 SUM/COUNT：手改或损坏的库可以给出接近 i64 上限的值。
+    // 旧实现直接做 i64 乘法，debug 下溢出 panic、release 下回绕成错误的小值，
+    // 把正常备份误报成骤降/暴涨或反过来漏报。比较前先升到 i128：两个 i64 的
+    // 乘积必在 i128 内；`* 4` 用 saturating_mul 兜住接近上限的三因子情形
+    // （饱和方向与大小关系一致，不会改变比较结论）。
+    let cur_total = i128::from(cur.total);
+    let prev_total = i128::from(prev.total);
+    let cur_days = i128::from(cur.days);
+    let prev_days = i128::from(prev.days);
+    let dropped = cur_total * 2 < prev_total; // 掉了一半以上：疑似丢数据
+    let days_lost = cur_days + 1 < prev_days; // 天数明显减少（一天最多新增 1 天）
                                               // 暴涨要按**日均**比，不能按总量比：导旧库、恢复一份更大的备份、换机迁库
                                               // 都会让总量一夜翻几倍，而那同时也带进更多天 —— 那是预期行为不是故障。
                                               // （实测：他导入生产库后那份备份就是 181,056/22 天 → 1,162,562/55 天，
@@ -88,7 +97,7 @@ pub(crate) fn is_suspicious_change(prev: BackupFingerprint, cur: BackupFingerpri
                                               // 真正的重复计数（跨年归档重放把 `count = count + excluded.count` 跑两遍）
                                               // 天数一动不动、只有总量翻倍，日均才会异常抬高。
                                               // 天数 ≥1 由上面的样本下限兜住（一天都没有时总量必为 0）。
-    let per_day_rose = cur.total * prev.days > prev.total * cur.days * 4;
+    let per_day_rose = cur_total * prev_days > (prev_total * cur_days).saturating_mul(4);
     dropped || per_day_rose || days_lost
 }
 

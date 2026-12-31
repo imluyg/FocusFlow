@@ -2574,6 +2574,55 @@ fn suspicious_change_flags_drops_and_spikes() {
     );
 }
 
+/// 指纹是库里的总量/天数，手改或损坏的库能给出接近 i64 上限的值。
+/// 旧实现直接做 i64 乘法：debug 下检测到溢出会 panic，release 下回绕成错误的小值，
+/// 把一份正常增长的备份误报成骤降/暴涨（或反过来漏报）。
+#[test]
+fn suspicious_change_extreme_fingerprints_do_not_overflow() {
+    // cur.total * 2 在旧实现里溢出：数学上 2*cur > prev，不该被判为骤降。
+    assert!(
+        !is_suspicious_change(
+            BackupFingerprint {
+                total: i64::MAX,
+                days: 1,
+            },
+            BackupFingerprint {
+                total: i64::MAX / 2 + 10,
+                days: 1,
+            },
+        ),
+        "接近 i64 上限的总量只掉了一半：乘法溢出不能误报成骤降"
+    );
+    // prev.total * cur.days * 4 在旧实现里溢出：日均实际下降，不该判为暴涨。
+    assert!(
+        !is_suspicious_change(
+            BackupFingerprint {
+                total: 5_000_000_000_000_000_000,
+                days: 1,
+            },
+            BackupFingerprint {
+                total: 3_000_000_000_000_000_000,
+                days: 1,
+            },
+        ),
+        "日均实际下降：乘法回绕不能把正常备份误报成暴涨"
+    );
+    // 总量与天数都接近 i64 上限：两侧乘积都可能溢出，同样不该 panic 或误报。
+    assert!(
+        !is_suspicious_change(
+            BackupFingerprint {
+                total: i64::MAX,
+                days: i64::MAX,
+            },
+            BackupFingerprint {
+                total: i64::MAX,
+                days: i64::MAX,
+            },
+        ),
+        "完全相同的极端指纹不该判为异常"
+    );
+}
+
 /// 冻结轮转：体检可疑时一份都不删（宁可多留，也不让坏数据顶掉干净历史）。
 #[test]
 fn freeze_skips_rotation_entirely() {
