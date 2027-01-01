@@ -768,7 +768,15 @@ pub(crate) fn emit(
             // 有行内操作时，右侧留出按钮列，数据列相应收窄
             let mut buttons: Vec<(D2D_RECT_F, String, String)> = Vec::new();
             let mut reserve = 0.0f32;
-            if !actions.is_empty() {
+            // 只有真的能拼出至少一颗按钮（有 id 且对应行确实画出来）时才需要操作列。
+            // 旧 WebView 宿主同样是 `ids.length && actions.length` 才追加操作列；若只看
+            // `actions`，展示型表（ids 为空）也会被白留一条空列，数据列跟着被压窄。
+            let has_row_actions = !actions.is_empty()
+                && shown
+                    .iter()
+                    .enumerate()
+                    .any(|(ri, _)| shown_ids.get(ri).is_some_and(|s| !s.is_empty()));
+            if has_row_actions {
                 let labels: Vec<String> = actions.iter().map(|(_, l)| l.clone()).collect();
                 let widths = pv_row_action_widths(&labels, w);
                 reserve = widths.iter().sum::<f32>() + (actions.len() as f32 - 1.0) * 6.0 + 12.0;

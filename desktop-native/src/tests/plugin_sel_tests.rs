@@ -261,6 +261,43 @@ fn long_row_action_labels_cannot_eat_the_data_columns() {
     );
 }
 
+/// 表格声明了 `actions` 却没有任何可点的行 id（展示型表 / ids 全空）时，
+/// 右侧不许再预留操作列：那里既没有按钮也没有列标题，数据列却被白白压窄。
+/// 旧 WebView 宿主只在 `ids.length && actions.length` 时追加操作列，原生端同一口径。
+#[test]
+fn row_actions_without_any_row_id_do_not_reserve_an_action_column() {
+    let make = |ids: Vec<String>| focusflow_core::ui_model::PluginView {
+        title: "夹具".to_string(),
+        widgets: vec![focusflow_core::ui_model::Widget::Table {
+            headers: vec!["名".to_string(), "值".to_string()],
+            rows: vec![vec!["行".to_string(), "1".to_string()]],
+            ids,
+            actions: vec![("del_".to_string(), "这是一个非常长的操作名称".to_string())],
+            group: String::new(),
+            onselect: String::new(),
+        }],
+    };
+    for ids in [Vec::new(), vec![String::new()]] {
+        let view = make(ids);
+        let ops = plugin_view_ops(&view, rect(0.0, 0.0, 600.0, 400.0), 0.0, &HashMap::new());
+        let Some(POp::Table {
+            rect: r,
+            buttons,
+            column_w,
+            ..
+        }) = ops.first()
+        else {
+            panic!("夹具那张表没走到 POp::Table，实得 {} 项", ops.len());
+        };
+        assert!(buttons.is_empty(), "没有行 id 就不该产出按钮：{buttons:?}");
+        assert!(
+            (*column_w - (r.right - r.left)).abs() < 0.001,
+            "没有操作按钮时数据列仍被压窄：column_w={column_w} / table_w={}",
+            r.right - r.left
+        );
+    }
+}
+
 /// 有行内按钮时，宿主必须在按钮列正上方补一颗「操作」表头；数据表头只按数据列均分。
 /// 旧 WebView 宿主就是 `actions` 非空时自己追加 `<th>操作</th>`，原生重写漏了这一步，
 /// 定时任务面板才被迫把「操作」写进 headers —— 结果它跟着数据列均分，悬在按钮左边的空列上。
