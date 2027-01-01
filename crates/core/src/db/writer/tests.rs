@@ -348,32 +348,39 @@ fn both_reanchors_set_the_day_key_before_the_baselines() {
     }
 }
 
-/// 跨午夜重锚读库必须在拿 `agg` 锁之前：`record()` 的键鼠热路径要同一把锁。
+/// 两处重锚读库都必须在拿 `agg` 锁之前：`record()` 的键鼠热路径要同一把锁。
 ///
-/// 时钟回拨触发重锚时若库被占住，持锁读库会把采集线程压在 busy_timeout 上
+/// 时钟回拨或外部写库触发重锚时若库被占住，持锁读库会把采集线程压在 busy_timeout 上
 /// （最长 15 秒），直接违背“热路径不等待 SQLite IO”。这里钉住语句顺序，
 /// 防止以后又把 `today_landed_totals` 挪回锁内。
 #[test]
-fn reanchor_reads_the_database_before_taking_the_input_lock() {
+fn both_reanchors_read_the_database_before_taking_the_input_lock() {
     let mut src = include_str!("mod.rs").replace("\r\n", "\n");
     src.truncate(src.find("#[cfg(test)]").expect("测试模块的起点找不到了"));
     src.push_str(&include_str!("recovery.rs").replace("\r\n", "\n"));
-    let at = src
-        .find("fn reanchor_today(")
-        .expect("reanchor_today 不见了");
-    let rest = &src[at..];
-    let body = &rest[..rest.find("\n}\n").expect("函数体切不出来")];
-    let code: String = body
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let read_at = code.find("today_landed_totals(").expect("重锚没有读库基准");
-    let lock_at = code.find("state.agg.lock()").expect("重锚没有拿输入锁");
-    assert!(
-        read_at < lock_at,
-        "reanchor_today 必须先读库再拿 agg 锁；持锁读库会把 record() 热路径卡在 SQLite IO 上"
-    );
+    for (head, stop) in [
+        ("fn reanchor_today(", "\n}\n"),
+        ("pub fn recompute_today_totals(", "\n    }\n"),
+    ] {
+        let at = src.find(head).unwrap_or_else(|| panic!("{head} 不见了"));
+        let rest = &src[at..];
+        let body = &rest[..rest.find(stop).expect("函数体切不出来")];
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let read_at = code
+            .find("today_landed_totals(")
+            .unwrap_or_else(|| panic!("{head} 里没有读库基准"));
+        let lock_at = code
+            .find("state.agg.lock()")
+            .unwrap_or_else(|| panic!("{head} 里没有拿输入锁"));
+        assert!(
+            read_at < lock_at,
+            "{head} 必须先读库再拿 agg 锁；持锁读库会把 record() 热路径卡在 SQLite IO 上"
+        );
+    }
 }
 
 #[test]

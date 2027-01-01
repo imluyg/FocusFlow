@@ -404,6 +404,12 @@ mod collect {
             cache.at = Some(now);
             let first_failure = apply_snapshot(cache, take_snapshot());
             warn_once(cache, first_failure);
+            // 强制刷新（换窗 / 剪贴板来源查询）失败时旧名字已经不可信：PID 可能被
+            // 新进程复用，旧表兜底会把新进程认成旧进程，直接绕过 exclude 隐私闸。
+            // 只有按龄定期刷新才保留「名字稍旧好过全空」的原设计。
+            if force_refresh && cache.failures > 0 {
+                return None;
+            }
         }
         if let Some(name) = cache.names.get(&pid) {
             return Some(name.clone());
@@ -428,7 +434,7 @@ mod collect {
     fn warn_once(cache: &SnapshotCache, first_failure: bool) {
         if first_failure {
             tracing::warn!(
-                "进程名快照取空（{}）：应用归属暂沿用上一张表，键鼠统计不受影响",
+                "进程名快照取空（{}）：定期刷新暂沿用上一张表，强制刷新按未知处理，键鼠统计不受影响",
                 cache.last_reason
             );
         }
@@ -730,6 +736,47 @@ mod tests {
             "窗口换了、PID 被复用后必须改用新进程名"
         );
         assert_eq!(calls, 1, "换窗那一腿必须真的重建一次快照");
+    }
+
+    /// 强制刷新（换窗、剪贴板来源查询）失败时绝不能再拿旧 PID 名：旧 PID 可能
+    /// 已被另一个进程复用，把新进程认成旧进程会让 `exclude` 隐私闸与来源归属一起失效。
+    /// 非强制刷新失败时保留旧表的兜底语义不变。
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_forced_refresh_never_reuses_a_stale_pid_name() {
+        use std::time::Instant;
+        let mut cache = SnapshotCache::default();
+        cache.names.insert(42, "old.exe".to_string());
+        cache.at = Some(Instant::now());
+
+        let failed = pid_to_name_with(&mut cache, 42, true, Instant::now(), || {
+            Err("CreateToolhelp32Snapshot 失败")
+        });
+        assert_eq!(
+            failed, None,
+            "强制刷新失败时必须交回「不知道」，不能复用旧 PID 名"
+        );
+        assert_eq!(
+            cache.names.get(&42).map(String::as_str),
+            Some("old.exe"),
+            "旧表仍留给非强制刷新兜底"
+        );
+
+        // 非强制、尚未过期：仍按原设计沿用旧表，不因这次收紧把应用排行清空。
+        let cached = pid_to_name_with(&mut cache, 42, false, Instant::now(), || {
+            panic!("未过期不该重建快照")
+        });
+        assert_eq!(cached.as_deref(), Some("old.exe"));
+
+        // 强制刷新取到空表同样算失败：机器上不可能一个进程都没有。
+        let empty = pid_to_name_with(&mut cache, 42, true, Instant::now(), || Ok(HashMap::new()));
+        assert_eq!(empty, None, "强制刷新取空也不能回退旧 PID 名");
+
+        // 快照成功时仍绑定到新进程名。
+        let mut fresh = HashMap::new();
+        fresh.insert(42u32, "new.exe".to_string());
+        let rebound = pid_to_name_with(&mut cache, 42, true, Instant::now(), || Ok(fresh.clone()));
+        assert_eq!(rebound.as_deref(), Some("new.exe"));
     }
 
     /// 剪贴板来源查询必须强制重建快照：它没有“换窗”这个信号可依托，来源名又直接

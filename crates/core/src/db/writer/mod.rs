@@ -470,16 +470,32 @@ impl DbWriter {
             // 一段活跃时间跨过午夜时按午夜切成两段：前一段属于前一天，后一段才是今天的。
             // 从前整段（≤ ACTIVE_GAP_SECS）都记在"事件发生那天"头上 —— 跨零点那一下
             // 会把昨天最后几十秒搬进今天（daily_counts.seconds、应用时长、今日缓存一起偏）。
-            let prev_day = queries::day_key_of_ts(timestamp - contrib);
-            let (before, after) = if prev_day != day_key {
-                let midnight = day_key
-                    .saturating_mul(86_400)
-                    .saturating_sub(queries::local_utc_offset_seconds());
-                let before = (midnight - (timestamp - contrib)).clamp(0, contrib);
-                (before, contrib - before)
-            } else {
-                (0, contrib)
-            };
+            // 按事件本地日期的**真实日界**切，而不是用当前固定 UTC 偏移反推零点：
+            // 夏令时在零点跳变时，旧偏移算出的 `23:59` 会被新偏移当成当天 `00:59`，
+            // 跨午夜的那几十秒就整段记到了新一天。
+            let (before, after, prev_day) =
+                match crate::local_time::split_active_span_at_local_midnight(
+                    &chrono::Local,
+                    timestamp,
+                    contrib,
+                ) {
+                    Some((before, after, prev_date)) => {
+                        (before, after, queries::day_key_of_date(prev_date))
+                    }
+                    None => {
+                        // 时间戳超出可表示范围时的旧口径兜底（正常事件走不到这里）。
+                        let prev_day = queries::day_key_of_ts(timestamp - contrib);
+                        if prev_day != day_key {
+                            let midnight = day_key
+                                .saturating_mul(86_400)
+                                .saturating_sub(queries::local_utc_offset_seconds());
+                            let before = (midnight - (timestamp - contrib)).clamp(0, contrib);
+                            (before, contrib - before, prev_day)
+                        } else {
+                            (0, contrib, day_key)
+                        }
+                    }
+                };
             if before > 0 {
                 *agg.active.entry(prev_day).or_insert(0) += before;
                 if let Some(app) = agg.current_app.clone() {
@@ -706,14 +722,28 @@ impl DbWriter {
     /// （「总计」卡片和悬浮窗跟着偏小）。
     pub fn recompute_today_totals(&self) -> bool {
         let flushed = self.flush_confirmed(true);
+        // 读库必须在拿 agg 锁之前：record() 的键鼠热路径要同一把锁，而这里的只读打开
+        // 可能撞上 busy_timeout（最长 15 秒）。日期也只取一次，日期键、库值键与落库
+        // 基准必须来自同一天。flush 之后取，保证库值已含刚确认落下的那一批。
+        let read_day = chrono::Local::now().date_naive();
+        let today_dk = queries::day_key_of_date(read_day);
+        let today_stamp = day_stamp(read_day);
+        let landed = today_landed_totals(today_dk);
         let agg = self.state.agg.lock().unwrap_or_else(|e| e.into_inner());
-        self.state
-            .today_key
-            .store(current_day_key(), Ordering::Relaxed);
-        let today_dk = queries::day_key_of_date(chrono::Local::now().date_naive());
+        // 读库期间跨了午夜：读到的旧日期值不能写进新一天，也不能把日期键拨回去。
+        // 交给写线程按新一天排队重锚（与 reanchor_today 的复核同一口径）。
+        if chrono::Local::now().date_naive() != read_day {
+            drop(agg);
+            tracing::warn!(
+                "recompute_today_totals: 读库期间跨过了本地午夜，本次不重锚，交给写线程按新一天补做"
+            );
+            self.state.today_reanchor.store(true, Ordering::Release);
+            self.state.data_gen.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.state.today_key.store(today_stamp, Ordering::Relaxed);
         let pending_count = agg.daily.get(&today_dk).copied().unwrap_or(0).max(0) as u64;
         let pending_active = agg.active.get(&today_dk).copied().unwrap_or(0).max(0) as u64;
-        let landed = today_landed_totals(today_dk);
         let base_count = self.state.today_count.load(Ordering::Relaxed);
         let base_active = self.state.today_active.load(Ordering::Relaxed);
         if !flushed {
