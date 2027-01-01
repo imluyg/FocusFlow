@@ -32,6 +32,14 @@ pub(crate) enum SItem {
     Action(usize),
 }
 
+/// 设置页这一行此刻是否接受指针命中（悬停高亮、手型光标与点击共用）。
+///
+/// 后台动作占着时动作行画成灰色、点击在 `on_click` 里直接忽略；悬停也必须
+/// 同样视为不可命中，否则灰行仍亮起并出手型，承诺了一个实际不会发生的动作。
+pub(crate) fn settings_row_accepts_pointer(busy: bool, item: &SItem) -> bool {
+    !(busy && matches!(item, SItem::Action(_)))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Basic {
     Autostart,

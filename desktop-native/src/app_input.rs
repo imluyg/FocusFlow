@@ -176,6 +176,9 @@ impl App {
                 }
                 let items = self.settings_items_cached();
                 if let Some((i, _)) = settings_row_at(&items, &g, w, self.scroll, x, y) {
+                    if !settings_row_accepts_pointer(self.busy, &items[i]) {
+                        return None;
+                    }
                     return Some(Ctl::SetRow(i as u16));
                 }
             }

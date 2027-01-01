@@ -45,7 +45,7 @@ fn busy_action_rows_do_not_open_confirmations() {
         + start;
     let prefix = &src[start..cleanup];
     assert!(
-        prefix.contains("self.busy && matches!(items[idx], SItem::Action(_))"),
+        prefix.contains("settings_row_accepts_pointer(self.busy, &items[idx])"),
         "动作行缺少 busy 守卫：灰掉的行仍能打开清理/截图/恢复确认，确认时结果被吞"
     );
 }
@@ -71,6 +71,54 @@ fn confirmation_modals_block_settings_hover_targets() {
         block.contains("confirm_modal_open("),
         "V_SETTINGS 命中测试没有先拦确认模态：框下的行仍会亮、仍出鼠标手型"
     );
+}
+
+/// 后台动作运行期间，设置页动作行画成灰色且点击被忽略；命中测试也必须把它当成
+/// 不可命中的目标，不能还亮起整行、给出鼠标手型 —— 否则用户看到的是「点得到」
+/// 的承诺，点下去却没有任何反应。
+#[test]
+fn busy_action_rows_are_not_hover_targets() {
+    let src = without_line_comments(include_str!("../app_input.rs"));
+    let start = src
+        .find("pub(crate) fn control_at")
+        .expect("control_at 不见了");
+    let settings = src[start..]
+        .find("V_SETTINGS => {")
+        .expect("control_at 的 V_SETTINGS 分支不见了")
+        + start;
+    let end = src[settings..]
+        .find("V_CLIPBOARD => {")
+        .expect("V_SETTINGS 分支后面的 V_CLIPBOARD 不见了")
+        + settings;
+    let block = &src[settings..end];
+    assert!(
+        block.contains("settings_row_accepts_pointer(self.busy, &items[i])"),
+        "V_SETTINGS 命中测试没有走 busy 动作行守卫：灰掉的行仍会高亮/出手型"
+    );
+}
+
+/// busy 只拦动作行：其余设置行（布尔/枚举/滑条/导航）在后台动作期间照常可用。
+#[test]
+fn busy_only_blocks_action_rows_as_pointer_targets() {
+    use crate::settings_page::{settings_row_accepts_pointer, Basic, SItem};
+    assert!(
+        !settings_row_accepts_pointer(true, &SItem::Action(0)),
+        "后台动作运行时动作行不可悬停/点击"
+    );
+    assert!(
+        settings_row_accepts_pointer(false, &SItem::Action(0)),
+        "空闲时动作行正常可用"
+    );
+    for item in [
+        SItem::Header("数据操作"),
+        SItem::Basic(Basic::Autostart),
+        SItem::Setting(0),
+    ] {
+        assert!(
+            settings_row_accepts_pointer(true, &item),
+            "busy 只拦动作行，别的设置行照常可点"
+        );
+    }
 }
 
 /// 三种确认框任意一个开着都算模态；都关着时设置页照常命中。

@@ -472,7 +472,7 @@ impl App {
                 // 后台动作占着时这些行画成灰色（执行按钮显示「…」）。disabled 不能只靠
                 // 上色：这里若放进去，清理/截图/恢复会先弹确认框，确认时 run_action
                 // 又因 busy 直接 return，结果没执行、提示也没有，状态却已被清掉。
-                if self.busy && matches!(items[idx], SItem::Action(_)) {
+                if !settings_row_accepts_pointer(self.busy, &items[idx]) {
                     return;
                 }
                 self.sel = Some(idx);
