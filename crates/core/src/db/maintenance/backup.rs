@@ -339,11 +339,11 @@ pub fn migrate_all_year_device_keys() {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some(year) = name
-            .strip_prefix("focusflow_")
-            .and_then(|s| s.strip_suffix(".db"))
-            .and_then(|s| s.parse::<i32>().ok())
-        else {
+        // 年度库的判定只认 `paths::is_year_db_file` 这一把尺子（四位数字、1000..=9999）：
+        // 旧的手写 strip/parse 会把 `focusflow_5.db`、`focusflow_+2026.db`、
+        // `focusflow_0000.db` 这类无关 SQLite 文件当成年度库，open_rw + ensure_schema
+        // 会给它们建出一整套统计 schema。
+        let Some(year) = crate::paths::is_year_db_file(&path) else {
             continue;
         };
         let conn = match crate::db::connection::open_rw(&path) {

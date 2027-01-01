@@ -889,6 +889,37 @@ fn startup_migrations_say_why_they_skipped_an_unreadable_data_dir() {
     );
 }
 
+/// 设备键迁移只该处理真正能当年度库的文件：名字必须是 `focusflow_` + 四位数字 + `.db`
+/// （并且年份在 `is_year_db_file` 认的区间里）。旧实现自己 `parse::<i32>()`，会把
+/// `focusflow_5.db` / `focusflow_+2026.db` 这类无关 SQLite 文件当成年度库打开写入，
+/// 顺手在别人库里建出一整套统计 schema。
+#[test]
+fn device_key_migration_skips_lookalike_year_db_names() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("device_key_lookalike");
+    let dir = paths::data_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let lookalikes = ["focusflow_5.db", "focusflow_+2026.db", "focusflow_0000.db"];
+    for name in lookalikes {
+        let p = dir.join(name);
+        std::fs::write(&p, b"").unwrap();
+        assert!(
+            !connection::table_exists_readonly(&p, "daily_counts"),
+            "夹具前提：空文件里本来没有统计 schema"
+        );
+    }
+
+    migrate_all_year_device_keys();
+
+    for name in lookalikes {
+        let p = dir.join(name);
+        assert!(
+            !connection::table_exists_readonly(&p, "daily_counts"),
+            "{name} 不是年度库，却被设备键迁移打开并建了 schema"
+        );
+    }
+}
+
 /// 轮转分组按文件名第一段（年份/库名）：跨日期同组累加，
 /// 超出保留数删除最旧的。回归：旧实现按第二段（日期）分组，
 /// 每天自成一组导致轮转永远删不到旧备份，backup/ 无限增长。

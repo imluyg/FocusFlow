@@ -867,12 +867,10 @@ pub(crate) fn migrate_v2_file_result(path: &Path, year: i32) -> anyhow::Result<i
         match connection::table_presence_readonly(path, "key_log") {
             connection::Presence::No => return Ok(0),
             connection::Presence::Unreadable(why) => {
-                tracing::warn!(
-                    "{year} 年库这一轮问不出有没有 key_log（{}），既不迁移也不删表：\
-                     旧版逐条明细会继续占着库，直到这一问有答案",
-                    why
+                anyhow::bail!(
+                    "{year} 年库这一轮问不出有没有 key_log（{why}）：读不出来不等于没有，\
+                     本轮既不迁移也不删表，也不写成功标记（导入方据此回滚副本或撤掉标记）"
                 );
-                return Ok(0);
             }
             connection::Presence::Yes => {}
         }

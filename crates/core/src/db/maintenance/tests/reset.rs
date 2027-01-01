@@ -589,6 +589,34 @@ fn unreadable_key_log_is_not_treated_as_empty_and_dropped() {
     );
 }
 
+/// `key_log` 的存在性这一问读不出来，不是「确认没有这张表」。
+///
+/// 旧实现只 `warn` 后 `return Ok(0)`：调用方据此当成功，整库复制那条路不回滚副本，
+/// 合并那条路不撤导入标记，用户看到导入成功而旧明细还没聚合。这里钉住带原因的错误
+/// 必须交回调用方。
+#[test]
+fn migrate_v2_file_result_errors_when_key_log_presence_is_unreadable() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("migrate_presence_unreadable");
+    let year = 2027i32;
+    let path = paths::year_db_path(year);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"not a sqlite database").unwrap();
+    let presence = connection::table_presence_readonly(&path, "key_log");
+    assert!(
+        matches!(presence, connection::Presence::Unreadable(_)),
+        "夹具前提：这份文件要让 key_log 存在性问不出来，实得 {presence:?}"
+    );
+
+    let err = migrate_v2_file_result(&path, year)
+        .expect_err("存在性读不出来必须交回 Err；返回 Ok(0) 会让导入误报成功");
+    let text = err.to_string();
+    assert!(
+        text.contains("key_log"),
+        "错误要指出是哪一问没答上来: {text}"
+    );
+}
+
 /// 回归：一致性体检的两条探测以前写成 `.is_ok()` 与 `.unwrap_or_default()`，
 /// 于是"读不出来"与"确实没有偏差"是同一个答案 ⇒ 坏库每轮体检都报"健康"，
 /// 自愈从此不再经过它，而且一句错都不报。
