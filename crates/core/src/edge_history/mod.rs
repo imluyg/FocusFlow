@@ -354,7 +354,7 @@ pub fn save_edge_history_count(target_date: NaiveDate, count: i64) -> Result<(),
     .map_err(|e| format!("{day} 建表失败: {e}"))?;
     conn.execute(
         "INSERT OR REPLACE INTO edge_history (date, count, updated_at) VALUES (?1, ?2, ?3)",
-        rusqlite::params![day, count, Utc::now().timestamp()],
+        rusqlite::params![day, count.max(0), Utc::now().timestamp()],
     )
     .map_err(|e| format!("{day} 写入失败: {e}"))?;
     Ok(())
@@ -410,7 +410,10 @@ pub fn get_edge_history_counts(days: i64) -> Result<Vec<(String, i64)>, String> 
         .map_err(|e| format!("准备趋势查询失败: {e}"))?;
     let saved: Vec<(String, i64)> = stmt
         .query_map(rusqlite::params![start_str, today_str], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            // 这张表没有非负 CHECK 约束，手改/坏导入可能留下负计数：
+            // 与各聚合读数同一口径，负数行只当 0 看，不许原样进趋势表
+            // 或把峰值算成 0 以外的怪数。
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0)))
         })
         .map_err(|e| format!("查询趋势失败: {e}"))?
         // 行本身读不出（被外部改过类型、库结构对不上）不能 `.flatten()` 丢掉：
@@ -893,6 +896,7 @@ fn saved_count_on(target_date: NaiveDate) -> Result<Option<i64>, String> {
     )
     .optional()
     .map_err(|e| format!("{day} 那一天的 Edge 计数读不出来: {e}"))
+    .map(|v| v.map(|n| n.max(0)))
 }
 
 /// 读取今天的 Edge 记录数（本地缓存）。
@@ -930,7 +934,7 @@ pub fn get_edge_history_saved_total() -> Result<Option<i64>, String> {
         .map_err(|e| format!("上次保存的 Edge 总数读不出来: {e}"))?;
     let Some(raw) = raw else { return Ok(None) };
     raw.parse::<i64>()
-        .map(Some)
+        .map(|n| Some(n.max(0)))
         .map_err(|e| format!("本地缓存里 total 那格写的是「{raw}」，不是数字: {e}"))
 }
 

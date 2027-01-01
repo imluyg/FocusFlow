@@ -1305,3 +1305,56 @@ fn a_sidecar_that_cannot_be_stated_is_not_treated_as_absent() {
         other => panic!("stat 报错必须单独成一态，实得 {other:?}"),
     }
 }
+
+/// 本地缓存库是辅助库、在备份/导入范围内，`count`/`total` 都没有非负约束：
+/// 手改、坏导入留下的负计数不许原样进趋势表，也不许把「今日 / 总记录数」
+/// 显示成负数；峰值也按钳成 0 后的行来算。
+#[test]
+fn negative_cached_counts_read_as_zero_instead_of_being_shown() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _tmp = crate::paths::test_app_dir("edge_negative_rows");
+    let today = Local::now().date_naive();
+    let yesterday = today - chrono::Days::new(1);
+    let two_days_ago = today - chrono::Days::new(2);
+    save_edge_history_count(today, 7).unwrap();
+    save_edge_history_count(yesterday, 5).unwrap();
+    // 写入口本身也不收负数（即便将来有调用方传进来）
+    save_edge_history_count(two_days_ago, -50).unwrap();
+    save_edge_history_meta("total", 5).unwrap();
+    {
+        let conn = Connection::open(edge_db_path()).expect("缓存库应能打开");
+        conn.execute(
+            "UPDATE edge_history SET count=-4 WHERE date=?1",
+            [today.format("%Y-%m-%d").to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE edge_history SET count=-9 WHERE date=?1",
+            [yesterday.format("%Y-%m-%d").to_string()],
+        )
+        .unwrap();
+        conn.execute("UPDATE meta SET value='-12' WHERE key='total'", [])
+            .unwrap();
+    }
+
+    assert_eq!(
+        get_edge_history_saved_today().unwrap(),
+        Some(0),
+        "负的今日计数只当 0，不许显示成 -4"
+    );
+    assert_eq!(
+        get_edge_history_saved_total().unwrap(),
+        Some(0),
+        "负的总记录数只当 0，不许显示成 -12"
+    );
+    let counts = get_edge_history_counts(30).unwrap();
+    assert_eq!(counts.len(), 30);
+    assert!(
+        counts.iter().all(|(_, c)| *c >= 0),
+        "负计数行不许原样进趋势表: {counts:?}"
+    );
+    let fmt = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
+    assert_eq!(counts[29], (fmt(today), 0));
+    assert_eq!(counts[28], (fmt(yesterday), 0));
+    assert_eq!(counts[27], (fmt(two_days_ago), 0), "写入口也要把负数钳成 0");
+}
