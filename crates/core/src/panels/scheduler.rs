@@ -219,7 +219,6 @@ pub(crate) fn build_view(snap: &SchedSnapshot, ui: &SchedUi<'_>) -> PluginView {
                 "调度".to_string(),
                 "上次执行".to_string(),
                 "状态".to_string(),
-                "操作".to_string(),
             ],
             rows,
             ids,

@@ -524,6 +524,32 @@ pub(crate) fn pv_row_action_widths(labels: &[String], table_w: f32) -> Vec<f32> 
     natural.iter().map(|w| w.min(unit)).collect()
 }
 
+/// 操作列表头：「宿主在 `actions` 非空时追加操作列」是 `Widget::Table` 的契约（旧 WebView
+/// 宿主的 `<th>操作</th>`），列数只按插件声明的那几列数据表头均分。原生重写只画了按钮、
+/// 漏了这颗表头，定时任务面板只好把「操作」自行塞进 `headers` —— 它跟着数据列一起均分，
+/// 于是「操作」悬在按钮左边的空列上。
+pub(crate) const PV_ACTION_HEADER: &str = "操作";
+
+/// 数据列宽：表头与数据格共用这一份（列数 = 插件声明的数据表头数）。
+pub(crate) fn pv_data_col_w(column_w: f32, cols: usize) -> f32 {
+    column_w.max(40.0) / cols.max(1) as f32
+}
+
+/// 操作列表头的矩形：落在右侧给行内按钮预留的那一栏里（左右各留 6 px）。
+/// `has_actions` 为假时没有操作列，返回 `None`。
+pub(crate) fn pv_action_header_rect(
+    r: D2D_RECT_F,
+    column_w: f32,
+    has_actions: bool,
+) -> Option<D2D_RECT_F> {
+    if !has_actions {
+        return None;
+    }
+    let left = r.left + column_w + 6.0;
+    let width = (r.right - 6.0 - left).max(0.0);
+    Some(rect(left, r.top + 4.0, width, 16.0))
+}
+
 /// 第 `i` 行的整行矩形（画图高亮与点击命中都从这里算，别各写一遍）。
 pub(crate) fn pv_table_row_rect(r: &D2D_RECT_F, i: usize) -> D2D_RECT_F {
     rect(

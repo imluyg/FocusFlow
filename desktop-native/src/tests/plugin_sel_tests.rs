@@ -261,6 +261,83 @@ fn long_row_action_labels_cannot_eat_the_data_columns() {
     );
 }
 
+/// 有行内按钮时，宿主必须在按钮列正上方补一颗「操作」表头；数据表头只按数据列均分。
+/// 旧 WebView 宿主就是 `actions` 非空时自己追加 `<th>操作</th>`，原生重写漏了这一步，
+/// 定时任务面板才被迫把「操作」写进 headers —— 结果它跟着数据列均分，悬在按钮左边的空列上。
+#[test]
+fn the_action_header_sits_over_the_row_action_buttons() {
+    use crate::plugin_view::{pv_action_header_rect, pv_data_col_w, PV_ACTION_HEADER};
+    let view = focusflow_core::ui_model::PluginView {
+        title: "夹具".to_string(),
+        widgets: vec![focusflow_core::ui_model::Widget::Table {
+            headers: ["ID", "名称", "调度", "上次执行", "状态"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            rows: vec![vec![
+                "7".to_string(),
+                "备份".to_string(),
+                "每日 09:00".to_string(),
+                "从未".to_string(),
+                "启用".to_string(),
+            ]],
+            ids: vec!["7".to_string()],
+            actions: vec![
+                ("toggle_".to_string(), "启用/禁用".to_string()),
+                ("edit_".to_string(), "编辑".to_string()),
+                ("del_".to_string(), "删除".to_string()),
+            ],
+            group: String::new(),
+            onselect: String::new(),
+        }],
+    };
+    let ops = plugin_view_ops(&view, rect(0.0, 0.0, 600.0, 400.0), 0.0, &HashMap::new());
+    let Some(POp::Table {
+        rect: r,
+        headers,
+        rows,
+        buttons,
+        column_w,
+        ..
+    }) = ops.first()
+    else {
+        panic!("夹具那张表没走到 POp::Table，实得 {} 项", ops.len());
+    };
+    assert_eq!(
+        headers.len(),
+        rows[0].len(),
+        "每个数据表头对应一个数据格；操作列不占 headers"
+    );
+    assert_eq!(buttons.len(), 3);
+    // 数据列全部落在 column_w 以内（不压到右侧按钮栏）。
+    let cw = pv_data_col_w(*column_w, headers.len());
+    let last_data_right = r.left + 6.0 + headers.len() as f32 * cw - 12.0;
+    assert!(
+        last_data_right <= r.left + *column_w + 0.001,
+        "数据列越进了操作按钮栏：{last_data_right} > {}",
+        r.left + *column_w
+    );
+    // 操作列表头必须罩住整列按钮：左边界对齐最左那颗按钮，右边界对齐表格右内边。
+    let ah = pv_action_header_rect(*r, *column_w, !buttons.is_empty())
+        .expect("有行内按钮时必须有操作列表头");
+    assert_eq!(PV_ACTION_HEADER, "操作");
+    let min_left = buttons
+        .iter()
+        .map(|(b, _, _)| b.left)
+        .fold(f32::INFINITY, f32::min);
+    let max_right = buttons
+        .iter()
+        .map(|(b, _, _)| b.right)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        ah.left <= min_left + 0.001 && ah.right >= max_right - 0.001,
+        "操作列表头没罩住按钮列：{ah:?} vs {min_left}..{max_right}"
+    );
+    // 没有行内按钮的表不该凭空多出操作列表头。
+    assert!(pv_action_header_rect(*r, *column_w, false).is_none());
+}
+
+/// 不分组 = 多选（点第二行留两行、再点第一行取消一行），分组 = 单选（只留最后点的）。
 /// 不分组 = 多选（点第二行留两行、再点第一行取消一行），分组 = 单选（只留最后点的）。
 #[test]
 fn ungrouped_toggles_and_grouped_replaces() {

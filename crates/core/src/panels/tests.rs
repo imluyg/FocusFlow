@@ -794,7 +794,7 @@ fn the_scheduler_skeleton_matches_the_lua_baseline() {
         .expect("任务表不见了");
     assert_eq!(
         headers,
-        ["ID", "名称", "调度", "上次执行", "状态", "操作"]
+        ["ID", "名称", "调度", "上次执行", "状态"]
             .map(|s| s.to_string())
             .to_vec()
     );
@@ -853,6 +853,39 @@ fn the_task_rows_map_fields_and_actions() {
             ("edit_".to_string(), "编辑".to_string()),
             ("del_".to_string(), "删除".to_string()),
         ]
+    );
+}
+
+/// 表头只描述数据列：「操作」列由宿主按 `actions` 追加（旧 WebView 宿主就是这么做的）。
+/// 从前这里把「操作」也写进了 `headers`，于是 6 个表头对 5 个数据格：宿主按表头数
+/// 均分数据列，第 6 个「操作」标题落在按钮左边的空列上，操作按钮自己那栏反倒没有标题。
+#[test]
+fn every_scheduler_header_owns_a_data_cell_and_actions_are_host_drawn() {
+    let mut t = task(7, "备份", true);
+    t.last_error = None;
+    let view = sched_view(&snap_of(vec![t]), &ui_default());
+    let (headers, rows, actions) = view
+        .widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Table {
+                headers,
+                rows,
+                actions,
+                ..
+            } => Some((headers.clone(), rows.clone(), actions.clone())),
+            _ => None,
+        })
+        .expect("任务表不见了");
+    assert!(!actions.is_empty(), "行内动作还在，操作列就由宿主来画");
+    assert_eq!(
+        headers.len(),
+        rows[0].len(),
+        "每个数据表头都必须有且只有一个数据格对位，操作列不能混进 headers"
+    );
+    assert!(
+        !headers.iter().any(|h| h == "操作"),
+        "「操作」表头由宿主追加，插件再写一遍会多出一列"
     );
 }
 

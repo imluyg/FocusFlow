@@ -12,10 +12,10 @@ use crate::{
     builtin_page_actions, builtin_page_rect, cleanup_prompt_geometry, clip_text_lines,
     content_card, content_top, draw_vscroll, empty_select_note, modal_content_cap, modal_field_box,
     modal_geom, note_tooltip, plugin_chart_plan, plugin_content_clip, plugin_scroll_visible,
-    plugin_view_ops, plugin_view_title_rect, pv_field_value_rect_w, pv_table_row_rect,
-    select_label, select_menu_geom, select_value_rect_w, widgets_ops, ModalRef, POp, PvSelect,
-    ViewState, P, PV_TABLE_HEAD_H, PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL,
-    V_PLUGINS,
+    plugin_view_ops, plugin_view_title_rect, pv_action_header_rect, pv_data_col_w,
+    pv_field_value_rect_w, pv_table_row_rect, select_label, select_menu_geom, select_value_rect_w,
+    widgets_ops, ModalRef, POp, PvSelect, ViewState, P, PV_ACTION_HEADER, PV_TABLE_HEAD_H,
+    PV_TEXTAREA_MAX_LINES, R_CARD, R_CONTROL, R_MICRO, R_MODAL, V_PLUGINS,
 };
 use focusflow_core::ui_model::{HeatGrid, StatCard};
 use std::collections::HashMap;
@@ -405,7 +405,9 @@ pub(crate) fn draw_plugin_ops(
                     &p.br.header,
                 );
                 let cols = headers.len().max(1);
-                let cw = (*column_w).max(40.0) / cols as f32;
+                // 数据列只按插件声明的数据表头均分；行内按钮那一栏是右侧预留区，
+                // 它的「操作」表头由宿主补在按钮正上方（与旧 WebView 宿主同一契约）。
+                let cw = pv_data_col_w(*column_w, cols);
                 // 表头与数据格都是插件给的字符串，列宽又是"插件给的总宽 ÷ 列数"——
                 // 五列时一格只剩 ~220 px，而一条记录名可以远超它。卡片那层
                 // PushAxisAlignedClip 只在卡片边切一刀（没有省略号），中间各列照叠。
@@ -413,6 +415,14 @@ pub(crate) fn draw_plugin_ops(
                     p.text(
                         &p.clip(htxt, &p.fmt.caption, cw - 12.0),
                         rect(r.left + 6.0 + i as f32 * cw, r.top + 4.0, cw - 12.0, 16.0),
+                        &p.fmt.caption,
+                        &p.br.muted,
+                    );
+                }
+                if let Some(ar) = pv_action_header_rect(*r, *column_w, !buttons.is_empty()) {
+                    p.text(
+                        &p.clip(PV_ACTION_HEADER, &p.fmt.caption, ar.right - ar.left),
+                        ar,
                         &p.fmt.caption,
                         &p.br.muted,
                     );
