@@ -197,8 +197,18 @@ pub(crate) fn chart_label_at(n: usize, step: usize, i: usize) -> bool {
 /// 第 `j` 个横轴文本画在哪一格。`labels` 与 `points` **尾对齐**（`Widget::Chart` 的
 /// 文档就是这么写的）：文本比点少时，缺的是前面那些旧点的文本，而不是把最近几天的
 /// 文本挤到最早几格去 —— 后者每个字都对、归属全错，只有数格子才看得出来。
+/// 文本比点多时同理：多出来的是前面的旧文本，只保留最后 `n` 个；落不进任何点的返回
+/// `n`（越界哨兵），由 [`chart_label_at`] 的 `i < n` 滤掉。
 pub(crate) fn chart_label_index(n: usize, len: usize, j: usize) -> usize {
-    n.saturating_sub(len) + j
+    if len <= n {
+        return n.saturating_sub(len) + j;
+    }
+    let extra = len - n;
+    if j < extra {
+        n
+    } else {
+        j - extra
+    }
 }
 
 /// 横轴文本那一格的矩形：居中在它那个点上方，但**左右都不许越出绘图区**。

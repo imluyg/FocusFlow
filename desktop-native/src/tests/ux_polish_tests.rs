@@ -110,6 +110,29 @@ fn the_scrollbar_thumb_is_a_fraction_of_the_track() {
     assert!((tiny.bottom - tiny.top - 16.0).abs() < 0.01, "最短 16");
 }
 
+/// 轨道本身比「最短 16 px」还矮时，下限不能大于上限：旧写法 `clamp(16.0, h)` 在
+/// 0 < h < 16 时直接 `assert!(min <= max)` panic，release 下 panic=abort 会整个退出。
+#[test]
+fn a_track_shorter_than_the_minimum_thumb_never_panics() {
+    for h in [0.5f32, 8.0, 15.9] {
+        let track = rect(100.0, 40.0, 6.0, h);
+        let thumb = scrollbar_thumb(track, 100, 5, 0)
+            .unwrap_or_else(|| panic!("轨道高 {h}：仍有内容可滚，该给一颗滑块"));
+        assert!(
+            thumb.top >= track.top && thumb.bottom <= track.bottom + 0.001,
+            "轨道高 {h}：滑块越出轨道 {thumb:?}"
+        );
+        assert!(
+            (thumb.bottom - thumb.top - h).abs() < 0.001,
+            "轨道装不下 16 px 时滑块就应当占满整条轨道"
+        );
+    }
+    assert!(
+        scrollbar_thumb(rect(0.0, 0.0, 6.0, 0.0), 100, 5, 0).is_none(),
+        "零高轨道本来就不画"
+    );
+}
+
 /// 拖滑块换算偏移：夹在 [0, 总数-一屏] 里，按下点的那一点手感不跳。
 #[test]
 fn dragging_the_thumb_maps_to_rows_and_stays_in_range() {

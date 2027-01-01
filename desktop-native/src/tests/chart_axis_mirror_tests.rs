@@ -215,6 +215,12 @@ fn a_short_label_list_hangs_on_the_newest_points() {
         10,
         "一个文本都没有时不许倒着算（下标越界由标记判据滤掉）"
     );
+    // 文本反比点多：尾对齐保留最后 n 个文本，前面多出来的旧文本不配任何点（越界下标
+    // 由 chart_label_at 的 i < n 滤掉），否则最新点会被挂上最旧的那个标签。
+    assert_eq!(chart_label_index(3, 5, 0), 3, "多出来的旧文本不配点");
+    assert_eq!(chart_label_index(3, 5, 1), 3, "多出来的旧文本不配点");
+    assert_eq!(chart_label_index(3, 5, 2), 0, "最后三个文本对前三个点");
+    assert_eq!(chart_label_index(3, 5, 4), 2, "最后一个文本仍对最后一个点");
 }
 
 /// 横轴那一格：最右一格是右对齐画的，右端不许伸出绘图区。

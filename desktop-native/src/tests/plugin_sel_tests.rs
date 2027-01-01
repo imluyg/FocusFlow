@@ -256,9 +256,64 @@ fn long_row_action_labels_cannot_eat_the_data_columns() {
     }
     // 短标签不受影响：自然宽一个像素都不变。
     assert_eq!(
-        pv_row_action_widths(&["跑".to_string(), "编辑".to_string()], 600.0),
+        pv_row_action_layout(&["跑".to_string(), "编辑".to_string()], 600.0).widths,
         vec![44.0, 44.0]
     );
+}
+
+/// 55% 的上限不能只在少数几颗操作时成立：19 颗起旧实现的 `.max(20.0)` 就把按钮列
+/// 撑过 55%，35 颗时甚至超过整个表宽（按钮和操作表头跑到表格左边、数据列宽变负）。
+/// 这里按不同表宽与操作数钉住：数据列至少留 45%、每颗按钮都在表格矩形内。
+#[test]
+fn many_row_actions_keep_the_data_columns_and_stay_inside_the_table() {
+    for table_w in [300.0f32, 600.0, 900.0, 1200.0] {
+        for n in [1usize, 3, 19, 35, 82, 200] {
+            let actions: Vec<(String, String)> = (0..n)
+                .map(|i| (format!("a{i}_"), "长操作名称".to_string()))
+                .collect();
+            let view = focusflow_core::ui_model::PluginView {
+                title: "夹具".to_string(),
+                widgets: vec![focusflow_core::ui_model::Widget::Table {
+                    headers: vec!["名".to_string(), "值".to_string()],
+                    rows: vec![vec!["a".to_string(), "1".to_string()]],
+                    ids: vec!["r0".to_string()],
+                    actions,
+                    group: String::new(),
+                    onselect: String::new(),
+                }],
+            };
+            let ops = plugin_view_ops(&view, rect(0.0, 0.0, table_w, 600.0), 0.0, &HashMap::new());
+            let Some(POp::Table {
+                rect: r,
+                buttons,
+                column_w,
+                ..
+            }) = ops.first()
+            else {
+                panic!("表宽 {table_w}、操作数 {n}：夹具那张表没走到 POp::Table")
+            };
+            let tw = r.right - r.left;
+            assert!(
+                *column_w >= tw * 0.45 - 0.01,
+                "表宽 {table_w}、操作数 {n}：操作列吃掉了数据列，column_w={column_w} / {tw}"
+            );
+            assert!(
+                *column_w <= tw + 0.01,
+                "表宽 {table_w}、操作数 {n}：数据列宽变负/超出表格，column_w={column_w} / {tw}"
+            );
+            assert_eq!(
+                buttons.len(),
+                n,
+                "表宽 {table_w}、操作数 {n}：动作一颗都不许悄悄少"
+            );
+            for (br, _, _) in buttons {
+                assert!(
+                    br.left >= r.left - 0.01 && br.right <= r.right + 0.01,
+                    "表宽 {table_w}、操作数 {n}：行内按钮越出表格 {br:?}（表 {r:?}）"
+                );
+            }
+        }
+    }
 }
 
 /// 表格声明了 `actions` 却没有任何可点的行 id（展示型表 / ids 全空）时，

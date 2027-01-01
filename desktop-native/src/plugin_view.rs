@@ -370,7 +370,9 @@ pub(crate) fn scrollbar_thumb(
     if h <= 0.0 {
         return None;
     }
-    let thumb_h = (h * visible as f32 / total as f32).clamp(16.0, h);
+    // 轨道本身不足 16 px 时下限只能取 h：直接 clamp(16.0, h) 会因 min > max panic
+    // （release 是 panic=abort）。此时滑块占满整条轨道，不画成负高或越出轨道。
+    let thumb_h = (h * visible as f32 / total as f32).clamp(16.0_f32.min(h), h);
     let max_scroll = (total - visible) as f32;
     let t = if max_scroll > 0.0 {
         (offset as f32 / max_scroll).clamp(0.0, 1.0)
@@ -500,28 +502,84 @@ pub(crate) fn pv_button_width(text: &str, avail: f32) -> f32 {
         .min(avail)
 }
 
-/// 一格里行内操作按钮各占多宽（按 `actions` 的顺序）。
+/// 行内操作整列的布局：每颗按钮的宽、按钮间的缝、操作列左右两侧的边距。
+///
+/// 三样必须一起算：只压按钮宽、缝和边距仍按 6 px，操作多到一定程度时仅缝和边距就会
+/// 超过 55% 的预算；只改宽不改 `emit` 里的间距，又会画得与预留对不上。画、命中、预留
+/// 读同一份布局。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RowActionLayout {
+    pub(crate) widths: Vec<f32>,
+    pub(crate) gap: f32,
+    pub(crate) margin: f32,
+}
+
+impl RowActionLayout {
+    /// 整列在表宽里占掉多少：按钮宽 + 按钮间缝 + 左右边距。
+    pub(crate) fn reserve(&self) -> f32 {
+        let n = self.widths.len();
+        if n == 0 {
+            return 0.0;
+        }
+        self.widths.iter().sum::<f32>() + (n as f32 - 1.0) * self.gap + 2.0 * self.margin
+    }
+}
+
+pub(crate) const PV_ACTION_GAP: f32 = 6.0;
+pub(crate) const PV_ACTION_MARGIN: f32 = 6.0;
+pub(crate) const PV_ACTION_BUDGET_RATIO: f32 = 0.55;
+
+/// 一格里行内操作按钮各占多宽、怎么排（按 `actions` 的顺序）。
 ///
 /// 自然宽按标签字数算，但整列最多占表宽的 55%：从前没有上限，插件写几个长标签
 /// 就把数据列挤成 40 px 一格，按钮本身还会从卡片左边伸出去 —— 数据看得见一半、
 /// 按钮点得着一半。压窄之后文字由画那一侧按矩形省略，不会画到按钮外面。
-pub(crate) fn pv_row_action_widths(labels: &[String], table_w: f32) -> Vec<f32> {
-    let n = labels.len() as f32;
-    if n == 0.0 {
-        return Vec::new();
+///
+/// 操作再多也不许用按钮宽下限把 55% 顶破：19 颗时旧的 `.max(20.0)` 就已经让整列
+/// 超过 55%，几十颗时甚至超过整个表宽、数据列宽变负。这里只在「缝 + 边距还吃得下」
+/// 时保留固定间距、按预算均分按钮宽；连缝和边距都超出预算时整条布局等比压缩，
+/// 仍然把所有操作留在表格内，一颗都不悄悄丢。
+pub(crate) fn pv_row_action_layout(labels: &[String], table_w: f32) -> RowActionLayout {
+    if labels.is_empty() {
+        return RowActionLayout {
+            widths: Vec::new(),
+            gap: 0.0,
+            margin: 0.0,
+        };
     }
-    let gap = 6.0;
+    let n = labels.len() as f32;
     let natural: Vec<f32> = labels
         .iter()
         .map(|l| (l.chars().count() as f32 * 14.0 + 16.0).max(44.0))
         .collect();
-    let total = natural.iter().sum::<f32>() + (n - 1.0) * gap + 12.0;
-    let cap = (table_w * 0.55).max(0.0);
-    if total <= cap {
-        return natural;
+    let budget = (table_w.max(0.0) * PV_ACTION_BUDGET_RATIO).max(0.0);
+    let total = natural.iter().sum::<f32>() + (n - 1.0) * PV_ACTION_GAP + 2.0 * PV_ACTION_MARGIN;
+    if total <= budget {
+        return RowActionLayout {
+            widths: natural,
+            gap: PV_ACTION_GAP,
+            margin: PV_ACTION_MARGIN,
+        };
     }
-    let unit = ((cap - 12.0 - (n - 1.0) * gap) / n).max(20.0);
-    natural.iter().map(|w| w.min(unit)).collect()
+    let widths_budget = budget - (n - 1.0) * PV_ACTION_GAP - 2.0 * PV_ACTION_MARGIN;
+    if widths_budget > 0.0 {
+        let unit = widths_budget / n;
+        return RowActionLayout {
+            widths: natural.iter().map(|w| w.min(unit)).collect(),
+            gap: PV_ACTION_GAP,
+            margin: PV_ACTION_MARGIN,
+        };
+    }
+    let scale = if total > 0.0 {
+        (budget / total).max(0.0)
+    } else {
+        0.0
+    };
+    RowActionLayout {
+        widths: natural.iter().map(|w| w * scale).collect(),
+        gap: PV_ACTION_GAP * scale,
+        margin: PV_ACTION_MARGIN * scale,
+    }
 }
 
 /// 操作列表头：「宿主在 `actions` 非空时追加操作列」是 `Widget::Table` 的契约（旧 WebView
@@ -778,15 +836,16 @@ pub(crate) fn emit(
                     .any(|(ri, _)| shown_ids.get(ri).is_some_and(|s| !s.is_empty()));
             if has_row_actions {
                 let labels: Vec<String> = actions.iter().map(|(_, l)| l.clone()).collect();
-                let widths = pv_row_action_widths(&labels, w);
-                reserve = widths.iter().sum::<f32>() + (actions.len() as f32 - 1.0) * 6.0 + 12.0;
+                let layout = pv_row_action_layout(&labels, w);
+                let widths = &layout.widths;
+                reserve = layout.reserve();
                 for (ri, _) in shown.iter().enumerate() {
                     // 这一行没有 id 就没有可拼接的动作 id：不许产出一颗只带前缀
                     // （如 `del:`）的按钮，否则点了会发送一条没有目标的动作。
                     let Some(rid) = shown_ids.get(ri).filter(|s| !s.is_empty()) else {
                         continue;
                     };
-                    let mut bx = x + w - 6.0;
+                    let mut bx = x + w - layout.margin;
                     for (k, (prefix, label)) in actions.iter().enumerate().rev() {
                         let bw = widths[k];
                         bx -= bw;
@@ -796,7 +855,7 @@ pub(crate) fn emit(
                             format!("{prefix}{rid}"),
                             label.clone(),
                         ));
-                        bx -= 6.0;
+                        bx -= layout.gap;
                     }
                 }
             }
