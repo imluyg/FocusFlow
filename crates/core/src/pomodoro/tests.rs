@@ -470,3 +470,85 @@ fn quitting_persists_an_in_progress_pomodoro_session() {
     assert_eq!(rows[0].actual_seconds, 42, "已计时的时间要一起落库");
     runtime::reset_for_test();
 }
+
+/// 番茄钟表没有非负约束：手改、坏导入或旧备份留下的负时长/负键数行，
+/// 读出来不许在历史表里显示成「-5s / -7 键鼠」，也不许把同一天的合计抵小；
+/// 零秒工作行（`take_current` 明确不落库）同样不能被数成一个完成的番茄 ——
+/// 但这一行里已经记下的键数照实计入「今日键鼠」。
+#[test]
+fn dirty_pomodoro_rows_are_clamped_and_zero_second_work_is_not_a_finished_session() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_dirty_rows");
+    init_db().expect("番茄钟库该能建起来");
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    {
+        let conn = open_local().unwrap();
+        for (hour, rtype, actual, keys) in [
+            ("09", "work", 900i64, 42i64),
+            ("10", "work", 0, 7),
+            ("11", "work", -500, -7),
+            ("12", "break", 300, 500),
+        ] {
+            let stamp = format!("{today} {hour}:00:00");
+            conn.execute(
+                "INSERT INTO pomodoro_sessions
+                 (type, start_time, end_time, planned_seconds, actual_seconds, key_count, created_at)
+                 VALUES (?1, ?2, ?2, 1500, ?3, ?4, ?2)",
+                rusqlite::params![rtype, stamp, actual, keys],
+            )
+            .unwrap();
+        }
+    }
+
+    let (rows, gap) = get_recent_sessions(10);
+    assert!(gap.is_empty(), "行都读得动时不该有缺读原因: {gap}");
+    let dirty = rows
+        .iter()
+        .find(|s| s.start_time.contains(" 11:00:00"))
+        .expect("负时长/负键数那一行应钳成 0 后仍可读");
+    assert_eq!(
+        (dirty.actual_seconds, dirty.key_count),
+        (0, 0),
+        "负时长/负键数读出来必须钳成 0，不能原样上屏或进合计"
+    );
+
+    let (count, keys, secs, gap) = today_summary();
+    assert!(gap.is_empty(), "读得全时不该有缺读原因: {gap}");
+    assert_eq!(
+        (count, keys, secs),
+        (1, 49, 900),
+        "只有 900 秒那一段算完成；负行不许抵小键数/时长，零秒行不算一个番茄"
+    );
+}
+
+/// 极大值行不能让「今日键鼠 / 今日时长」的相加在 debug 下 panic、release 下绕成负数。
+#[test]
+fn pomodoro_summary_saturates_instead_of_overflowing() {
+    let _lock = crate::paths::test_app_dir_lock();
+    let _dir = crate::paths::test_app_dir("pomo_sum_saturate");
+    init_db().expect("番茄钟库该能建起来");
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    {
+        let conn = open_local().unwrap();
+        for (hour, actual, keys) in [
+            ("09", i64::MAX, 1i64),
+            ("10", 900i64, 42i64),
+            ("11", 900i64, i64::MAX),
+        ] {
+            let stamp = format!("{today} {hour}:00:00");
+            conn.execute(
+                "INSERT INTO pomodoro_sessions
+                 (type, start_time, end_time, planned_seconds, actual_seconds, key_count, created_at)
+                 VALUES ('work', ?1, ?1, 1500, ?2, ?3, ?1)",
+                rusqlite::params![stamp, actual, keys],
+            )
+            .unwrap();
+        }
+    }
+
+    let (count, keys, secs, gap) = today_summary();
+    assert!(gap.is_empty(), "读得全时不该有缺读原因: {gap}");
+    assert_eq!(count, 3, "三段都是实际时长 > 0 的工作段");
+    assert_eq!(keys, i64::MAX, "键数合计要饱和在 i64::MAX，不许绕成负数");
+    assert_eq!(secs, i64::MAX, "时长合计要饱和在 i64::MAX，不许绕成负数");
+}

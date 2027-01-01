@@ -210,15 +210,21 @@ fn dropped_reason(dropped: usize, first_err: Option<&str>) -> Option<String> {
 }
 
 /// 把一行（按下标，顺序即 [`SESSION_COLS`]）读成会话。
+///
+/// 这个表没有非负 CHECK 约束，手改、坏导入或旧备份可能留下负的 `actual_seconds` /
+/// `key_count`：读出来直接显示就是「-5s / -7 键鼠」，进今日汇总还会把同一天的有效
+/// 番茄抵小。与各聚合读数同一口径：读的时候逐行钳到 0，负数行只当 0 看。
 fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    let actual_seconds: i64 = r.get(5)?;
+    let key_count: i64 = r.get(6)?;
     Ok(Session {
         id: r.get(0)?,
         rtype: r.get(1)?,
         start_time: r.get(2)?,
         end_time: r.get(3)?,
         planned_seconds: r.get(4)?,
-        actual_seconds: r.get(5)?,
-        key_count: r.get(6)?,
+        actual_seconds: actual_seconds.max(0),
+        key_count: key_count.max(0),
         created_at: r.get(7)?,
     })
 }
@@ -286,9 +292,16 @@ pub fn today_summary() -> (i64, i64, i64, String) {
     // 原因照旧原样带回来。
     let (sessions, gap) = get_sessions_by_date(&today, i64::MAX);
     let work: Vec<&Session> = sessions.iter().filter(|s| s.rtype == "work").collect();
-    let count = work.len() as i64;
-    let total_keys = work.iter().map(|s| s.key_count).sum();
-    let total_secs = work.iter().map(|s| s.actual_seconds).sum();
+    // 完成数只认实际时长 > 0 的工作段：零秒行按 `take_current` 的设计「不入库也不计数」，
+    // 但旧版或坏导入留下的零秒行仍可能在库里，直接按行数数就会把它算成一个完成的番茄。
+    // 两个合计逐行钳零并饱和相加：负行不许抵小同一天的有效读数，极大值也不许溢出。
+    let count = work.iter().filter(|s| s.actual_seconds > 0).count() as i64;
+    let total_keys = work
+        .iter()
+        .fold(0i64, |acc, s| acc.saturating_add(s.key_count.max(0)));
+    let total_secs = work
+        .iter()
+        .fold(0i64, |acc, s| acc.saturating_add(s.actual_seconds.max(0)));
     (count, total_keys, total_secs, gap)
 }
 
