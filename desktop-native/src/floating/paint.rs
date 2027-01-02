@@ -63,6 +63,7 @@ impl Surface {
     }
 }
 
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 // 卡片线程里那份久坐判定（每 500ms 一读；没有别的人碰）。
@@ -71,15 +72,27 @@ thread_local! {
         RefCell::new(focusflow_core::rest::RestTracker::default());
     /// 单调秒的零点：只用来算"这一段坐了多久"，进程内单调即可。
     static REST_CLOCK: std::time::Instant = std::time::Instant::now();
-    /// 上一次看到的输入 tick 与那一刻的单调时钟（算"距上次输入多久"）。
-    static LAST_INPUT_AT: Cell<Option<(u32, std::time::Instant)>> = const { Cell::new(None) };
 }
 
 fn rest_now_secs() -> i64 {
     REST_CLOCK.with(|t| t.elapsed().as_secs() as i64)
 }
 
+/// 系统 tick（毫秒，32 位回绕）距今最后一次输入隔了多久。
+///
+/// `GetLastInputInfo.dwTime` 是最后一次输入时的 `GetTickCount`（32 位，约 49.7 天
+/// 回绕一次）；`now_tick_ms` 是同一把尺子的当下读数。用回绕减法得到真实空闲，
+/// 与主窗口的 `last_input_tick` 同一来源。
+fn idle_ms_from_ticks(now_tick_ms: u32, last_input_tick_ms: u32) -> u32 {
+    now_tick_ms.wrapping_sub(last_input_tick_ms)
+}
+
 /// 距上一次键鼠输入多少秒（系统口径，鼠标移动也算）—— 与主窗口的空闲钟同一来源。
+///
+/// 首次采样也必须给**真实**空闲秒数：只比较 dwTime 变没变会把程序启动前已经
+/// 空闲的那一截记成 0（`after_minutes < break_gap_minutes` 时，启动前早已休息够
+/// 的人会在启动后 `after_minutes` 被误报「久坐」）。GetTickCount64 的低 32 位
+/// 与 dwTime 同一 tick 时钟，回绕相减即可。
 fn input_idle_secs() -> Option<i64> {
     let mut info = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
@@ -88,18 +101,9 @@ fn input_idle_secs() -> Option<i64> {
     if !unsafe { GetLastInputInfo(&mut info) }.as_bool() || info.dwTime == 0 {
         return None;
     }
-    // 这里不另要 GetTickCount（那会把 `Win32_System_SystemInformation` 这一档特性
-    // 拖进桌面端）：`dwTime` 只跟自己的上一拍比"变没变"。变了 = 刚刚有过输入，
-    // 记下此刻；没变 = 从那一刻起一直空闲。第一次观察按"刚输入过"起算，宁可晚一轮。
-    let now = std::time::Instant::now();
-    let idle = LAST_INPUT_AT.with(|cell| match cell.get() {
-        Some((tick, at)) if tick == info.dwTime => now.saturating_duration_since(at),
-        _ => {
-            cell.set(Some((info.dwTime, now)));
-            std::time::Duration::ZERO
-        }
-    });
-    Some(idle.as_secs() as i64)
+    let now_tick_ms = unsafe { GetTickCount64() } as u32;
+    let idle_ms = idle_ms_from_ticks(now_tick_ms, info.dwTime);
+    Some((idle_ms / 1000) as i64)
 }
 
 /// 用给定的单调秒与空闲秒推进一拍久坐判定（不碰系统钟、暂停位与全局配置）。
@@ -727,6 +731,50 @@ mod rest_hidden_tests {
         assert!(
             !hidden_branch.contains("repaint("),
             "隐藏分支不该绘制（分层窗口不可见）: {hidden_branch}"
+        );
+    }
+
+    /// tick 差的回绕：跨过 u32 边界仍要得到真实毫秒数。
+    #[test]
+    fn idle_ms_from_ticks_handles_normal_and_wrapped_tick_counts() {
+        assert_eq!(idle_ms_from_ticks(12_345, 2_345), 10_000);
+        assert_eq!(idle_ms_from_ticks(7, 7), 0);
+        // 最后一次输入在回绕前 1999ms，现在在回绕后 3000ms ⇒ 空闲 5000ms。
+        assert_eq!(idle_ms_from_ticks(3_000, u32::MAX - 1_999), 5_000);
+    }
+
+    /// 启动前已经空闲 60 分钟：首次采样就要按真实空闲起段并提醒。
+    ///
+    /// 旧实现首次观察恒回 idle=0：after=50 < gap=120 时按「刚坐下」起段，
+    /// 启动后还要再等 50 分钟才提醒（启动前早已空闲的 60 分钟被丢掉）。
+    #[test]
+    fn a_long_idle_before_the_first_sample_is_not_read_as_zero() {
+        let cfg = RestConfig::from_values(true, 50, 120);
+        let idle_ms = idle_ms_from_ticks(3_601_000, 1_000);
+        let idle_secs = (idle_ms / 1000) as i64;
+        assert_eq!(idle_secs, 3_600);
+        assert_eq!(
+            rest_observe_with(&cfg, 0, idle_secs),
+            Some(60),
+            "启动前就空闲 60 分（未到 120 分休息门槛）应在首拍立刻报「久坐 60 分」"
+        );
+    }
+
+    /// 接线守卫：真实空闲必须由 GetTickCount64 与 dwTime 相减得到，
+    /// 不许再走「首次观察记 0」那条路。
+    #[test]
+    fn the_first_idle_sample_uses_the_real_system_idle_time() {
+        let src = include_str!("paint.rs").replace("\r\n", "\n");
+        let at = src.find("fn input_idle_secs()").expect("input_idle_secs 不见了");
+        let rest = &src[at..];
+        let body = &rest[..rest.find("\n}\n").expect("input_idle_secs 没收尾")];
+        assert!(
+            body.contains("GetTickCount64") && body.contains("idle_ms_from_ticks"),
+            "首次采样必须用系统 tick 求真实空闲: {body}"
+        );
+        assert!(
+            !body.contains("Duration::ZERO"),
+            "首次采样不许再把空闲记成 0: {body}"
         );
     }
 }

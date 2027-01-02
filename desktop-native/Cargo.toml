@@ -42,6 +42,8 @@ windows = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    # 久坐判定用 GetTickCount64 与 GetLastInputInfo.dwTime 求真实空闲（同一 tick 时钟）。
+    "Win32_System_SystemInformation",
     "Win32_UI_HiDpi",
     # MARGINS 在 UI::Controls 下，DwmExtendFrameIntoClientArea 的参数要它。
     "Win32_UI_Controls",
